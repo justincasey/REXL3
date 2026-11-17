@@ -84,6 +84,16 @@ pub trait ChatFormat: Send + Sync {
         Vec::new()
     }
 
+    /// The splitter of a reply whose model writes its own framing in special tokens (role and block markers in the reply itself, every
+    /// block closed by the same marker, reasoning blocks opened anywhere: Inkling 2). `None` (the default): the reply starts inside the
+    /// block a reasoning prompt left open and the descriptor's closing marker ends it ([`crate::reasoning::ReasoningSplitter`]). With a
+    /// splitter, a chat reply is decoded with its special tokens kept whatever `skip_special_tokens` says (the splitter reads the framing
+    /// and takes it out of the text; a tool-call block it hands on in the format's [`ToolSyntax`]), and its reasoning tokens are counted
+    /// in every block the reply opens with the descriptor's opening marker. `/v1/completions` is never framed.
+    fn reply_framing(&self, _starts_in_reasoning: bool) -> Option<Box<dyn crate::reasoning::ReplySplit>> {
+        None
+    }
+
     /// The reasoning/thinking controls this family's template offers, as data (`docs/REASONING_CAPABILITIES.md`): which
     /// `chat_template_kwargs`, effort levels and reasoning budget a request may use, the markers, the template's default. The server
     /// checks it against the template at load (`reasoning_caps::derive`). `None` (the default): inferred from [`ChatFormat::chat_template`]
