@@ -5,7 +5,7 @@ use crate::api::{self, ApiError, GenDefaults, Params};
 use crate::chat_format::ChatFormat;
 use crate::flow::{channel_with_failure, FailureHook, Message, Receiver};
 use crate::observability::{Arrival, SseOutcome};
-use crate::reasoning::{ReasoningCount, ReasoningSplitter};
+use crate::reasoning::{ReasoningCount, ReasoningSplitter, ReplySplit};
 use crate::runtime::{CancelGuard, DoneInfo, EngineHandle, FailKind, GenRequest, Refusal, SeqError, SeqMsg};
 use crate::template::TemplateError;
 use crate::tokenizer::{StreamDecoder, Tok};
@@ -899,6 +899,7 @@ async fn start(
     prompt: Vec<u32>,
     p: &Params,
     starts_in_reasoning: bool,
+    framing: Option<Box<dyn ReplySplit>>,
     images: Vec<gb_engine::ImageSpan>,
     tools: Option<crate::tools::ToolSchemas>,
     reasoning_budget: Option<gb_engine::ReasoningBudget>,
@@ -948,9 +949,13 @@ async fn start(
     let want_ids = p.return_token_ids;
     let stall = s.handle.write_stall;
     tokio::spawn(async move {
-        let mut dec = StreamDecoder::new(skip);
-        let mut rs = ReasoningSplitter::with_close(starts_in_reasoning, reasoning_caps.close());
-        let mut thinking = ReasoningCount::new(starts_in_reasoning, reasoning_caps.close_id);
+        // a self-framed reply (`ChatFormat::reply_framing`) is read in its special tokens: its splitter takes them out
+        let framed = framing.is_some();
+        let mut dec = StreamDecoder::new(skip && !framed);
+        let mut rs: Box<dyn ReplySplit> =
+            framing.unwrap_or_else(|| Box::new(ReasoningSplitter::with_close(starts_in_reasoning, reasoning_caps.close())));
+        let mut thinking = ReasoningCount::new(starts_in_reasoning, reasoning_caps.close_id)
+            .reopening(framed.then_some(reasoning_caps.open_id).flatten());
         let mut stopper = StopMatcher::new(stops);
         let mut tool_split = tools.map(|t| format.tool_splitter(t));
         let mut n_calls = 0usize;
@@ -1551,6 +1556,7 @@ async fn chat(
         ids,
         &p,
         in_reasoning,
+        s.format.reply_framing(in_reasoning),
         images,
         tool_schemas,
         reasoning_budget,
@@ -1917,7 +1923,7 @@ async fn completions(
         return prompt_logprobs(&s, ids, &model, p.prompt_logprobs, deadline, s.max_model_len).await;
     }
     let Started { mut rx, guard, failure_hook, .. } =
-        match start(&s, (arrival, RequestDeadline(deadline, failure_hook)), ids, &p, false, Vec::new(), None, None).await {
+        match start(&s, (arrival, RequestDeadline(deadline, failure_hook)), ids, &p, false, None, Vec::new(), None, None).await {
             Ok(x) => x,
             Err(e) => return err(e.for_field("prompt")),
         };
