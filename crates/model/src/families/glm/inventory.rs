@@ -116,8 +116,8 @@ impl PackInventory {
     /// `layers` column (`-` for none: the pattern is the name), `{E}` by every expert id below N; a shape of `-` is a scalar.
     ///
     /// The groups are parsed by the checkpoint scanner's own `parse_group`, so a row the scanner would refuse is refused here. The
-    /// tensors are laid out in one synthetic shard, groups contiguous as `suh svh mul1 trellis` (the order in the real shards),
-    /// units in name order.
+    /// tensors are laid out in one synthetic shard, groups contiguous as `suh svh mul1|mcg trellis` (the order in the real shards),
+    /// units in name order. Either codebook marker is a group part, so `parse_group` sees the codebook the table names.
     pub fn from_table(text: &str) -> Result<Self, String> {
         let mut experts: Option<usize> = None;
         let mut tensors: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
@@ -170,7 +170,7 @@ impl PackInventory {
             }
         }
         // lay out the tensors: groups by prefix (parts in the real shards' order), plain tensors alone, units in name order
-        const PARTS: [&str; 5] = ["suh", "svh", "mul1", "trellis", "bias"];
+        const PARTS: [&str; 6] = ["suh", "svh", "mul1", "mcg", "trellis", "bias"];
         let mut by_prefix: BTreeSet<String> = BTreeSet::new();
         for name in tensors.keys() {
             if let Some((prefix, part)) = name.rsplit_once('.') {
@@ -202,7 +202,7 @@ impl PackInventory {
             }
             let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
             let mut infos: BTreeMap<String, TensorInfo> = BTreeMap::new();
-            for part in ["suh", "svh", "mul1", "trellis", "bias"] {
+            for part in PARTS {
                 let full = format!("{name}.{part}");
                 if tensors.contains_key(&full) {
                     let (e, t) = place(&full, &tensors)?;

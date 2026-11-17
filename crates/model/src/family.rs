@@ -29,7 +29,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-// ------------------------------------------------------------------------------------------------------------- the recipe
+// ------------------------------------------------------------------------------------------------------------- the lab notes
 
 /// How a layer mixes tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -807,6 +807,7 @@ mod tests {
                 "minicpmv4_7",
                 "deepseek_v41",
                 "bailing_moe_v3",
+                "inkling2",
                 "toy"
             ]
         );
@@ -971,7 +972,8 @@ mod tests {
                 ("nemotron_h_omni", true),
                 ("minicpmv4_7", true),
                 ("deepseek_v41", true),
-                ("bailing_moe_v3", true)
+                ("bailing_moe_v3", true),
+                ("inkling2", false)
             ],
             "a family says true only when its snapshot and restore are proven cached == uncached (a new family starts at false; Flash-Next's bitwise GPU gate remains separate)"
         );
@@ -1148,7 +1150,8 @@ mod tests {
                 "nemotron_h_omni",
                 "minicpmv4_7",
                 "deepseek_v41",
-                "bailing_moe_v3"
+                "bailing_moe_v3",
+                "inkling2"
             ]
         );
     }

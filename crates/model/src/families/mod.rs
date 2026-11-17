@@ -9,6 +9,7 @@ use crate::family::ModelFamily;
 pub mod bailing_moe_v3;
 pub mod deepseek_v41;
 pub mod glm;
+pub mod inkling2;
 pub mod mimo;
 pub mod minicpmv4_7;
 pub mod nemotron_h_omni;
@@ -25,4 +26,5 @@ pub static FAMILIES: &[&'static dyn ModelFamily] = &[
     &minicpmv4_7::MiniCpmFamily,
     &deepseek_v41::DeepseekV41Family,
     &bailing_moe_v3::BailingFamily,
+    &inkling2::Inkling2Family,
 ];
