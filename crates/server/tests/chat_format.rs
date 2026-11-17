@@ -99,7 +99,10 @@ fn mini_tok() -> (Dir, Tok) {
 #[test]
 fn a_model_is_matched_by_architecture_then_model_type() {
     let r = FormatRegistry::builtin();
-    assert_eq!(r.ids(), vec!["qwen", "glm5_next", "mimo", "nemotron_omni", "minicpmv", "deepseek_v41", "bailing_moe_v3"]);
+    assert_eq!(
+        r.ids(),
+        vec!["qwen", "glm5_next", "mimo", "nemotron_omni", "minicpmv", "deepseek_v41", "bailing_moe_v3", "inkling2"]
+    );
     assert_eq!(r.for_config(&json_fixture("qwen38_config_head.json")).unwrap().id, "qwen");
     assert_eq!(r.for_config(&json_fixture("glm53_config_head.json")).unwrap().id, "glm5_next");
     // model_type alone, and as the fallback when the architecture is one nobody registered
@@ -221,7 +224,7 @@ fn a_new_family_works_through_the_lookup_without_touching_shared_code() {
     let reg = FormatRegistry::builtin().with(TOY).unwrap();
     assert_eq!(
         reg.ids(),
-        vec!["qwen", "glm5_next", "mimo", "nemotron_omni", "minicpmv", "deepseek_v41", "bailing_moe_v3", "toy"]
+        vec!["qwen", "glm5_next", "mimo", "nemotron_omni", "minicpmv", "deepseek_v41", "bailing_moe_v3", "inkling2", "toy"]
     );
     let f = reg.open(dir.path(), None).unwrap();
     assert_eq!(f.id(), "toy");

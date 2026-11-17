@@ -4,6 +4,9 @@
 //! close marker (`</think>`; the model's `ReasoningCapabilities` markers) closes it. (With thinking switched off the prompt already holds
 //! the closed block and the whole reply is content.) The splitter holds back text that might be the start of the close marker until it
 //! knows, so the tag never leaks into either stream, and it drops the newlines the template puts between the closing tag and the answer.
+//!
+//! A family whose model writes its own framing in the reply (role and block markers, Inkling 2) splits it with its own [`ReplySplit`]
+//! (`ChatFormat::reply_framing`), and its reasoning tokens are counted in every block the reply opens ([`ReasoningCount::reopening`]).
 
 const CLOSE: &str = "</think>";
 
@@ -11,6 +14,24 @@ const CLOSE: &str = "</think>";
 pub struct Split {
     pub reasoning: String,
     pub content: String,
+}
+
+/// What turns a reply's decoded text into reasoning and content, piece by piece: [`ReasoningSplitter`], or a family's own splitter for a
+/// reply that frames itself (`ChatFormat::reply_framing`).
+pub trait ReplySplit: Send {
+    /// Feed a piece of decoded text; returns the parts that can be shown now.
+    fn push(&mut self, text: &str) -> Split;
+    /// End of stream: what was held back.
+    fn finish(&mut self) -> Split;
+}
+
+impl ReplySplit for ReasoningSplitter {
+    fn push(&mut self, text: &str) -> Split {
+        ReasoningSplitter::push(self, text)
+    }
+    fn finish(&mut self) -> Split {
+        ReasoningSplitter::finish(self)
+    }
 }
 
 pub struct ReasoningSplitter {
@@ -87,11 +108,14 @@ impl ReasoningSplitter {
 /// Counts the tokens of a reply that were thinking, for `usage.completion_tokens_details.reasoning_tokens`: every token up to and
 /// including the one that closes the thought (TensorFold counts through the marker too; OpenAI's own field is the tokens spent
 /// reasoning). A reply that never closes its thought is all reasoning; one that started outside a thought has none. It works on token
-/// ids, so it does not depend on how the text was chunked or on what the splitter held back.
+/// ids, so it does not depend on how the text was chunked or on what the splitter held back. A reply that opens its own blocks
+/// ([`ReasoningCount::reopening`]) counts every block it opens the same way: the tokens after the opening marker through the closing one.
 #[derive(Debug, Clone)]
 pub struct ReasoningCount {
     open: bool,
     close: Option<u32>,
+    /// The token that opens a thought inside the reply (a self-framed reply); `None`: only the prompt opens one.
+    reopen: Option<u32>,
     n: usize,
 }
 
@@ -99,11 +123,28 @@ impl ReasoningCount {
     /// `starts_in_reasoning`: the prompt ended inside an open `<think>`. `close`: the id of the token that closes the thought (`None`
     /// when the closing marker is not a single token: then the whole reply of a thinking prompt counts, an upper bound).
     pub fn new(starts_in_reasoning: bool, close: Option<u32>) -> Self {
-        Self { open: starts_in_reasoning, close, n: 0 }
+        Self { open: starts_in_reasoning, close, reopen: None, n: 0 }
+    }
+
+    /// Count also the thoughts the reply itself opens with `open` (`None`: the marker is not one token, and only the prompt's counts).
+    pub fn reopening(mut self, open: Option<u32>) -> Self {
+        self.reopen = open;
+        self
     }
 
     /// The next committed tokens of the reply, in order.
     pub fn push(&mut self, ids: &[u32]) {
+        if let Some(reopen) = self.reopen {
+            for &t in ids {
+                if self.open {
+                    self.n += 1;
+                    self.open = Some(t) != self.close;
+                } else {
+                    self.open = t == reopen;
+                }
+            }
+            return;
+        }
         if !self.open {
             return;
         }
