@@ -176,7 +176,7 @@ mod tests {
         assert_eq!((plan.chat_format, plan.drafters.clone()), ("inkling2", vec!["dspark", "copy"]));
         let v = plan.vision.clone().unwrap();
         assert_eq!((v.tower, v.patch_size, v.merge_size, v.out_hidden, v.image_token_id), (VISION_TOWER, 20, 2, 4608, 200_054));
-        assert_eq!(plan.unbuilt_vision(), Some(VISION_TOWER));
+        assert_eq!(plan.unbuilt_vision(), None, "vision_inkling2 is built");
         // the components not yet built are named as missing, in order; the built ones (`moe`, the non-attention kernels and
         // the attention) are not
         assert_eq!(plan.missing_components(), vec!["inkling2_tp4", "dspark_inkling2"]);
