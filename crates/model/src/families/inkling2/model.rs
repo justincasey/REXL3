@@ -1,0 +1,871 @@
+//! One tensor-parallel rank of Inkling 2 Small: its weights, its slots' state and the forward of a step (docs/PORT-SPEC.md 3.2,
+//! the layer schedule, op by op on the kernels of `gb_cuda::inkling2` and `gb_cuda::inkling2_attn`).
+//!
+//! **A step** is a prefill chunk (one or more prompts' consecutive rows, at most `prefill_rows`) or a window (decode and verify
+//! rows, at most `window_rows`, at most [`SLOT_WINDOW_ROWS`] a slot). Per layer `i` (`first` = `i % 6 == 0`):
+//!
+//! ```text
+//! x      = i == 0 ? rmsnorm(P, attn_norm) : mix(B, P | attn_queries[i-1], norms)       (3 outputs on a global layer: q, k, v)
+//! q|gate|r|sink = x_q W^T;  k|taps = x_k W^T;  v|taps = x_v W^T                          (bf16; the rank's heads)
+//! prologue (K/V conv over the slot's state, clips, value norm, tau, bias table, int8 KV write) -> attention -> ring write (local)
+//! a      = attn_sconv(allreduce(bf16(attn_out W_o^T)))                                  (f32 rank-order sum, bf16 on read)
+//! first ? B.append(P)
+//! m_in   = mix(B, first ? a : P + a | mlp_queries[i], mlp_norm)
+//! P      = mlp_sconv(allreduce(MoE_partial(m_in))) + (first ? a : P + a)                (the conv's fused residual)
+//! ```
+//!
+//! then `h = mix(B, P | output_query, norm)`, the rank's vocabulary shard (soft-capped, padding masked), its top-k and the gathered
+//! top-k ([`gb_cuda::inkling2::vocab`]). Every collective is the one-shot exchange with the operands summed in rank order (the
+//! ring's summation order would depend on the message size, i.e. on the rows of the step), so a row's bits do not depend on the
+//! other rows of its step: concurrent == solo, chunked == whole, decode == prefill.
+//!
+//! **State.** A prefill chunk advances every state it touches at once. A window leaves the conv states as they were and records its
+//! rows' raw conv inputs; `commit(slot, keep)` is recorded and applied before the next step (or `begin_slot`) touches anything, from
+//! the window's records and its row plan: the attention's K/V conv by `inkling2_attn::conv_commit` with the per-row `keep`, the two
+//! output convs by `conv::commit` from the per-slot records. K/V themselves live at absolute positions (int8 pages, rings) and are
+//! rewritten before anything reads a rejected row's.
+
+use super::config::Inkling2Config;
+use super::device::DevWeights;
+use super::memory::{self, Tp, KB_LD, MAX_CANDIDATES, QB_COLS, QB_LD, SLOT_WINDOW_ROWS};
+use crate::error::ModelError;
+use crate::forward::Candidates;
+use crate::kvtables::{KvError, KvTables};
+use crate::memory::MemoryOptions;
+use crate::rows::RowBatch;
+use gb_cuda::attention::BlockTable;
+use gb_cuda::inkling2::conv::{self, CommitDesc, ConvIn, Residual, RowDesc};
+use gb_cuda::inkling2::linear::{linear, LinOut};
+use gb_cuda::inkling2::mix::mix;
+use gb_cuda::inkling2::moe::{dims as moe_dims, SoftcapAct};
+use gb_cuda::inkling2::vocab::{self, Shard};
+use gb_cuda::inkling2_attn::{self as attn, ConvState, Kv, LayerKind, LayerWeights, Mat, Proj, Ring, Rows};
+use gb_cuda::moe::MoeScratch;
+use gb_cuda::moe_owned::OwnScratch;
+use gb_cuda::moe_prefill::PrefillScratch;
+use gb_cuda::nccl::NcclComm;
+use gb_cuda::nemotron_attn::NemoKv;
+use gb_cuda::rt::HostStage;
+use gb_cuda::{glue, CudaError, DevBuf, Stream};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Sizing of one rank's model, from the memory plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelOptions {
+    pub slots: usize,
+    /// KV pages of the pool (each 256 tokens of all 8 global layers).
+    pub kv_pages: usize,
+    pub max_context: usize,
+    /// Rows of the widest prefill chunk.
+    pub prefill_rows: usize,
+    /// Rows of the widest window (all slots).
+    pub window_rows: usize,
+}
+
+impl ModelOptions {
+    /// The memory model's settings these options are priced at.
+    pub fn memory_options(&self) -> MemoryOptions {
+        MemoryOptions {
+            window_rows: self.window_rows,
+            prefill_rows: self.prefill_rows,
+            max_context: self.max_context,
+            mtp: false,
+            vision: None,
+            trees: false,
+        }
+    }
+}
+
+/// The group's collective: the one-shot exchange over NCCL, the operands summed in rank order (`NcclComm::oneshot_sum_f32`). Its
+/// staging is reserved for the widest message of a step at boot.
+pub struct GroupComm {
+    pub comm: NcclComm,
+    pub ranks: usize,
+    pub max_bytes: usize,
+}
+
+impl GroupComm {
+    /// In-place sum of `count` f32 of `buf` across the ranks, on `st`.
+    fn sum(&self, buf: &mut DevBuf, count: usize, st: &Stream) -> Result<(), CudaError> {
+        if self.ranks == 1 {
+            return Ok(());
+        }
+        if count * 4 > self.max_bytes {
+            return Err(CudaError(gb_cuda::nccl::ERR_BAD_ARGUMENT));
+        }
+        self.comm.oneshot_sum_f32(buf, 0, count, st)
+    }
+}
+
+/// Where the oracle dump goes (`REXL3_INKLING2_DUMP=<dir>`): every prefill chunk's logits shard on every rank, and on rank 0 the
+/// partial block entering every layer, the final norm output and the router's picks (the layout `bench/tools/merge_dump.py` of the
+/// recipe reads).
+pub const DUMP_ENV: &str = "REXL3_INKLING2_DUMP";
+
+struct Dump {
+    dir: PathBuf,
+    chunk: usize,
+}
+
+/// The step's buffers ([`memory::step_items`], allocated by name and size).
+struct Bufs {
+    ids: DevBuf,
+    /// The completed blocks, the running partial block and its successor (10 buffers of `[rows, hidden]` bf16).
+    res: Vec<DevBuf>,
+    xq: DevBuf,
+    xk: DevBuf,
+    xv: DevBuf,
+    xm: DevBuf,
+    qb: DevBuf,
+    kb: DevBuf,
+    vb: DevBuf,
+    ao: DevBuf,
+    rec_pf: DevBuf,
+    part: DevBuf,
+    aconv: DevBuf,
+    desc: DevBuf,
+    cdesc: DevBuf,
+    rlogits: DevBuf,
+    pick: DevBuf,
+    wts: DevBuf,
+    h_rows: DevBuf,
+    logits: DevBuf,
+    exch: DevBuf,
+    tvals: DevBuf,
+    tids: DevBuf,
+}
+
+/// A window whose commits are not applied yet: its segments `(slot, first row, rows, first position)` and the rows each slot keeps.
+struct Pending {
+    segs: Vec<(usize, usize, usize, usize)>,
+    keep: Vec<Option<usize>>,
+}
+
+/// One rank.
+pub struct Inkling2Rank {
+    pub cfg: Inkling2Config,
+    pub tp: Tp,
+    pub opts: ModelOptions,
+    w: DevWeights,
+    comm: Arc<GroupComm>,
+    st: Stream,
+    stage: HostStage,
+    /// Per global layer (by global ordinal) the int8 pages; `global_of[layer]` is the ordinal.
+    kv: Vec<NemoKv>,
+    global_of: Vec<Option<usize>>,
+    /// Per local layer (by local ordinal) the ring; `local_of[layer]`.
+    rings: Vec<Ring>,
+    local_of: Vec<Option<usize>>,
+    kv_conv: Vec<ConvState>,
+    attn_state: Vec<DevBuf>,
+    mlp_state: Vec<DevBuf>,
+    attn_rec: Vec<DevBuf>,
+    mlp_rec: Vec<DevBuf>,
+    kv_rec: Vec<DevBuf>,
+    keep: DevBuf,
+    tables: KvTables,
+    table: BlockTable,
+    table_dirty: bool,
+    b: Bufs,
+    rows: Rows,
+    ascr: attn::Scratch,
+    moe_dec: MoeScratch,
+    moe_pf: PrefillScratch,
+    own: OwnScratch,
+    live: Vec<bool>,
+    len: Vec<usize>,
+    pending: Option<Pending>,
+    /// The first error a call that cannot return one hit (`commit`, `end_slot`): reported by the next `flush`.
+    error: Option<ModelError>,
+    dump: Option<Dump>,
+    /// Device bytes of the slots' state, the window records and the step buffers (the plan's figure, checked at boot).
+    pub buffer_bytes: u64,
+}
+
+fn alloc(bytes: u64, total: &mut u64) -> Result<DevBuf, CudaError> {
+    *total += bytes;
+    DevBuf::zeroed(bytes as usize)
+}
+
+/// `(&v[i], &mut v[j])` for `i != j`.
+fn pair(v: &mut [DevBuf], i: usize, j: usize) -> (&DevBuf, &mut DevBuf) {
+    assert_ne!(i, j);
+    if i < j {
+        let (a, b) = v.split_at_mut(j);
+        (&a[i], &mut b[0])
+    } else {
+        let (a, b) = v.split_at_mut(i);
+        (&b[0], &mut a[j])
+    }
+}
+
+impl Inkling2Rank {
+    /// Allocates the rank's state and step buffers around loaded weights. `comm` must have its one-shot staging reserved for
+    /// `max(prefill_rows, window_rows) x hidden` f32.
+    pub fn new(cfg: Inkling2Config, tp: Tp, w: DevWeights, comm: Arc<GroupComm>, opts: ModelOptions) -> Result<Self, ModelError> {
+        if tp.ranks != 4 {
+            return Err(ModelError::Config(format!(
+                "inkling2: the kernels are built for 12 query and 2 KV heads a rank, i.e. a group of 4 ranks, not {}",
+                tp.ranks
+            )));
+        }
+        if opts.slots == 0 || opts.prefill_rows == 0 || opts.window_rows == 0 || opts.kv_pages == 0 {
+            return Err(ModelError::Config(format!("inkling2: model options with a zero: {opts:?}")));
+        }
+        if opts.prefill_rows > attn::MAX_ROWS.min(4096) || opts.window_rows > 128 {
+            return Err(ModelError::Config(format!(
+                "inkling2: a prefill chunk is at most 4,096 rows and a window at most 128 (asked {} and {})",
+                opts.prefill_rows, opts.window_rows
+            )));
+        }
+        let mo = opts.memory_options();
+        let (h, slots) = (cfg.hidden, opts.slots);
+        let rows = opts.prefill_rows.max(opts.window_rows);
+        let (p, wr) = (opts.prefill_rows as u64, opts.window_rows as u64);
+        let mut total = 0u64;
+        let r = rows as u64;
+        let hb = h as u64;
+        // per-slot state
+        let mut kv_conv = Vec::with_capacity(cfg.layers);
+        let mut attn_state = Vec::with_capacity(cfg.layers);
+        let mut mlp_state = Vec::with_capacity(cfg.layers);
+        let mut attn_rec = Vec::with_capacity(cfg.layers);
+        let mut mlp_rec = Vec::with_capacity(cfg.layers);
+        let mut kv_rec = Vec::with_capacity(cfg.layers);
+        let (mut rings, mut local_of, mut kv, mut global_of) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for l in 0..cfg.layers {
+            kv_conv.push(ConvState::new(slots)?);
+            total += (slots * ConvState::SLOT_BYTES) as u64;
+            let taps = conv::STATE_ROWS as u64;
+            attn_state.push(alloc(slots as u64 * taps * hb * 2, &mut total)?);
+            mlp_state.push(alloc(slots as u64 * taps * hb * 2, &mut total)?);
+            attn_rec.push(alloc((slots * SLOT_WINDOW_ROWS) as u64 * hb * 2, &mut total)?);
+            mlp_rec.push(alloc((slots * SLOT_WINDOW_ROWS) as u64 * hb * 2, &mut total)?);
+            kv_rec.push(alloc(wr * attn::KV_ROW as u64 * 2, &mut total)?);
+            if cfg.is_global(l) {
+                global_of.push(Some(kv.len()));
+                local_of.push(None);
+                kv.push(attn::new_global_kv(opts.kv_pages)?);
+            } else {
+                local_of.push(Some(rings.len()));
+                global_of.push(None);
+                rings.push(Ring::new(slots)?);
+                total += Ring::bytes_for(slots, attn::RING_ROWS) as u64;
+            }
+        }
+        let keep = alloc(wr * 4, &mut total)?;
+        let max_blocks = memory::max_blocks(opts.max_context);
+        let tables = KvTables::new(opts.kv_pages, slots, max_blocks);
+        let table = BlockTable::from_host(&vec![Vec::new(); slots], max_blocks)?;
+        total += (slots * max_blocks * 4) as u64;
+        // the step
+        let blocks = cfg.layers / cfg.attn_res.block;
+        let res = (0..blocks + 2).map(|_| alloc(r * hb * 2, &mut total)).collect::<Result<Vec<_>, _>>()?;
+        let shard = vocab::Shard::of(tp.rank, tp.ranks);
+        let q_cols = (cfg.heads / tp.ranks * cfg.head_dim) as u64;
+        let b = Bufs {
+            ids: alloc(r * 4, &mut total)?,
+            res,
+            xq: alloc(r * hb * 2, &mut total)?,
+            xk: alloc(r * hb * 2, &mut total)?,
+            xv: alloc(r * hb * 2, &mut total)?,
+            xm: alloc(r * hb * 2, &mut total)?,
+            qb: alloc(r * QB_LD as u64 * 2, &mut total)?,
+            kb: alloc(r * KB_LD as u64 * 2, &mut total)?,
+            vb: alloc(r * KB_LD as u64 * 2, &mut total)?,
+            ao: alloc(r * q_cols * 2, &mut total)?,
+            rec_pf: alloc(p * attn::KV_ROW as u64 * 2, &mut total)?,
+            part: alloc(r * hb * 4, &mut total)?,
+            aconv: alloc(r * hb * 2, &mut total)?,
+            desc: alloc(r * 8, &mut total)?,
+            cdesc: alloc(r * 16, &mut total)?,
+            rlogits: alloc(r * cfg.experts as u64 * 4, &mut total)?,
+            pick: alloc(r * cfg.experts_per_tok as u64 * 4, &mut total)?,
+            wts: alloc(r * cfg.experts_per_tok as u64 * 4, &mut total)?,
+            h_rows: alloc(wr * hb * 2, &mut total)?,
+            logits: alloc(wr * shard.n as u64 * 4, &mut total)?,
+            exch: alloc(vocab::exch_bytes(tp.ranks, opts.window_rows, MAX_CANDIDATES) as u64, &mut total)?,
+            tvals: alloc(wr * MAX_CANDIDATES as u64 * 4, &mut total)?,
+            tids: alloc(wr * MAX_CANDIDATES as u64 * 4, &mut total)?,
+        };
+        let rows_plan = Rows::with_capacity(rows)?;
+        total += (rows * 8 + Rows::plan_bytes(rows)) as u64;
+        let cap = memory::partial_cap(&mo);
+        let ascr = attn::Scratch::new(rows, cap)?;
+        total += attn::Scratch::bytes_for(rows, cap) as u64;
+        let d = moe_dims();
+        let moe_dec = MoeScratch::new(&d, opts.window_rows.min(128))?;
+        total += moe_dec.bytes() as u64;
+        let moe_pf = PrefillScratch::new(&d, opts.prefill_rows)?;
+        total += moe_pf.bytes() as u64;
+        let own = OwnScratch::new(&d, rows)?;
+        total += OwnScratch::bytes_for(&d, rows) as u64;
+        total += NcclComm::oneshot_staging_bytes(tp.ranks, comm.max_bytes) as u64;
+        let planned = memory::planned_buffer_bytes(&cfg, tp, &mo, slots).map_err(|e| ModelError::Config(e.to_string()))?;
+        if planned != total {
+            return Err(ModelError::Config(format!(
+                "inkling2: the memory model and the allocation disagree: the plan priced {planned} bytes of slot state, window records \
+                 and step buffers, the rank holds {total}"
+            )));
+        }
+        if comm.max_bytes != rows * h * 4 {
+            return Err(ModelError::Config(format!(
+                "inkling2: the collective's staging is sized for {} bytes, a step needs {}",
+                comm.max_bytes,
+                rows * h * 4
+            )));
+        }
+        let dump = std::env::var_os(DUMP_ENV).map(|d| Dump { dir: PathBuf::from(d).join(format!("rank{}", tp.rank)), chunk: 0 });
+        if let Some(dp) = &dump {
+            std::fs::create_dir_all(&dp.dir).map_err(|e| ModelError::Config(format!("{DUMP_ENV}: {}: {e}", dp.dir.display())))?;
+            eprintln!(
+                "rexl3 level=warn event=inkling2_dump dir={} (every prefill chunk is written out: oracle runs only)",
+                dp.dir.display()
+            );
+        }
+        gb_cuda::rt::device_sync()?;
+        Ok(Self {
+            cfg,
+            tp,
+            opts,
+            w,
+            comm,
+            st: Stream::new()?,
+            stage: HostStage::new(),
+            kv,
+            global_of,
+            rings,
+            local_of,
+            kv_conv,
+            attn_state,
+            mlp_state,
+            attn_rec,
+            mlp_rec,
+            kv_rec,
+            keep,
+            tables,
+            table,
+            table_dirty: false,
+            b,
+            rows: rows_plan,
+            ascr,
+            moe_dec,
+            moe_pf,
+            own,
+            live: vec![false; slots],
+            len: vec![0; slots],
+            pending: None,
+            error: None,
+            dump,
+            buffer_bytes: total,
+        })
+    }
+
+    /// Rows of the vocabulary (padded: every embedding row is a valid prompt token; candidates are only ever the 200,058 real ones).
+    pub fn vocab_size(&self) -> usize {
+        self.cfg.vocab
+    }
+
+    pub fn weight_bytes(&self) -> u64 {
+        self.w.bytes
+    }
+
+    fn check_slot(&self, slot: usize) -> Result<(), ModelError> {
+        if slot >= self.opts.slots {
+            return Err(ModelError::Request(format!("slot {slot} is out of range: the model has {} slots", self.opts.slots)));
+        }
+        Ok(())
+    }
+
+    /// Zeroes the slot's conv history and length (its rings and pages need nothing: every key a later row reads is written first).
+    pub fn begin_slot(&mut self, slot: usize) -> Result<(), ModelError> {
+        self.check_slot(slot)?;
+        self.apply_pending()?;
+        if self.live[slot] {
+            return Err(ModelError::Request(format!("slot {slot} is already begun")));
+        }
+        let h = self.cfg.hidden;
+        let per = conv::STATE_ROWS * h * 2;
+        for l in 0..self.cfg.layers {
+            self.kv_conv[l].reset_slot(slot, &self.st)?;
+            self.attn_state[l].memset_range_async(slot * per, per, 0, &self.st)?;
+            self.mlp_state[l].memset_range_async(slot * per, per, 0, &self.st)?;
+        }
+        if !self.tables.blocks_of(slot).is_empty() {
+            self.tables.release(slot);
+            self.table_dirty = true;
+        }
+        self.len[slot] = 0;
+        self.live[slot] = true;
+        Ok(())
+    }
+
+    /// Releases the slot's pages. Idempotent.
+    pub fn end_slot(&mut self, slot: usize) {
+        if slot >= self.opts.slots {
+            return;
+        }
+        if let Some(p) = &mut self.pending {
+            for (i, s) in p.segs.iter().enumerate() {
+                if s.0 == slot {
+                    p.keep[i] = None;
+                }
+            }
+        }
+        if !self.tables.blocks_of(slot).is_empty() {
+            self.tables.release(slot);
+            self.table_dirty = true;
+        }
+        self.live[slot] = false;
+        self.len[slot] = 0;
+    }
+
+    /// The segments of a batch, checked: live distinct slots, each starting at its slot's length, consecutive positions.
+    fn segments(&self, b: &RowBatch, window: bool) -> Result<Vec<(usize, usize, usize, usize)>, ModelError> {
+        if b.rows == 0 || b.ids.len() != b.rows || b.positions.len() != b.rows || b.seq_start.len() != b.seq_slot.len() + 1 {
+            return Err(ModelError::Request("a malformed row batch".into()));
+        }
+        if b.parents.is_some() || b.rope3.is_some() {
+            return Err(ModelError::Request("inkling2 runs chains of text rows (no trees, no M-RoPE rows)".into()));
+        }
+        let cap = if window { self.opts.window_rows } else { self.opts.prefill_rows };
+        if b.rows > cap {
+            return Err(ModelError::Request(format!(
+                "a {} of {} rows (at most {cap})",
+                if window { "window" } else { "prefill chunk" },
+                b.rows
+            )));
+        }
+        let mut seen = vec![false; self.opts.slots];
+        let mut segs = Vec::with_capacity(b.n_seq());
+        for i in 0..b.n_seq() {
+            let slot = b.seq_slot[i] as usize;
+            self.check_slot(slot)?;
+            if !self.live[slot] {
+                return Err(ModelError::Request(format!("slot {slot} was not begun")));
+            }
+            if std::mem::replace(&mut seen[slot], true) {
+                return Err(ModelError::Request(format!("slot {slot} appears twice in one step")));
+            }
+            let r = b.seq_rows(i);
+            if r.is_empty() {
+                return Err(ModelError::Request(format!("slot {slot} has no rows in the step")));
+            }
+            if window && r.len() > SLOT_WINDOW_ROWS {
+                return Err(ModelError::Request(format!(
+                    "slot {slot}: a window of {} rows (at most {SLOT_WINDOW_ROWS} a slot)",
+                    r.len()
+                )));
+            }
+            let first = b.positions[r.start];
+            if first < 0 || first as usize != self.len[slot] {
+                return Err(ModelError::Request(format!(
+                    "slot {slot}: rows start at position {first}, the slot holds {}",
+                    self.len[slot]
+                )));
+            }
+            for (j, row) in r.clone().enumerate() {
+                if b.row_slot[row] as usize != slot || b.positions[row] != first + j as i32 {
+                    return Err(ModelError::Request(format!("slot {slot}: rows are not one run of consecutive positions")));
+                }
+                if b.ids[row] < 0 || b.ids[row] as usize >= self.cfg.vocab {
+                    return Err(ModelError::Request(format!("token {} is outside the vocabulary", b.ids[row])));
+                }
+            }
+            let end = first as usize + r.len();
+            if end > self.opts.max_context {
+                return Err(ModelError::Request(format!(
+                    "slot {slot}: position {end} is past the context of {}",
+                    self.opts.max_context
+                )));
+            }
+            segs.push((slot, r.start, r.len(), first as usize));
+        }
+        Ok(segs)
+    }
+
+    /// Applies the commits of the last window (see the module doc). Must run before anything uploads a new row plan.
+    fn apply_pending(&mut self) -> Result<(), ModelError> {
+        let Some(p) = self.pending.take() else { return Ok(()) };
+        let mut keep = vec![0i32; self.rows.rows()];
+        let mut cds = Vec::new();
+        for (i, &(slot, row0, _, _)) in p.segs.iter().enumerate() {
+            let k = p.keep[i].unwrap_or(0);
+            keep[row0] = k as i32;
+            if k > 0 {
+                cds.push(CommitDesc { slot: slot as i32, row0: (slot * SLOT_WINDOW_ROWS) as i32, accepted: k as i32, _pad: 0 });
+            }
+        }
+        if cds.is_empty() {
+            return Ok(());
+        }
+        let h = self.cfg.hidden;
+        self.stage.upload(&mut self.keep, &keep, &self.st)?;
+        self.stage.upload(&mut self.b.cdesc, &cds, &self.st)?;
+        for l in 0..self.cfg.layers {
+            attn::conv_commit(&self.rows, &self.kv_rec[l], Some(&self.keep), &mut self.kv_conv[l], &self.st)?;
+            conv::commit(&self.attn_rec[l], ConvIn::Bf16, h, &self.b.cdesc, &mut self.attn_state[l], cds.len(), h, &self.st)?;
+            conv::commit(&self.mlp_rec[l], ConvIn::Bf16, h, &self.b.cdesc, &mut self.mlp_state[l], cds.len(), h, &self.st)?;
+        }
+        Ok(())
+    }
+
+    /// Keeps `keep` rows of the slot's segment of the last window (applied before the next step).
+    pub fn commit(&mut self, slot: usize, keep: usize) {
+        let r = (|| -> Result<(), ModelError> {
+            let p = self.pending.as_mut().ok_or_else(|| ModelError::Request(format!("slot {slot} has no window to commit")))?;
+            let i = p
+                .segs
+                .iter()
+                .position(|s| s.0 == slot)
+                .ok_or_else(|| ModelError::Request(format!("slot {slot} was not in the last window")))?;
+            let (_, _, rows, first) = p.segs[i];
+            if keep == 0 || keep > rows || p.keep[i].is_some() {
+                return Err(ModelError::Request(format!(
+                    "slot {slot}: a commit of {keep} rows of a window of {rows} (or a second commit)"
+                )));
+            }
+            p.keep[i] = Some(keep);
+            self.len[slot] = first + keep;
+            Ok(())
+        })();
+        if let Err(e) = r {
+            self.error.get_or_insert(e);
+        }
+    }
+
+    /// Waits for the device; returns the first error a call that could not return one recorded.
+    pub fn flush(&mut self) -> Result<(), ModelError> {
+        self.stage.sync(&self.st)?;
+        match self.error.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Prepares a step: pages, the row plan, the token ids and the conv descriptors.
+    fn prepare(&mut self, b: &RowBatch, segs: &[(usize, usize, usize, usize)], window: bool) -> Result<(), ModelError> {
+        for &(slot, _, n, first) in segs {
+            let before = self.tables.blocks_of(slot).len();
+            self.tables.ensure(slot, first + n).map_err(|e| match e {
+                KvError::OutOfPages { slot, needed, free } => {
+                    ModelError::Request(format!("slot {slot}: the KV pool is out of pages ({needed} needed, {free} free)"))
+                }
+                KvError::ContextTooLong { slot, tokens, max } => {
+                    ModelError::Request(format!("slot {slot}: {tokens} tokens are past the context of {max}"))
+                }
+            })?;
+            self.table_dirty |= self.tables.blocks_of(slot).len() != before;
+        }
+        if self.table_dirty {
+            let lists: Vec<Vec<u32>> = (0..self.opts.slots).map(|s| self.tables.blocks_of(s).to_vec()).collect();
+            self.table.upload_on(&lists, &mut self.stage, &self.st)?;
+            self.table_dirty = false;
+        }
+        self.stage.upload(&mut self.b.ids, &b.ids, &self.st)?;
+        self.rows.upload_on(&b.row_slot, &b.positions, &self.st)?;
+        let mut desc = Vec::with_capacity(b.rows);
+        let mut cds = Vec::with_capacity(segs.len());
+        for &(slot, row0, n, _) in segs {
+            desc.extend((0..n).map(|j| RowDesc { slot: slot as i32, j: j as i32 }));
+            cds.push(CommitDesc { slot: slot as i32, row0: row0 as i32, accepted: n as i32, _pad: 0 });
+        }
+        self.stage.upload(&mut self.b.desc, &desc, &self.st)?;
+        if !window {
+            self.stage.upload(&mut self.b.cdesc, &cds, &self.st)?;
+        }
+        Ok(())
+    }
+
+    /// The forward of a step over every layer: the final norm output lands in `b.xq` `[rows, hidden]`.
+    fn forward(&mut self, n: usize, nseg: usize, window: bool) -> Result<(), ModelError> {
+        let c = &self.cfg;
+        let h = c.hidden;
+        let st = &self.st;
+        let b = &mut self.b;
+        let w = &self.w;
+        let mut dump_hidden: Option<Vec<u16>> = self.dump.as_ref().filter(|_| !window && self.tp.rank == 0).map(|_| Vec::new());
+        let mut dump_router: Option<(Vec<i32>, Vec<f32>)> = dump_hidden.as_ref().map(|_| (Vec::new(), Vec::new()));
+        let grab = |buf: &DevBuf, into: &mut Vec<u16>| -> Result<(), ModelError> {
+            st.sync()?;
+            let mut v = vec![0u16; n * h];
+            buf.download_range(0, &mut v)?;
+            into.extend(v);
+            Ok(())
+        };
+        let mut blk: Vec<usize> = Vec::with_capacity(c.layers / c.attn_res.block);
+        let mut p = 0usize;
+        // SAFETY: every pointer is a live device buffer of at least `n` rows of the sizes given
+        unsafe {
+            glue::embed(w.embed.ptr(), b.ids.ptr(), b.res[p].ptr(), n, h, c.vocab, st)?;
+            glue::rmsnorm(b.res[p].ptr(), w.embed_norm_f32.ptr(), b.res[p].ptr(), n, h, c.rms_norm_eps, st)?;
+        }
+        for l in 0..c.layers {
+            let lw = &w.layers[l];
+            let first = l % c.attn_res.block == 0;
+            if let Some(v) = dump_hidden.as_mut() {
+                grab(&b.res[p], v)?;
+            }
+            // the attention input(s)
+            if l == 0 {
+                let g = lw.attn_norm_f32.as_ref().expect("layer 0 keeps its attn_norm as f32");
+                // SAFETY: as above
+                unsafe { glue::rmsnorm(b.res[p].ptr(), g.ptr(), b.xq.ptr(), n, h, c.rms_norm_eps, st)? };
+            } else {
+                let srcs: Vec<&DevBuf> = blk.iter().map(|&i| &b.res[i]).chain([&b.res[p]]).collect();
+                let gam: Vec<&DevBuf> = lw.attn_gammas.iter().collect();
+                let q = lw.attn_query.as_ref().expect("a query in front of every layer but the first");
+                if lw.global {
+                    mix(&srcs, None, q, &gam, &mut [&mut b.xq, &mut b.xk, &mut b.xv], n, h, h, h, st)?;
+                } else {
+                    mix(&srcs, None, q, &gam, &mut [&mut b.xq], n, h, h, h, st)?;
+                }
+            }
+            let (xk, xv) = if lw.global { (&b.xk, &b.xv) } else { (&b.xq, &b.xq) };
+            linear(&b.xq, h, &lw.w_q, &mut b.qb, QB_LD, n, h, QB_COLS, LinOut::Bf16, st)?;
+            linear(xk, h, &lw.w_k, &mut b.kb, KB_LD, n, h, lw.kv_cols, LinOut::Bf16, st)?;
+            linear(xv, h, &lw.w_v, &mut b.vb, KB_LD, n, h, lw.kv_cols, LinOut::Bf16, st)?;
+            let qc = attn::Q_ROW;
+            let proj = Proj {
+                q: Mat::new(&b.qb, 0, QB_LD),
+                gate: Mat::new(&b.qb, qc, QB_LD),
+                r: Mat::new(&b.qb, 2 * qc, QB_LD),
+                sink: Mat::new(&b.qb, 2 * qc + attn::N_Q_HEADS * attn::D_REL, QB_LD),
+                k: Mat::new(&b.kb, 0, KB_LD),
+                v: Mat::new(&b.vb, 0, KB_LD),
+                dyn_k: lw.global.then(|| Mat::new(&b.kb, attn::KV_ROW / 2, KB_LD)),
+                dyn_v: lw.global.then(|| Mat::new(&b.vb, attn::KV_ROW / 2, KB_LD)),
+            };
+            let kind = if lw.global { LayerKind::Global } else { LayerKind::Local };
+            let aw = LayerWeights {
+                kind,
+                q_scale: &lw.q_scale,
+                r_scale: &lw.r_scale,
+                rel_proj: &lw.rel_proj,
+                k_conv: &lw.k_conv,
+                v_conv: &lw.v_conv,
+            };
+            {
+                let kv = match (self.global_of[l], self.local_of[l]) {
+                    (Some(g), _) => Kv::Global(&self.kv[g], &self.table),
+                    (_, Some(r)) => Kv::Local(&self.rings[r]),
+                    _ => unreachable!("every layer is local or global"),
+                };
+                let rec = if window { &mut self.kv_rec[l] } else { &mut b.rec_pf };
+                attn::prologue(&aw, &proj, &self.rows, &self.kv_conv[l], &kv, &mut self.ascr, rec, st)?;
+                if !window {
+                    attn::conv_commit(&self.rows, &b.rec_pf, None, &mut self.kv_conv[l], st)?;
+                }
+                attn::attention(&proj, &self.rows, &kv, &mut self.ascr, None, &mut b.ao, qc, st)?;
+            }
+            if let Some(r) = self.local_of[l] {
+                attn::ring_write(&self.rows, &self.ascr, &mut self.rings[r], st)?;
+            }
+            // the output projection's rank partial, the all-reduce, the attention output conv
+            linear(&b.ao, qc, &lw.w_o, &mut b.part, h, n, qc, h, LinOut::F32OfBf16, st)?;
+            self.comm.sum(&mut b.part, n * h, st)?;
+            let rec = window.then(|| (&mut self.attn_rec[l], SLOT_WINDOW_ROWS));
+            lw.attn_sconv.forward(
+                &b.part,
+                ConvIn::F32,
+                h,
+                &b.desc,
+                &self.attn_state[l],
+                Some((&mut b.aconv, h)),
+                None,
+                rec,
+                n,
+                st,
+            )?;
+            if !window {
+                conv::commit(&b.part, ConvIn::F32, h, &b.cdesc, &mut self.attn_state[l], nseg, h, st)?;
+            }
+            if first {
+                blk.push(p);
+            }
+            // the MoE input
+            {
+                let last = if first { &b.aconv } else { &b.res[p] };
+                let srcs: Vec<&DevBuf> = blk.iter().map(|&i| &b.res[i]).chain([last]).collect();
+                let addend = (!first).then_some(&b.aconv);
+                mix(&srcs, addend, &lw.mlp_query, &[&lw.mlp_norm], &mut [&mut b.xm], n, h, h, h, st)?;
+            }
+            lw.router.route(&b.xm, n, &mut b.rlogits, &mut b.pick, &mut b.wts, None, st)?;
+            if let Some((idx, wt)) = dump_router.as_mut() {
+                st.sync()?;
+                let k = c.experts_per_tok;
+                let mut a = vec![0i32; n * k];
+                let mut bw = vec![0f32; n * k];
+                b.pick.download_range(0, &mut a)?;
+                b.wts.download_range(0, &mut bw)?;
+                idx.extend(a);
+                wt.extend(bw);
+            }
+            if window {
+                lw.experts.run_softcap_partial(
+                    &b.xm,
+                    n,
+                    &b.pick,
+                    &b.wts,
+                    SoftcapAct::INKLING2,
+                    &mut self.moe_dec,
+                    &mut self.own,
+                    &mut b.part,
+                    st,
+                )?;
+            } else {
+                lw.experts.run_prefill_softcap_partial(
+                    &b.xm,
+                    n,
+                    &b.pick,
+                    &b.wts,
+                    SoftcapAct::INKLING2,
+                    &mut self.moe_pf,
+                    &mut self.own,
+                    &mut b.part,
+                    st,
+                )?;
+            }
+            self.comm.sum(&mut b.part, n * h, st)?;
+            let pn = (0..b.res.len()).find(|i| *i != p && !blk.contains(i)).expect("a free residual buffer");
+            {
+                let (pv, pout) = pair(&mut b.res, p, pn);
+                let res = Residual { p: (!first).then_some(pv), a: &b.aconv, p_out: pout, ld: h };
+                let rec = window.then(|| (&mut self.mlp_rec[l], SLOT_WINDOW_ROWS));
+                lw.mlp_sconv.forward(&b.part, ConvIn::F32, h, &b.desc, &self.mlp_state[l], None, Some(res), rec, n, st)?;
+            }
+            if !window {
+                conv::commit(&b.part, ConvIn::F32, h, &b.cdesc, &mut self.mlp_state[l], nseg, h, st)?;
+            }
+            p = pn;
+        }
+        if let Some(v) = dump_hidden.as_mut() {
+            grab(&b.res[p], v)?;
+        }
+        // the final mix and norm
+        let srcs: Vec<&DevBuf> = blk.iter().map(|&i| &b.res[i]).chain([&b.res[p]]).collect();
+        mix(&srcs, None, &w.output_query, &[&w.norm], &mut [&mut b.xq], n, h, h, h, st)?;
+        if let (Some(hid), Some((idx, wt))) = (dump_hidden, dump_router) {
+            let mut fin = Vec::new();
+            grab(&b.xq, &mut fin)?;
+            self.write_rank0_dump(n, &hid, &fin, &idx, &wt)?;
+        }
+        Ok(())
+    }
+
+    /// The gathered top `count` of rows `0..m` of `b.h_rows` (or of `b.xq` when `from_xq`): the rank's shard, its top-k into the
+    /// exchange (the other ranks' blocks `-0.0`), the all-reduce as the gather, the merge.
+    fn vocab_tail(&mut self, m: usize, count: usize, from_xq: bool) -> Result<Candidates, ModelError> {
+        let (h, st, b) = (self.cfg.hidden, &self.st, &mut self.b);
+        let shard = Shard::of(self.tp.rank, self.tp.ranks);
+        let x = if from_xq { &b.xq } else { &b.h_rows };
+        vocab::unembed(x, &self.w.unembed, &mut b.logits, shard.n, m, h, shard, st)?;
+        vocab::topk_local(&b.logits, shard.n, shard, count, self.tp.rank, self.tp.ranks, m, true, &mut b.exch, st)?;
+        self.comm.sum(&mut b.exch, self.tp.ranks * m * count * 2, st)?;
+        vocab::topk_merge(&b.exch, self.tp.ranks, m, count, &mut b.tvals, &mut b.tids, st)?;
+        self.stage.sync(st)?;
+        let mut vals = vec![0f32; m * count];
+        let mut ids = vec![0i32; m * count];
+        b.tvals.download_range(0, &mut vals)?;
+        b.tids.download_range(0, &mut ids)?;
+        Ok(Candidates { rows: m, count, ids, vals })
+    }
+
+    /// One prefill chunk; the candidates of batch row `want` when asked. The slots' state advances by every row.
+    pub fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
+        self.apply_pending()?;
+        let segs = self.segments(b, false)?;
+        if want.is_some_and(|r| r >= b.rows) {
+            return Err(ModelError::Request(format!("candidates of row {want:?} of a chunk of {}", b.rows)));
+        }
+        self.prepare(b, &segs, false)?;
+        self.forward(b.rows, segs.len(), false)?;
+        for &(slot, _, n, first) in &segs {
+            self.len[slot] = first + n;
+        }
+        if self.dump.is_some() {
+            self.write_logits_dump(b, &segs)?;
+        }
+        let out = match want {
+            None => {
+                self.stage.sync(&self.st)?;
+                None
+            }
+            Some(r) => {
+                let row = self.cfg.hidden * 2;
+                self.b.h_rows.copy_from_at(0, &self.b.xq, r * row, row, &self.st)?;
+                Some(self.vocab_tail(1, MAX_CANDIDATES, false)?)
+            }
+        };
+        Ok(out)
+    }
+
+    /// A window: candidates for every row; the conv states wait for `commit`.
+    pub fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
+        self.apply_pending()?;
+        if count == 0 || count > MAX_CANDIDATES {
+            return Err(ModelError::Request(format!("candidate count must be 1..={MAX_CANDIDATES}, got {count}")));
+        }
+        let segs = self.segments(b, true)?;
+        self.prepare(b, &segs, true)?;
+        self.forward(b.rows, segs.len(), true)?;
+        let c = self.vocab_tail(b.rows, count, true)?;
+        self.pending = Some(Pending { keep: vec![None; segs.len()], segs });
+        Ok(c)
+    }
+
+    fn dump_path(&self, ext: &str) -> PathBuf {
+        let d = self.dump.as_ref().expect("dumping");
+        d.dir.join(format!("chunk{:05}.{ext}", d.chunk))
+    }
+
+    /// Rank 0's per-layer partial blocks, the final norm output and the router picks of the chunk just run.
+    fn write_rank0_dump(&self, n: usize, hidden: &[u16], fin: &[u16], idx: &[i32], wt: &[f32]) -> Result<(), ModelError> {
+        let le16 = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let io = |e: std::io::Error| ModelError::Config(format!("{DUMP_ENV}: {e}"));
+        debug_assert_eq!(hidden.len(), (self.cfg.layers + 1) * n * self.cfg.hidden);
+        std::fs::write(self.dump_path("hidden.bf16"), le16(hidden)).map_err(io)?;
+        std::fs::write(self.dump_path("hfinal.bf16"), le16(fin)).map_err(io)?;
+        std::fs::write(self.dump_path("router_idx.i32"), idx.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+            .map_err(io)?;
+        std::fs::write(self.dump_path("router_w.f32"), wt.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+            .map_err(io)?;
+        Ok(())
+    }
+
+    /// The chunk's soft-capped logits of this rank's shard for every row, and its description.
+    fn write_logits_dump(&mut self, b: &RowBatch, segs: &[(usize, usize, usize, usize)]) -> Result<(), ModelError> {
+        let shard = Shard::of(self.tp.rank, self.tp.ranks);
+        let (h, wr) = (self.cfg.hidden, self.opts.window_rows);
+        let mut out: Vec<u8> = Vec::with_capacity(b.rows * shard.n * 4);
+        let mut at = 0;
+        while at < b.rows {
+            let m = wr.min(b.rows - at);
+            self.b.h_rows.copy_from_at(0, &self.b.xq, at * h * 2, m * h * 2, &self.st)?;
+            vocab::unembed(&self.b.h_rows, &self.w.unembed, &mut self.b.logits, shard.n, m, h, shard, &self.st)?;
+            self.st.sync()?;
+            let mut v = vec![0f32; m * shard.n];
+            self.b.logits.download_range(0, &mut v)?;
+            out.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+            at += m;
+        }
+        let io = |e: std::io::Error| ModelError::Config(format!("{DUMP_ENV}: {e}"));
+        std::fs::write(self.dump_path("logits.f32"), out).map_err(io)?;
+        let (slot, first) = (segs[0].0, segs[0].3);
+        let meta = serde_json::json!({
+            "slot": slot,
+            "first": first,
+            "rows": b.rows,
+            "segments": segs.len(),
+            "tokens": b.ids,
+            "vocab_base": shard.base,
+            "vocab_cols": shard.n,
+        });
+        std::fs::write(self.dump_path("json"), meta.to_string()).map_err(io)?;
+        if let Some(d) = self.dump.as_mut() {
+            d.chunk += 1;
+        }
+        Ok(())
+    }
+}

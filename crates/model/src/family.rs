@@ -202,6 +202,15 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // Inkling 2 vision tower + 2x2 merge projector (`gb_cuda::inkling2::vision`, `families::inkling2::vision`; gates `crates/model/tests/
     // inkling2_vision.rs`): per-token cos vs HF fp32 min >= 0.9954 / mean >= 0.99966 on the fixtures, batch == solo bits; preprocessing exact
     "vision_inkling2",
+    // Inkling 2 Small's four-rank group (`families::inkling2::{model, tp}`): the forward of one rank over the kernels above, the
+    // lockstep runtime with the one-shot rank-order collective, the boot gate (split pack identity, int8 KV). Measured on four GB10
+    // (recipe Inkling-2-Small-EXL3-4bpw-4x-DGX-Spark, bench/records/2026-11-17-inkling2-tp4-base, engine 0f0d9fe): greedy tokens equal
+    // the fp64 oracle on all 3 fixtures (one excused near-tie, margin 0.047); logits KL mean 4.6e-4 / 4.2e-3 / 1.2e-2, top-1
+    // 1.0 / 0.959 / 0.975 (the oracle keeps bf16 KV and fp64 experts; this engine int8 KV and fp16 expert intermediates, and
+    // router flips at margins <= 0.07 move single rows: the hidden/h_final cosine gates of compare.py, 0.999 per row, are not met at
+    // those rows); concurrent (4 slots) == solo, prefill chunk 1000 == 4096 and two boots byte-identical on generated ids (128
+    // tokens of 4 prompts up to 8,334 tokens); needles retrieved at 210K and at 1,047,598 tokens (one lane, 1,802 s).
+    "inkling2_tp4",
 ];
 
 /// Components of `required` that are not built, in the order given.

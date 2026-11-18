@@ -814,6 +814,40 @@ fn apply_family_defaults(a: &mut Args) {
             }
         }
     }
+    if family.id() == "inkling2" {
+        // the family keeps its global layers' KV in int8 pages only: the default, and the gate refuses any other value by name
+        if std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none() {
+            std::env::set_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV, gb_cuda::nemotron_attn::KvDtype::Int8.name());
+        }
+        // four long-context lanes, each admitted at its whole window
+        if a.slots_auto {
+            a.slots = 4;
+        }
+        for alias in ["inkling2", "inkling-2-small", "Inkling-2-Small-EXL3-4bpw", "0xSero/Inkling-2-Small-EXL3-4bpw", "default"] {
+            if a.name != alias && !a.model_aliases.iter().any(|s| s == alias) {
+                a.model_aliases.push(alias.to_string());
+            }
+        }
+        if a.max_model_len > 524_288 {
+            // a prompt of a million tokens prefills for tens of minutes
+            for t in [&mut a.request_timeout_secs, &mut a.prefill_budget_secs, &mut a.decision_timeout_secs] {
+                if *t == 1800 {
+                    *t = 14_400;
+                }
+            }
+            if a.queue_timeout_secs == 300 {
+                a.queue_timeout_secs = 14_400;
+            }
+        }
+        // a follower that loaded its shard before rank 0 hears nothing until rank 0's own load ends (tens of seconds apart on a
+        // node whose page cache is cold), and one prefill slice at a million tokens is silent for seconds: the group is lost by the
+        // collective's health probe and the links' EOF, not by a 15 s silence (DeepSeek-V4.1's long-context rule)
+        if let Some(tp) = &mut a.tp {
+            if tp.peer_timeout < Duration::from_secs(14_400) {
+                tp.peer_timeout = Duration::from_secs(14_400);
+            }
+        }
+    }
     if a.vision && plan.unbuilt_vision().is_some() {
         eprintln!("rexl3 event=vision_disabled family={} reason=tower_not_built", family.id());
         a.vision = false;

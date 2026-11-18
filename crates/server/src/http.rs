@@ -1978,19 +1978,25 @@ async fn completions(
         return sse_response(erx, guard, s.sse_keepalive, deadline, s.handle.metrics.clone());
     }
     let mut text = String::new();
+    let mut ids_all: Vec<u32> = Vec::new();
     while let Some(o) = rx.recv().await {
         match o {
-            Out::Text { reasoning, content, .. } => {
+            Out::Text { reasoning, content, ids, .. } => {
                 text.push_str(&reasoning);
                 text.push_str(&content);
+                ids_all.extend(ids);
             }
             Out::Done { finish, usage, error } => {
                 if let Some(e) = error {
                     return err(seq_error(&e));
                 }
+                let mut choice = json!({"index": 0, "text": text, "finish_reason": finish});
+                if p.return_token_ids {
+                    choice["token_ids"] = json!(ids_all);
+                }
                 return Json(
                     json!({"id": id, "object": "text_completion", "created": created, "model": model, "system_fingerprint": fp(),
-                                   "choices": [{"index": 0, "text": text, "finish_reason": finish}], "usage": usage}),
+                                   "choices": [choice], "usage": usage}),
                 )
                 .into_response();
             }
