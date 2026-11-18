@@ -846,7 +846,9 @@ fn refuse_tensor_parallel(family: &dyn crate::family::ModelFamily, o: &ServeOpti
         )));
     }
     tp.validate_for(family.id(), family.max_tp_ranks()).map_err(ModelError::Config)?;
-    if tp.rank != want_rank {
+    // `want_rank` 0 is the serving entry point; 1 is the follower entry point, which every rank above 0 of a group takes
+    let right_entry = if want_rank == 0 { tp.rank == 0 } else { tp.rank >= 1 };
+    if !right_entry {
         return Err(ModelError::Config(if want_rank == 0 {
             format!("--tp-rank {} serves no HTTP front end: it follows rank 0 (serve::start_follower)", tp.rank)
         } else {
@@ -1508,6 +1510,11 @@ mod tests {
         // a group above the family's cap is refused naming the family and the cap; at the cap it is served
         let big = |ranks, rank| Some(TpOptions::new(ranks, rank, "192.0.2.1:29600"));
         assert!(refuse_tensor_parallel(&fam, &with_tp(big(4, 0)), 0).is_ok());
+        // every rank above 0 of a larger group follows
+        for rank in 1..4 {
+            assert!(refuse_tensor_parallel(&fam, &with_tp(big(4, rank)), 1).is_ok(), "rank {rank} of 4 follows");
+            assert!(refuse_tensor_parallel(&fam, &with_tp(big(4, rank)), 0).is_err(), "rank {rank} of 4 does not serve");
+        }
         let e = refuse_tensor_parallel(&fam, &with_tp(big(5, 0)), 0).unwrap_err().to_string();
         assert!(e.contains("toy") && e.contains("at most 4 ranks") && e.contains("--tp-ranks 5"), "{e}");
         let e = refuse_tensor_parallel(&fam, &with_tp(big(5, 3)), 1).unwrap_err().to_string();
