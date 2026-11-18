@@ -1,0 +1,359 @@
+//! One rank's weights on the device, read from the rank's pack folder by the bind's plan ([`super::bind`]): the plain tensors at
+//! the rank's slices (contiguous copies of every column cut: the `wo` columns of the rank's heads, the dynamic convs' `static_w`
+//! columns), the q-side projections fused into one matrix, the residual queries pre-scaled once (the numerics notes U10), the norms the
+//! fused mixes take as bf16 and the two plain RMSNorms (`embed_norm`, layer 0's `attn_norm`) as f32, and the rank's routed experts
+//! (`E mod R == r`, [`gb_cuda::inkling2::moe::ownership`]) as one owned EXL3 bank a layer. The vision tower is not loaded (this
+//! engine serves text; the tower is the vision component's). Every file is evicted from the page cache once read, so the boot's
+//! `MemAvailable` is what the weights leave.
+
+use super::bind::{AttnNorms, Cut, Inkling2Weights, KvConv, Tensor};
+use super::config::Inkling2Config;
+use super::inventory::PackInventory;
+use super::memory::{KB_LD, QB_COLS};
+use crate::error::ModelError;
+use gb_cuda::inkling2::conv::ShortConv;
+use gb_cuda::inkling2::mix::prescale_query;
+use gb_cuda::inkling2::moe::{dims as moe_dims, ownership};
+use gb_cuda::inkling2::router::Router;
+use gb_cuda::moe::MoeExperts;
+use gb_cuda::DevBuf;
+use gb_exl3::checkpoint::{Checkpoint, LoadedGroup};
+use std::collections::BTreeSet;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+/// One layer of one rank.
+pub struct DevLayer {
+    pub index: usize,
+    pub global: bool,
+    /// The bf16 gammas of the attention-input mix: `attn_norm` (local), `q/k/v_input_norm` (global).
+    pub attn_gammas: Vec<DevBuf>,
+    /// The pre-scaled f32 query of the attention-input mix (`attn_queries.{index - 1}`), `[1 or 3, hidden]`; `None` on layer 0.
+    pub attn_query: Option<DevBuf>,
+    /// Layer 0 only: `attn_norm` as f32 for the plain RMSNorm (no mix in front of the first layer).
+    pub attn_norm_f32: Option<DevBuf>,
+    /// `[q (1536) | gate (1536) | r (192) | sink (12)]` rows of the rank, `[QB_COLS, hidden]` bf16.
+    pub w_q: DevBuf,
+    /// `[k (256) | dyn taps (8, global only)]` rows, `[256 or 264, hidden]` bf16; the same for v.
+    pub w_k: DevBuf,
+    pub w_v: DevBuf,
+    pub kv_cols: usize,
+    /// The rank's `wo` columns, contiguous: `[hidden, 1536]` bf16.
+    pub w_o: DevBuf,
+    pub q_scale: DevBuf,
+    pub r_scale: DevBuf,
+    pub rel_proj: DevBuf,
+    /// Local: `k/v_sconv.weight` `[256][4]`; global: `static_w` `[4][256]`.
+    pub k_conv: DevBuf,
+    pub v_conv: DevBuf,
+    pub attn_sconv: ShortConv,
+    pub mlp_query: DevBuf,
+    pub mlp_norm: DevBuf,
+    pub mlp_sconv: ShortConv,
+    pub router: Router,
+    pub experts: MoeExperts,
+}
+
+/// One rank's weights.
+pub struct DevWeights {
+    pub rank: usize,
+    pub ranks: usize,
+    /// The whole token embedding `[vocab, hidden]` bf16 (every rank looks every token up itself).
+    pub embed: DevBuf,
+    pub embed_norm_f32: DevBuf,
+    pub layers: Vec<DevLayer>,
+    pub output_query: DevBuf,
+    pub norm: DevBuf,
+    /// The rank's unembedding rows `[vocab / R, hidden]` bf16.
+    pub unembed: DevBuf,
+    /// Device bytes the weights hold.
+    pub bytes: u64,
+}
+
+/// The pack folder's reader: positional reads of the inventory's tensors.
+struct Reader<'a> {
+    dir: &'a Path,
+    inv: &'a PackInventory,
+}
+
+impl Reader<'_> {
+    fn path_of(&self, file: u16) -> PathBuf {
+        self.dir.join(&self.inv.files[file as usize])
+    }
+
+    /// The rank's slice of `t` as stored bytes, contiguous (a column cut is gathered row by row).
+    fn bytes(&self, t: &Tensor) -> Result<Vec<u8>, ModelError> {
+        let info = self
+            .inv
+            .plain
+            .get(&t.path)
+            .ok_or_else(|| ModelError::Config(format!("inkling2: `{}` is not in the pack", t.path)))?;
+        let path = self.path_of(info.file);
+        let f = std::fs::File::open(&path).map_err(|e| ModelError::Config(format!("{}: {e}", path.display())))?;
+        let el = t.dtype.bytes() as usize;
+        let row: usize = t.shape[1..].iter().product::<usize>().max(1);
+        let io = |e: std::io::Error| ModelError::Config(format!("{}: reading `{}`: {e}", path.display(), t.path));
+        match &t.cut {
+            Cut::Whole => {
+                let mut b = vec![0u8; info.bytes as usize];
+                f.read_exact_at(&mut b, info.offset).map_err(io)?;
+                Ok(b)
+            }
+            Cut::Rows(r) => {
+                let mut b = vec![0u8; r.len() * row * el];
+                f.read_exact_at(&mut b, info.offset + (r.start * row * el) as u64).map_err(io)?;
+                Ok(b)
+            }
+            Cut::Cols(c) => {
+                let last = *t.shape.last().expect("a column cut of a scalar");
+                let rows: usize = t.shape[..t.shape.len() - 1].iter().product::<usize>().max(1);
+                let mut b = vec![0u8; rows * c.len() * el];
+                for i in 0..rows {
+                    let at = info.offset + ((i * last + c.start) * el) as u64;
+                    f.read_exact_at(&mut b[i * c.len() * el..(i + 1) * c.len() * el], at).map_err(io)?;
+                }
+                Ok(b)
+            }
+        }
+    }
+
+    fn dev(&self, t: &Tensor, total: &mut u64) -> Result<DevBuf, ModelError> {
+        let b = self.bytes(t)?;
+        *total += b.len() as u64;
+        Ok(DevBuf::from_slice(&b)?)
+    }
+
+    /// An f32 tensor pre-scaled as a residual query.
+    fn query(&self, t: &Tensor, hidden: usize, total: &mut u64) -> Result<DevBuf, ModelError> {
+        let b = self.bytes(t)?;
+        let q: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let q = prescale_query(&q, hidden);
+        *total += (q.len() * 4) as u64;
+        Ok(DevBuf::from_slice(&q)?)
+    }
+
+    /// A bf16 tensor as f32 values (exact).
+    fn f32_of_bf16(&self, t: &Tensor, total: &mut u64) -> Result<DevBuf, ModelError> {
+        let b = self.bytes(t)?;
+        let v: Vec<f32> = b.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect();
+        *total += (v.len() * 4) as u64;
+        Ok(DevBuf::from_slice(&v)?)
+    }
+
+    /// Several row slices stacked into one matrix.
+    fn stacked(&self, parts: &[&Tensor], total: &mut u64) -> Result<DevBuf, ModelError> {
+        let mut b = Vec::new();
+        for t in parts {
+            b.extend(self.bytes(t)?);
+        }
+        *total += b.len() as u64;
+        Ok(DevBuf::from_slice(&b)?)
+    }
+}
+
+fn u16s(b: &[u8]) -> Vec<u16> {
+    b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+}
+
+/// Drops `files` from the page cache (they were read once; the boot's memory must not count them).
+pub fn evict(files: impl IntoIterator<Item = PathBuf>) {
+    for p in files {
+        #[cfg(target_os = "linux")]
+        if let Ok(f) = std::fs::File::open(&p) {
+            use std::os::fd::AsRawFd;
+            // SAFETY: a valid descriptor; the advice changes no data
+            unsafe {
+                libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = p;
+    }
+}
+
+/// Threads that read one layer's expert groups.
+const READ_THREADS: usize = 8;
+
+/// Reads `prefixes` (EXL3 groups) on [`READ_THREADS`] threads, in order.
+fn load_groups(ck: &Checkpoint, prefixes: &[String]) -> Result<Vec<LoadedGroup>, ModelError> {
+    let chunk = prefixes.len().div_ceil(READ_THREADS).max(1);
+    let parts: Vec<Result<Vec<LoadedGroup>, String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = prefixes
+            .chunks(chunk)
+            .map(|c| s.spawn(move || c.iter().map(|p| ck.load_group(p).map_err(|e| format!("{p}: {e}"))).collect()))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a reader thread panicked".into()))).collect()
+    });
+    let mut out = Vec::with_capacity(prefixes.len());
+    for p in parts {
+        out.extend(p.map_err(|e| ModelError::Config(format!("inkling2: {e}")))?);
+    }
+    Ok(out)
+}
+
+/// Device bytes of an owned expert bank as `MoeExperts::from_groups` uploads it: the trellises and the fp16 scales.
+fn group_bytes(g: &LoadedGroup) -> u64 {
+    (g.trellis.len() * 2 + (g.suh.len() + g.svh.len()) * 2) as u64
+}
+
+/// Loads rank `w.rank`'s weights from `dir`. `ck` is the scan the inventory came from.
+pub fn load(
+    cfg: &Inkling2Config,
+    dir: &Path,
+    ck: &Checkpoint,
+    inv: &PackInventory,
+    w: &Inkling2Weights,
+) -> Result<DevWeights, ModelError> {
+    let rd = Reader { dir, inv };
+    let mut total = 0u64;
+    let h = cfg.hidden;
+    let t0 = std::time::Instant::now();
+    let embed = rd.dev(&w.embed, &mut total)?;
+    let embed_norm_f32 = rd.f32_of_bf16(&w.embed_norm, &mut total)?;
+    let own =
+        ownership(cfg.experts, w.rank, w.ranks).map_err(|e| ModelError::Config(format!("inkling2: expert ownership: {e}")))?;
+    let mut layers = Vec::with_capacity(cfg.layers);
+    for (l, lw) in w.layers.iter().enumerate() {
+        let a = &lw.attn;
+        let global = cfg.is_global(l);
+        let attn_gammas = match &lw.norms {
+            AttnNorms::Local { attn_norm } => vec![rd.dev(attn_norm, &mut total)?],
+            AttnNorms::Global { q, k, v } => vec![rd.dev(q, &mut total)?, rd.dev(k, &mut total)?, rd.dev(v, &mut total)?],
+        };
+        let attn_norm_f32 = match (&lw.norms, l) {
+            (AttnNorms::Local { attn_norm }, 0) => Some(rd.f32_of_bf16(attn_norm, &mut total)?),
+            _ => None,
+        };
+        let attn_query = if l == 0 { None } else { Some(rd.query(&w.attn_res.attn_queries[l - 1], h, &mut total)?) };
+        let w_q = rd.stacked(&[&a.wq, &a.gate, &a.wr, &a.sink], &mut total)?;
+        if w_q.bytes() != QB_COLS * h * 2 {
+            return Err(ModelError::Config(format!(
+                "inkling2: layer {l}: the fused q-side projection is {} bytes, the step buffers expect {QB_COLS} rows",
+                w_q.bytes()
+            )));
+        }
+        let (w_k, w_v, k_conv, v_conv, kv_cols) = match (&a.k_conv, &a.v_conv) {
+            (KvConv::Static { weight: kw }, KvConv::Static { weight: vw }) => {
+                (rd.dev(&a.wk, &mut total)?, rd.dev(&a.wv, &mut total)?, rd.dev(kw, &mut total)?, rd.dev(vw, &mut total)?, 256)
+            }
+            (KvConv::Dynamic { static_w: ks, weight_proj: kp }, KvConv::Dynamic { static_w: vs, weight_proj: vp }) => (
+                rd.stacked(&[&a.wk, kp], &mut total)?,
+                rd.stacked(&[&a.wv, vp], &mut total)?,
+                rd.dev(ks, &mut total)?,
+                rd.dev(vs, &mut total)?,
+                KB_LD,
+            ),
+            _ => return Err(ModelError::Config(format!("inkling2: layer {l}: the K and V convs are of different kinds"))),
+        };
+        let w_o = rd.dev(&a.wo, &mut total)?;
+        let q_scale = rd.dev(&a.q_scale, &mut total)?;
+        let r_scale = rd.dev(&a.r_scale, &mut total)?;
+        let rel_proj = rd.dev(&a.rel_proj, &mut total)?;
+        let conv = |t: &Tensor, total: &mut u64| -> Result<ShortConv, ModelError> {
+            let b = rd.bytes(t)?;
+            *total += b.len() as u64;
+            Ok(ShortConv::new(&u16s(&b), h)?)
+        };
+        let attn_sconv = conv(&lw.attn_sconv, &mut total)?;
+        let mlp_sconv = conv(&lw.mlp_sconv, &mut total)?;
+        let mlp_query = rd.query(&w.attn_res.mlp_queries[l], h, &mut total)?;
+        let mlp_norm = rd.dev(&lw.mlp_norm, &mut total)?;
+        let gate = rd.dev(&lw.router, &mut total)?;
+        let bias = rd.dev(&lw.router_bias, &mut total)?;
+        let router = Router::from_device(gate, bias, h, cfg.experts_per_tok, cfg.route_scale)?;
+        // the rank's experts, ascending by global id (the ownership's local order)
+        let ids: Vec<u32> = lw.experts.iter().map(|e| e.id).collect();
+        if ids.iter().map(|&e| e as usize).ne(own.owned().iter().map(|&e| e as usize)) {
+            return Err(ModelError::Config(format!("inkling2: layer {l}: the bound experts are not the rank's owned set")));
+        }
+        let prefixes =
+            |f: &dyn Fn(&super::bind::Expert) -> &str| -> Vec<String> { lw.experts.iter().map(|e| f(e).to_string()).collect() };
+        let gate = load_groups(ck, &prefixes(&|e| &e.gate.prefix))?;
+        let up = load_groups(ck, &prefixes(&|e| &e.up.prefix))?;
+        let down = load_groups(ck, &prefixes(&|e| &e.down.prefix))?;
+        total += gate.iter().chain(&up).chain(&down).map(group_bytes).sum::<u64>();
+        let experts = MoeExperts::from_groups_owned(&gate, &up, &down, moe_dims(), own.clone())
+            .map_err(|e| ModelError::Config(format!("inkling2: layer {l}: the owned expert bank cannot be built: {e}")))?;
+        drop((gate, up, down));
+        // this layer's expert shards are read: out of the page cache
+        let files: BTreeSet<u16> =
+            lw.experts.iter().flat_map(|e| [&e.gate, &e.up, &e.down]).map(|g| g.info.trellis.file).collect();
+        evict(files.into_iter().map(|f| rd.path_of(f)));
+        layers.push(DevLayer {
+            index: l,
+            global,
+            attn_gammas,
+            attn_query,
+            attn_norm_f32,
+            w_q,
+            w_k,
+            w_v,
+            kv_cols,
+            w_o,
+            q_scale,
+            r_scale,
+            rel_proj,
+            k_conv,
+            v_conv,
+            attn_sconv,
+            mlp_query,
+            mlp_norm,
+            mlp_sconv,
+            router,
+            experts,
+        });
+        if l % 8 == 7 {
+            eprintln!(
+                "rexl3 event=inkling2_load rank={} layers={} gib={:.2} s={:.1}",
+                w.rank,
+                l + 1,
+                total as f64 / (1u64 << 30) as f64,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+    let output_query = rd.query(&w.attn_res.output_query, h, &mut total)?;
+    let norm = rd.dev(&w.norm, &mut total)?;
+    let unembed = rd.dev(&w.unembed, &mut total)?;
+    // every file of the folder this rank read from: out of the page cache
+    evict(inv.files.iter().map(|f| dir.join(f)));
+    gb_cuda::rt::device_sync()?;
+    Ok(DevWeights { rank: w.rank, ranks: w.ranks, embed, embed_norm_f32, layers, output_query, norm, unembed, bytes: total })
+}
+
+/// Device bytes rank `rank`'s weights take, from the bind alone (no read): what the memory plan takes out before it prices the
+/// KV pool. The fused and pre-scaled copies are the same size as the slices they replace; the f32 norms and the expert scales
+/// (fp16 on the device) are counted as loaded.
+pub fn weight_bytes(cfg: &Inkling2Config, w: &Inkling2Weights) -> u64 {
+    let mut t = 0u64;
+    let plain = |t: &Tensor| t.local_bytes();
+    t += plain(&w.embed) + 2 * plain(&w.embed_norm) + plain(&w.norm) + plain(&w.unembed) + plain(&w.attn_res.output_query);
+    for (l, lw) in w.layers.iter().enumerate() {
+        let a = &lw.attn;
+        t += match &lw.norms {
+            AttnNorms::Local { attn_norm } => plain(attn_norm) * if l == 0 { 3 } else { 1 },
+            AttnNorms::Global { q, k, v } => plain(q) + plain(k) + plain(v),
+        };
+        if l > 0 {
+            t += plain(&w.attn_res.attn_queries[l - 1]);
+        }
+        t += plain(&w.attn_res.mlp_queries[l]);
+        for x in [&a.wq, &a.wr, &a.gate, &a.sink, &a.wk, &a.wv, &a.wo, &a.q_scale, &a.r_scale, &a.rel_proj] {
+            t += plain(x);
+        }
+        for c in [&a.k_conv, &a.v_conv] {
+            t += match c {
+                KvConv::Static { weight } => plain(weight),
+                KvConv::Dynamic { static_w, weight_proj } => plain(static_w) + plain(weight_proj),
+            };
+        }
+        t += plain(&lw.attn_sconv) + plain(&lw.mlp_sconv) + plain(&lw.mlp_norm) + plain(&lw.router) + plain(&lw.router_bias);
+        for e in &lw.experts {
+            for g in [&e.gate, &e.up, &e.down] {
+                t += g.info.trellis.bytes + (g.info.k + g.info.n) as u64 * 2;
+            }
+        }
+    }
+    let _ = cfg;
+    t
+}

@@ -2,33 +2,53 @@
 //! serving settings. All integers, derived from the config and the rank layout, so the planner's page arithmetic and admission
 //! cannot disagree (MiMo's pattern: page only what grows with the context, charge the fixed rings as per-slot state).
 //!
+//! **Plan == allocation.** Every device buffer the engine allocates for its slots and its steps is named here, with its bytes
+//! ([`slot_items`], [`step_items`], [`window_record_items`]); the engine allocates exactly these sizes by name (`model::Bufs`) and
+//! refuses to boot when the sum of what it holds differs from the sum the plan priced. The memory model's figures are the sums of
+//! the same lists, so the test `the_plan_prices_exactly_the_listed_buffers` holds the three together.
+//!
 //! Per rank of `R` (2 of 8 KV heads at TP4; the port spec section 6, the memory-fit notes in the lab notes):
 //!
-//! * **Paged KV** lives only on the 8 global layers: `8 x (K + V) x 2 KV heads x 128 x 2 B` = 8 KiB a token (32 KiB across the
-//!   cluster), plus the drafter's one global layer (layer 2) when it drafts: 1 KiB a token. A 1,048,576-token lane is 9 GiB.
-//!   Relative-position logits cache nothing (the bias is recomputed from the query's `r` and the distance).
+//! * **Paged KV** lives only on the 8 global layers, int8 with a power-of-two exponent per (token, KV head) (the Nemotron page,
+//!   `gb_cuda::inkling2_attn::kv8`): `8 x (K + V) x 2 KV heads x (128 + 1) B` = 4,128 B a token (516 a layer), 4.03 GiB for a
+//!   1,048,576-token lane. Relative-position logits cache nothing (the bias is recomputed from the query's `r` and the distance).
+//!   The drafter's global layer (when it drafts: not built yet) is priced bf16, 1 KiB a token.
 //! * **Sliding rings** (per slot): the 40 local layers keep the last `window + draft tokens` = 1,031 positions (a verify window
-//!   at `p..p+7` reaches back to `p - 1023`), 40.3 MiB; the drafter's 4 local layers keep `window + block` = 1,032, 4.0 MiB.
-//!   Positions are absolute in the ring, so a rejected draft row is simply overwritten later: no K/V rollback is needed. The
-//!   ring holds history only; a prefill chunk attends to its own rows from its step buffers and writes its last rows in.
-//! * **Conv state** (per slot): every layer's four width-4 short convolutions keep their last 3 raw inputs — K and V at the
-//!   rank's 256 channels each, and the replicated 4,608-wide attention and MoE outputs: `48 x 3 x (512 + 9,216) x 2 B` = 2.67 MiB.
-//! * **Window records** (per row of a speculative window): the raw conv inputs of each row in every layer, so an accepted
-//!   prefix re-derives the conv state: `48 x (512 + 9,216) x 2 B` = 912 KiB a row.
-//! * **Drafter** (per slot, when it drafts): its local rings, plus the last committed row's 8 target features (the Markov
-//!   head's `f_rnn` and the next step's context K/V are computed from them).
+//!   at `p..p+7` reaches back to `p - 1023`), 40.3 MiB. Positions are absolute in the ring, so a rejected draft row is simply
+//!   overwritten later: no K/V rollback is needed.
+//! * **Conv state** (per slot): every layer's four width-4 short convolutions keep their last 3 raw inputs: K and V at the rank's
+//!   256 channels each, and the replicated 4,608-wide attention and MoE outputs: `48 x 3 x (512 + 9,216) x 2 B` = 2.67 MiB.
+//! * **Window records**: the raw conv inputs of a verify window's rows, from which `commit` advances the conv state by the rows
+//!   kept. The attention's K/V record is per window row (`48 x 512 x 2 B` = 48 KiB a row); the output convs record per slot
+//!   (`48 x 2 x 8 rows x 4,608 x 2 B` = 6.75 MiB a slot: a slot's window is at most an anchor and 7 drafts).
+//! * **Step buffers**: the residual blocks, mixes, projections, attention and MoE scratch, the all-reduce partial and the one-shot
+//!   collective's staging, the vocabulary tail ([`step_items`]).
 //! * **Vision** (rank 0 only): the tower's weights, one encode's buffers and one image's features at the largest image.
 
 use super::config::Inkling2Config;
 use crate::memory::MemoryOptions;
-use gb_sched::{KvLayerClass, KvLayout, MemoryError, MemoryModel, MemoryProfile, StepShape, VisionMemory};
+use gb_cuda::inkling2::moe::dims as moe_dims;
+use gb_cuda::inkling2_attn::{self as attn, kv8};
+use gb_sched::{KvLayerClass, KvLayout, KvPlane, MemoryError, MemoryModel, MemoryProfile, StepShape, VisionMemory};
 
 /// Tokens of a KV page (the paged cache every family shares).
 pub const PAGE_TOKENS: u64 = 256;
-/// What the engine holds back for workspaces allocated after the plan (cuBLASLt and EXL3 workspaces, graphs, the MoE and
-/// attention partials not modelled per row): the memory-fit notes's "activations, graphs, scratch" line. Raised, never lowered, by the
-/// modelled buffers.
+/// What the engine holds back for allocations made after the plan that are not listed here (NCCL's own buffers and connections,
+/// the CUDA context's growth): the memory-fit notes's "activations, graphs, scratch" line. Raised, never lowered, by the listed buffers.
 pub const ACTIVATION_RESERVE: u64 = 6 << 30;
+/// Most rows one slot carries in a window: the anchor and the 7 drafts of a DSpark block (`mtp.draft_tokens() + 1`; the copy
+/// drafter offers at most 7 too). The output convs' records hold this many rows a slot.
+pub const SLOT_WINDOW_ROWS: usize = 8;
+/// Rows a decode-sized attention call may carry in partial mode at the full context (`inkling2_attn::Mode::Partial`): 4 lanes of a
+/// verify window of 2 rows or 8 single-row lanes. A call with more partials than this folds its chunks itself (same bits).
+pub const PARTIAL_ROWS: usize = 8;
+/// Candidates a row returns at most (the vocabulary top-k's limit).
+pub const MAX_CANDIDATES: usize = 64;
+/// Columns of the q-side projection output: `q [1536] | gate [1536] | r [192] | sink [12]` padded to a multiple of 8.
+pub const QB_COLS: usize = 3276;
+pub const QB_LD: usize = 3280;
+/// Columns of the k- and v-side projection outputs: `k [256] | dyn taps [8]` (the taps on global layers only).
+pub const KB_LD: usize = 264;
 /// bf16.
 const BF16: u64 = 2;
 const F32: u64 = 4;
@@ -45,7 +65,7 @@ impl Tp {
     pub const LEADER_OF_FOUR: Tp = Tp { rank: 0, ranks: 4 };
 }
 
-/// One position of one layer's K and V at the rank's KV heads, bf16.
+/// One position of one layer's K and V at the rank's KV heads in a bf16 ring.
 fn kv_row_bytes(kv_heads: usize, head_dim: usize, ranks: usize) -> u64 {
     2 * (kv_heads / ranks) as u64 * head_dim as u64 * BF16
 }
@@ -71,20 +91,101 @@ pub fn draft_ring_bytes(cfg: &Inkling2Config, tp: Tp) -> u64 {
     m.local_layer_ids.len() as u64 * draft_ring_tokens(cfg) * kv_row_bytes(m.kv_heads, m.head_dim, tp.ranks)
 }
 
-/// One position of one layer's four conv inputs on this rank: K and V sharded, attention and MoE outputs replicated.
-fn conv_row_bytes(cfg: &Inkling2Config, tp: Tp) -> u64 {
-    let kv = 2 * (cfg.kv_heads / tp.ranks) as u64 * cfg.head_dim as u64;
-    (kv + 2 * cfg.hidden as u64) * BF16
+/// The rank's K and V channels (`2 x KV heads / R x head_dim`).
+fn kv_channels(cfg: &Inkling2Config, tp: Tp) -> u64 {
+    2 * (cfg.kv_heads / tp.ranks) as u64 * cfg.head_dim as u64
 }
 
-/// Per-slot bytes of every layer's conv history (the last `kernel - 1` raw inputs).
+/// Per-slot bytes of every layer's conv history (the last `kernel - 1` raw inputs of the four streams).
 pub fn conv_state_bytes(cfg: &Inkling2Config, tp: Tp) -> u64 {
-    cfg.layers as u64 * (cfg.sconv_kernel as u64 - 1) * conv_row_bytes(cfg, tp)
+    cfg.layers as u64 * (cfg.sconv_kernel as u64 - 1) * (kv_channels(cfg, tp) + 2 * cfg.hidden as u64) * BF16
 }
 
-/// Per-row bytes a speculative window records so an accepted prefix re-derives the conv state.
-pub fn conv_record_bytes_per_row(cfg: &Inkling2Config, tp: Tp) -> u64 {
-    cfg.layers as u64 * conv_row_bytes(cfg, tp)
+/// Bytes of one int8 KV page of one global layer, K and V (`kv8::PAGE_BYTES` each at the rank's 2 KV heads).
+pub fn kv8_page_bytes_per_layer(cfg: &Inkling2Config, tp: Tp) -> u64 {
+    let heads = (cfg.kv_heads / tp.ranks) as u64;
+    2 * PAGE_TOKENS * heads * (cfg.head_dim as u64 + 1)
+}
+
+/// The tokens one slot's block table addresses: the context in pages.
+pub fn max_blocks(max_context: usize) -> usize {
+    max_context.div_ceil(PAGE_TOKENS as usize)
+}
+
+/// The per-slot device buffers, by name: what `model::Bufs` allocates for `slots` slots is `slots x` each of these.
+pub fn slot_items(cfg: &Inkling2Config, tp: Tp, opts: &MemoryOptions) -> Vec<(&'static str, u64)> {
+    let l = cfg.layers as u64;
+    let (kv, h) = (kv_channels(cfg, tp), cfg.hidden as u64);
+    let taps = cfg.sconv_kernel as u64 - 1;
+    vec![
+        ("rings", local_ring_bytes(cfg, tp)),
+        ("kv_conv_state", l * taps * kv * BF16),
+        ("out_conv_state", l * 2 * taps * h * BF16),
+        ("out_conv_records", l * 2 * SLOT_WINDOW_ROWS as u64 * h * BF16),
+        ("block_table", max_blocks(opts.max_context) as u64 * 4),
+    ]
+}
+
+/// The per-window-row device buffers, by name: the attention's raw K/V record of every layer (`[layers][window rows][kv]` bf16) and
+/// the per-row `keep` count `commit` uploads.
+pub fn window_record_items(cfg: &Inkling2Config, tp: Tp) -> Vec<(&'static str, u64)> {
+    vec![("kv_records", cfg.layers as u64 * kv_channels(cfg, tp) * BF16), ("keep", 4)]
+}
+
+/// Attention partials of a decode-sized call at the full context ([`PARTIAL_ROWS`] rows).
+pub fn partial_cap(opts: &MemoryOptions) -> usize {
+    attn::Scratch::partials_for(PARTIAL_ROWS, opts.max_context)
+}
+
+/// The step's device buffers, by name, at the serving settings: a prefill chunk of `opts.prefill_rows` rows and a window of
+/// `opts.window_rows` rows (`rows` below is the larger, the rows any buffer both use must hold).
+pub fn step_items(cfg: &Inkling2Config, tp: Tp, opts: &MemoryOptions) -> Result<Vec<(&'static str, u64)>, MemoryError> {
+    let (p, w) = (opts.prefill_rows as u64, opts.window_rows as u64);
+    let rows = p.max(w);
+    let h = cfg.hidden as u64;
+    let r = tp.ranks as u64;
+    let q_cols = (cfg.heads as u64 / r) * cfg.head_dim as u64;
+    let kv = kv_channels(cfg, tp);
+    let blocks = (cfg.layers / cfg.attn_res.block) as u64;
+    let vocab_shard = cfg.vocab as u64 / r;
+    let dims = moe_dims();
+    let err = |what: &str, e: gb_cuda::CudaError| MemoryError::Inconsistent(format!("inkling2: {what}: {e}"));
+    let moe_decode =
+        gb_cuda::moe::MoeScratch::bytes_for(&dims, w.min(128) as usize).map_err(|e| err("the MoE decode scratch", e))?;
+    let moe_prefill =
+        gb_cuda::moe_prefill::PrefillScratch::bytes_for(&dims, p as usize).map_err(|e| err("the MoE prefill scratch", e))?;
+    let oneshot = gb_cuda::nccl::NcclComm::oneshot_staging_bytes(tp.ranks, (rows * h * F32) as usize) as u64;
+    Ok(vec![
+        ("ids", rows * 4),
+        // the completed blocks, the running partial block and the next one
+        ("residual", (blocks + 2) * rows * h * BF16),
+        // the attention input mixes (q, k, v) and the MoE input mix; the final mix reuses the q one
+        ("mix", 4 * rows * h * BF16),
+        ("q_proj", rows * QB_LD as u64 * BF16),
+        ("k_proj", rows * KB_LD as u64 * BF16),
+        ("v_proj", rows * KB_LD as u64 * BF16),
+        ("attn_out", rows * q_cols * BF16),
+        ("attn_scratch", attn::Scratch::bytes_for(rows as usize, partial_cap(opts)) as u64),
+        ("attn_rows", rows * 8 + attn::Rows::plan_bytes(rows as usize) as u64),
+        ("prefill_kv_record", p * kv * BF16),
+        ("partial", rows * h * F32),
+        ("conv_out", rows * h * BF16),
+        ("conv_desc", rows * 8 + rows * 16),
+        ("router", rows * dims.experts as u64 * F32 + 2 * rows * dims.topk as u64 * 4),
+        ("moe_decode", moe_decode as u64),
+        ("moe_prefill", moe_prefill as u64),
+        ("moe_own", gb_cuda::moe_owned::OwnScratch::bytes_for(&dims, rows as usize) as u64),
+        ("oneshot_staging", oneshot),
+        // the vocabulary tail of a window (and of a prefill's wanted rows, gathered)
+        ("h_rows", w * h * BF16),
+        ("logits", w * vocab_shard * F32),
+        ("topk_exchange", gb_cuda::inkling2::vocab::exch_bytes(tp.ranks, w as usize, MAX_CANDIDATES) as u64),
+        ("topk_out", 2 * w * MAX_CANDIDATES as u64 * 4),
+    ])
+}
+
+fn sum(items: &[(&'static str, u64)]) -> u64 {
+    items.iter().map(|x| x.1).sum()
 }
 
 /// Bytes of the vision tower's weights, from the config (bf16).
@@ -112,9 +213,17 @@ impl MemoryModel for Inkling2Memory<'_> {
     fn kv_layout(&self) -> KvLayout {
         let c = self.cfg;
         let r = self.tp.ranks;
+        let (heads, d) = ((c.kv_heads / r) as u64, c.head_dim as u64);
+        // the int8 page: values [256][heads][128] then one signed exponent a (token, head), for K and again for V
         let mut layout = KvLayout::new().with(KvLayerClass {
-            name: "gqa_global",
-            ..KvLayerClass::gqa(c.global_layer_ids().len() as u64, (c.kv_heads / r) as u64, c.head_dim as u64, BF16)
+            name: "gqa_global_int8",
+            layers: c.global_layer_ids().len() as u64,
+            planes: vec![
+                KvPlane::per_token("k", heads * d, 1),
+                KvPlane::per_token("k_exp", heads, 1),
+                KvPlane::per_token("v", heads * d, 1),
+                KvPlane::per_token("v_exp", heads, 1),
+            ],
         });
         if self.opts.mtp {
             let m = &c.mtp;
@@ -132,37 +241,18 @@ impl MemoryModel for Inkling2Memory<'_> {
     }
 
     fn state_bytes_per_seq(&self) -> u64 {
-        local_ring_bytes(self.cfg, self.tp) + conv_state_bytes(self.cfg, self.tp)
+        sum(&slot_items(self.cfg, self.tp, &self.opts))
     }
 
     fn window_record_bytes_per_row(&self) -> u64 {
-        conv_record_bytes_per_row(self.cfg, self.tp)
+        sum(&window_record_items(self.cfg, self.tp))
     }
 
-    /// The step buffers of `rows` rows on this rank: the residual blocks and mixes on the replicated hidden stream, the rank's
-    /// head slices, the two all-reduces' fp32 partials and peer slots, the router and the worst case of all 8 picks local, the
-    /// rank's vocabulary slice of fp32 logits, and the drafter's tapped features. The engine's allocation test must equal it.
-    fn scratch_bytes(&self, rows: u64) -> u64 {
-        let c = self.cfg;
-        let r = self.tp.ranks as u64;
-        let (h, d) = (c.hidden as u64, c.head_dim as u64);
-        let (hq, hkv) = (c.heads as u64 / r, c.kv_heads as u64 / r);
-        let blocks = (c.layers / c.attn_res.block) as u64;
-        let k = c.experts_per_tok as u64;
-        let per_row = blocks * h * BF16 // completed AttnRes blocks
-            + h * BF16 // the running partial block
-            + h * F32 // the mix's fp32 accumulator
-            + 3 * h * BF16 // up to three mix outputs (q, k, v inputs of a global layer)
-            + (hq * d * 2 + hq * c.d_rel as u64 + hq + hkv * d * 2) * BF16 // q, gate, r, sink, k, v
-            + 2 * hkv * c.sconv_kernel as u64 * BF16 // dynamic conv taps
-            + hq * d * BF16 // attention output
-            + 2 * (1 + r) * h * F32 // two all-reduces: own fp32 partial + one slot per rank
-            + 2 * h * BF16 // the output convs
-            + c.experts as u64 * F32 + k * (4 + 4) // router logits, picks and weights
-            + 3 * k * c.moe_intermediate as u64 * BF16 // gate, up, activation of every pick
-            + (c.vocab as u64 / r) * F32 // the rank's logits
-            + if self.opts.mtp { c.mtp.target_layer_ids.len() as u64 * h * BF16 } else { 0 };
-        per_row * rows
+    /// The step buffers ([`step_items`]): sized by the settings (prefill chunk, window, context), whatever `rows` the planner asks
+    /// at, since the engine allocates both the prefill and the window paths at boot. Zero when the settings cannot be priced
+    /// (the profile then refuses by name).
+    fn scratch_bytes(&self, _rows: u64) -> u64 {
+        step_items(self.cfg, self.tp, &self.opts).map_or(0, |v| sum(&v))
     }
 
     fn activation_reserve(&self) -> u64 {
@@ -202,12 +292,25 @@ pub fn memory_profile(cfg: &Inkling2Config, tp: Tp, opts: &MemoryOptions) -> Res
     if tp.rank >= tp.ranks {
         return Err(MemoryError::Inconsistent(format!("inkling2: rank {} of a {}-rank group", tp.rank, tp.ranks)));
     }
+    step_items(cfg, tp, opts)?;
     let shape = StepShape {
         page_tokens: PAGE_TOKENS,
         window_rows: opts.window_rows as u64,
         scratch_rows: (opts.prefill_rows as u64).max(opts.window_rows as u64),
     };
     MemoryProfile::new(&Inkling2Memory { cfg, tp, opts: *opts }, shape)
+}
+
+/// The bytes the plan holds for `slots` slots' state, a window's records and the step buffers: what `model::Bufs` must hold.
+pub fn planned_buffer_bytes(cfg: &Inkling2Config, tp: Tp, opts: &MemoryOptions, slots: usize) -> Result<u64, MemoryError> {
+    Ok(slots as u64 * sum(&slot_items(cfg, tp, opts))
+        + opts.window_rows as u64 * sum(&window_record_items(cfg, tp))
+        + sum(&step_items(cfg, tp, opts)?))
+}
+
+/// The int8 page the kernels write is the one the layout prices (a page of one layer, K and V).
+pub const fn kv8_page_bytes_tp4() -> u64 {
+    2 * kv8::PAGE_BYTES as u64
 }
 
 #[cfg(test)]
@@ -219,67 +322,93 @@ mod tests {
     const LANE: u64 = 1_048_576;
 
     fn opts(mtp: bool) -> MemoryOptions {
-        MemoryOptions { mtp, max_context: LANE as usize, ..MemoryOptions::serving_defaults() }
+        MemoryOptions { mtp, max_context: LANE as usize, vision: None, ..MemoryOptions::serving_defaults() }
     }
 
     #[test]
-    fn kv_per_token_is_the_eight_global_layers_and_the_drafters_layer_two() {
+    fn kv_per_token_is_the_eight_global_layers_in_int8() {
         let c = cfg();
         let p = memory_profile(&c, Tp::LEADER_OF_FOUR, &opts(false)).unwrap();
-        // 8 layers x (K + V) x 2 KV heads x 128 x 2 B
-        assert_eq!(p.kv_bytes_per_token(), 8 * 2 * 2 * 128 * 2);
-        assert_eq!(p.kv_bytes_per_token(), 8 << 10);
-        let p = memory_profile(&c, Tp::LEADER_OF_FOUR, &opts(true)).unwrap();
-        assert_eq!(p.kv_bytes_per_token(), 9 << 10, "FIT: 9 KiB a token a rank with the drafter");
-        // the whole cluster: 36 KiB a token
-        let one = memory_profile(&c, Tp { rank: 0, ranks: 1 }, &opts(true)).unwrap();
-        assert_eq!(one.kv_bytes_per_token(), 36 << 10);
+        // 8 layers x (K + V) x 2 KV heads x (128 values + 1 exponent)
+        assert_eq!(p.kv_bytes_per_token(), 8 * 2 * 2 * 129);
+        assert_eq!(p.kv_bytes_per_token(), 8 * 516, "516 B a token a layer");
+        // a page is exactly the kernels' int8 page of every global layer, K and V
+        assert_eq!(kv8_page_bytes_per_layer(&c, Tp::LEADER_OF_FOUR), kv8_page_bytes_tp4());
+        assert_eq!(p.kv_page_bytes(), 8 * kv8_page_bytes_tp4());
+        // the drafter's layer, when it drafts, is bf16: 1 KiB a token on top
+        let d = memory_profile(&c, Tp::LEADER_OF_FOUR, &opts(true)).unwrap();
+        assert_eq!(d.kv_bytes_per_token(), 8 * 516 + 1024);
+        // the whole cluster: 4 x the rank's
+        let one = memory_profile(&c, Tp { rank: 0, ranks: 1 }, &opts(false)).unwrap();
+        assert_eq!(one.kv_bytes_per_token(), 4 * 8 * 516);
     }
 
     #[test]
-    fn a_full_lane_is_the_fits_9_04_gib_a_rank() {
+    fn a_full_lane_is_four_gib_of_int8_kv_a_rank_and_four_lanes_fit_the_pool() {
         let c = cfg();
         let tp = Tp::LEADER_OF_FOUR;
-        let p = memory_profile(&c, tp, &opts(true)).unwrap();
-        // the rings: 40 x 1,031 x 1 KiB and 4 x 1,032 x 1 KiB
+        let p = memory_profile(&c, tp, &opts(false)).unwrap();
         assert_eq!((ring_tokens(&c), draft_ring_tokens(&c)), (1031, 1032));
         assert_eq!(local_ring_bytes(&c, tp), 40 * 1031 * 1024);
-        assert_eq!(draft_ring_bytes(&c, tp), 4 * 1032 * 1024);
-        // the memory-fit notes's lane: 9 GiB of KV + the rings (0.04 GiB) = 9.04 GiB
-        let lane = p.kv_bytes_per_token() * LANE + local_ring_bytes(&c, tp) + draft_ring_bytes(&c, tp);
-        assert_eq!(p.kv_bytes_per_token() * LANE, 9 << 30);
-        assert_eq!(format!("{:.2}", lane as f64 / GIB), "9.04");
-        // with the conv history and the drafter's feature row on top, a lane stays under 9.05 GiB
-        let slot = p.kv_bytes_per_token() * LANE + p.state_bytes_per_seq() + p.drafter_state_bytes_per_slot();
-        assert!(slot as f64 / GIB < 9.05, "{}", slot as f64 / GIB);
+        let lane = p.kv_bytes_per_token() * LANE;
+        assert_eq!(format!("{:.2}", lane as f64 / GIB), "4.03");
         // the conv history: 48 x 3 x (512 + 9,216) x 2 B = 2.67 MiB a slot (the port spec 6)
         assert_eq!(conv_state_bytes(&c, tp), 48 * 3 * (512 + 9216) * 2);
-        assert_eq!(p.state_bytes_per_seq(), local_ring_bytes(&c, tp) + 2_801_664);
-        assert_eq!(p.drafter_state_bytes_per_slot(), draft_ring_bytes(&c, tp) + 8 * 4608 * 2);
+        let items = slot_items(&c, tp, &opts(false));
+        let get = |n: &str| items.iter().find(|x| x.0 == n).unwrap().1;
+        assert_eq!(get("kv_conv_state") + get("out_conv_state"), conv_state_bytes(&c, tp));
+        assert_eq!(get("out_conv_records"), 48 * 2 * 8 * 4608 * 2);
+        assert_eq!(get("block_table"), 4096 * 4);
+        assert_eq!(p.state_bytes_per_seq(), local_ring_bytes(&c, tp) + 2_801_664 + 7_077_888 + 16_384);
+        // four 1M lanes: 16.1 GiB of KV plus 4 x 50 MiB of slot state
+        let four = 4 * (lane + p.state_bytes_per_seq());
+        assert!((four as f64 / GIB) < 16.4, "{}", four as f64 / GIB);
         assert_eq!(p.recurrent_layers(), 48);
+        assert_eq!(p.drafter_state_bytes_per_slot(), 0);
     }
 
     #[test]
-    fn window_records_are_the_conv_inputs_of_every_row() {
+    fn window_records_are_the_attention_kv_inputs_of_every_row() {
         let c = cfg();
         let p = memory_profile(&c, Tp::LEADER_OF_FOUR, &opts(false)).unwrap();
-        assert_eq!(p.window_record_bytes_per_row(), 48 * (512 + 9216) * 2);
-        // no drafter state when the drafter is off
-        assert_eq!(p.drafter_state_bytes_per_slot(), 0);
+        assert_eq!(p.window_record_bytes_per_row(), 48 * 512 * 2 + 4);
+    }
+
+    #[test]
+    fn the_plan_prices_exactly_the_listed_buffers() {
+        let c = cfg();
+        let tp = Tp::LEADER_OF_FOUR;
+        let o = opts(false);
+        let p = memory_profile(&c, tp, &o).unwrap();
+        let step = sum(&step_items(&c, tp, &o).unwrap());
+        assert_eq!(p.scratch_bytes(), step);
+        assert_eq!(p.state_bytes_per_slot(), sum(&slot_items(&c, tp, &o)));
+        assert_eq!(p.window_record_bytes(), o.window_rows as u64 * sum(&window_record_items(&c, tp)));
+        assert_eq!(
+            planned_buffer_bytes(&c, tp, &o, 4).unwrap(),
+            4 * p.state_bytes_per_slot() + p.window_record_bytes() + p.scratch_bytes()
+        );
+        // the listed buffers stay inside the blanket at the shipped settings, so the reserve is the blanket
+        assert!(step + p.window_record_bytes() < ACTIVATION_RESERVE, "{}", step as f64 / GIB);
+        assert_eq!(p.engine_reserve_bytes(), ACTIVATION_RESERVE);
+        // the one-shot staging holds three peers' f32 partials of the widest step
+        let items = step_items(&c, tp, &o).unwrap();
+        let stage = items.iter().find(|x| x.0 == "oneshot_staging").unwrap().1;
+        assert_eq!(stage, 3 * 4096 * 4608 * 4);
     }
 
     #[test]
     fn the_tower_is_priced_on_rank_zero_only() {
         let c = cfg();
-        let v0 = memory_profile(&c, Tp::LEADER_OF_FOUR, &opts(false)).unwrap();
-        let v1 = memory_profile(&c, Tp { rank: 1, ranks: 4 }, &opts(false)).unwrap();
+        let with = MemoryOptions { vision: Some(crate::memory::VisionOptions::SERVER_DEFAULT), ..opts(false) };
+        let v0 = memory_profile(&c, Tp::LEADER_OF_FOUR, &with).unwrap();
+        let v1 = memory_profile(&c, Tp { rank: 1, ranks: 4 }, &with).unwrap();
         let tower = v0.vision().unwrap();
         // the memory-fit notes: the tower is 0.61 GiB
         assert_eq!(format!("{:.2}", tower.weight_bytes.unwrap() as f64 / GIB), "0.61");
         assert_eq!(tower.feature_bytes_per_image, 4096 * 4608 * 2);
         assert!(v1.vision().is_none());
-        let text = MemoryOptions { vision: None, ..opts(false) };
-        assert!(memory_profile(&c, Tp::LEADER_OF_FOUR, &text).unwrap().vision().is_none());
+        assert!(memory_profile(&c, Tp::LEADER_OF_FOUR, &opts(false)).unwrap().vision().is_none());
     }
 
     #[test]
