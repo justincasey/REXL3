@@ -179,6 +179,19 @@ fn tp<R: Send>(
     taps: &[u16],
     body: impl Fn(&mut Rank) -> R + Sync,
 ) -> Vec<R> {
+    tp_with(PlaneFmt::Bf16, ranks, tables, max_reqs, max_context, taps, body)
+}
+
+/// [`tp`] with layer 2's plane in `plane`.
+fn tp_with<R: Send>(
+    plane: PlaneFmt,
+    ranks: usize,
+    tables: &[Vec<u32>],
+    max_reqs: usize,
+    max_context: usize,
+    taps: &[u16],
+    body: impl Fn(&mut Rank) -> R + Sync,
+) -> Vec<R> {
     let p = pack().unwrap();
     let _ = EMBED.as_ref().unwrap();
     let pages = tables.iter().flatten().max().map_or(1, |&m| m as usize + 1);
@@ -201,9 +214,11 @@ fn tp<R: Send>(
                     let shard = geo.shard();
                     let unembed = DevBuf::from_slice(&p.unembed[shard.base * H..(shard.base + shard.n) * H]).unwrap();
                     let w = DraftWeights::upload(&host, &unembed, &st).unwrap();
+                    assert_eq!(w.bytes(), weight_bytes(&host), "rank {rank}: the weights' device bytes");
                     drop(host);
-                    let opts = DrafterOptions { slots: tables.len(), pages, max_reqs, max_context };
+                    let opts = DrafterOptions { slots: tables.len(), pages, max_reqs, max_context, plane };
                     let d = Drafter::new(w, opts).unwrap();
+                    assert_eq!(d.bytes(), planned_bytes(geo, &opts), "rank {rank}: allocated != planned for {opts:?}");
                     let table = BlockTable::from_host(tables, max_blocks).unwrap();
                     let taps = DevBuf::from_slice(taps).unwrap();
                     gb_cuda::rt::device_sync().unwrap();
@@ -215,6 +230,42 @@ fn tp<R: Send>(
             .collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     })
+}
+
+/// The device bytes `DraftWeights::upload` keeps of `host`: every tensor but `fuse_weight` (folded into alpha, f32 `[6][8]`) and the
+/// Markov head's `hidden_out` / bias (folded into the shard: `fold_w` `[n][256]`, `fold_b` `[n]`).
+fn weight_bytes(host: &HostDrafter) -> u64 {
+    let l: usize = host
+        .layers
+        .iter()
+        .map(|l| {
+            [
+                &l.dflare_norm,
+                &l.input_norm,
+                &l.post_attention_norm,
+                &l.q_proj,
+                &l.k_proj,
+                &l.v_proj,
+                &l.o_proj,
+                &l.q_norm,
+                &l.k_norm,
+                &l.k_proj_ctx,
+                &l.v_proj_ctx,
+                &l.k_norm_ctx,
+                &l.gate_proj,
+                &l.up_proj,
+                &l.down_proj,
+            ]
+            .iter()
+            .map(|v| v.len())
+            .sum::<usize>()
+        })
+        .sum();
+    let m = &host.markov;
+    let rest =
+        host.mask_embed.len() + host.norm.len() + m.dflare_norm.len() + m.rnn_proj.len() + m.rnn_bias.len() + m.markov_w1.len();
+    let n = host.geo.shard().n;
+    ((l + rest) * 2 + MIXES * TAPS * 4 + n * MARKOV_RANK * 2 + n * 2) as u64
 }
 
 /// `slots` slots of `pages` pages each, page ids interleaved across the slots (the indirection is exercised).
@@ -554,6 +605,15 @@ fn same(name: &str, a: &(Vec<[u32; DRAFTS]>, Vec<Trace>), b: &(Vec<[u32; DRAFTS]
 
 #[test]
 fn rows_are_invariant_and_ranks_agree() {
+    rows_invariant(PlaneFmt::Bf16);
+}
+
+#[test]
+fn rows_are_invariant_and_ranks_agree_int8() {
+    rows_invariant(PlaneFmt::Int8);
+}
+
+fn rows_invariant(plane: PlaneFmt) {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     if pack().is_none() {
         return;
@@ -562,7 +622,7 @@ fn rows_are_invariant_and_ranks_agree() {
     let toks = synth_tokens(SYN + 1, 8);
     let lens = [5usize, 700, 1100, 1300];
     let tables = interleaved(lens.len(), (SYN + BLOCK).div_ceil(PAGE_TOKENS));
-    let got: Vec<(Got, Got, Got)> = tp(4, &tables, lens.len(), SYN + BLOCK, &taps, |r| {
+    let got: Vec<(Got, Got, Got)> = tp_with(plane, 4, &tables, lens.len(), SYN + BLOCK, &taps, |r| {
         let segs: Vec<CommitSeg> =
             lens.iter().enumerate().map(|(s, &n)| CommitSeg { slot: s, pos0: 0, rows: n, tap_row0: 0 }).collect();
         r.commit(&segs).unwrap();
@@ -603,11 +663,20 @@ fn rows_are_invariant_and_ranks_agree() {
             }
         }
     }
-    eprintln!("drafts of lengths {lens:?}: {:?}", got[0].0[0].0);
+    eprintln!("{plane:?}: drafts of lengths {lens:?}: {:?}", got[0].0[0].0);
 }
 
 #[test]
 fn rollback_and_restore_equal_replay() {
+    rollback_restore(PlaneFmt::Bf16);
+}
+
+#[test]
+fn rollback_and_restore_equal_replay_int8() {
+    rollback_restore(PlaneFmt::Int8);
+}
+
+fn rollback_restore(plane: PlaneFmt) {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     if pack().is_none() {
         return;
@@ -621,7 +690,7 @@ fn rollback_and_restore_equal_replay() {
     // slot 2 shares slot 1's pages (a prefix restore installs the snapshot's pages)
     tables.push(tables[1].clone());
     let p = 1103;
-    let got = tp(4, &tables, 1, 1216, &taps, |r| {
+    let got = tp_with(plane, 4, &tables, 1, 1216, &taps, |r| {
         let opts = ProposeOpts { force: None, trace: true };
         let req = |s| [ProposeReq { slot: s, anchor: toks[p] }];
         // slot 0: 1100 rows, a verify window of 8 rows of other features committed at 1100, then rewritten with 3 true rows
@@ -652,7 +721,146 @@ fn rollback_and_restore_equal_replay() {
         same(&format!("rank {rank}: rollback vs replay"), a, b);
         same(&format!("rank {rank}: restore vs replay"), c, b);
     }
-    eprintln!("drafts at {p}: {:?}", got[0][0].0[0]);
+    eprintln!("{plane:?}: drafts at {p}: {:?}", got[0][0].0[0]);
+}
+
+/// The int8 plane against the bf16 plane on the same features: the free drafts mostly agree, and teacher-forced on the bf16 run's
+/// drafts the block's final rows and the step logits stay within the bounds below (measured numbers are printed).
+#[test]
+fn int8_plane_tracks_the_bf16_plane() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if pack().is_none() {
+        return;
+    }
+    let taps = synth_taps(SYN, 51);
+    let toks = synth_tokens(SYN + 1, 52);
+    let lens = [5usize, 300, 700, 1100, 1300];
+    let tables = interleaved(lens.len(), (SYN + BLOCK).div_ceil(PAGE_TOKENS));
+    let run = |plane: PlaneFmt, force: Option<&[[u32; DRAFTS]]>| {
+        tp_with(plane, 4, &tables, lens.len(), SYN + BLOCK, &taps, |r| {
+            let segs: Vec<CommitSeg> =
+                lens.iter().enumerate().map(|(s, &n)| CommitSeg { slot: s, pos0: 0, rows: n, tap_row0: 0 }).collect();
+            r.commit(&segs).unwrap();
+            let reqs: Vec<ProposeReq> = lens.iter().enumerate().map(|(s, &n)| ProposeReq { slot: s, anchor: toks[n] }).collect();
+            let free = r.propose(&reqs, &ProposeOpts { force: None, trace: false }).unwrap().tokens;
+            let forced = force.map(|f| r.propose(&reqs, &ProposeOpts { force: Some(f), trace: true }).unwrap().trace.unwrap());
+            let kv: Vec<Vec<u16>> = lens
+                .iter()
+                .enumerate()
+                .filter(|(_, &n)| n > 1)
+                .map(|(s, &n)| r.d.kv.read_position(GLOBAL_LAYER, s, n - 2, &r.tables[s], &r.st).unwrap())
+                .collect();
+            (free, forced, kv)
+        })
+        .swap_remove(0)
+    };
+    let (bf_drafts, _, bf_kv) = run(PlaneFmt::Bf16, None);
+    let (bf_free, bf_tr, _) = run(PlaneFmt::Bf16, Some(bf_drafts.as_slice()));
+    assert_eq!(bf_free, bf_drafts);
+    let (i8_drafts, i8_tr, i8_kv) = run(PlaneFmt::Int8, Some(bf_drafts.as_slice()));
+    let (bf_tr, i8_tr) = (bf_tr.unwrap(), i8_tr.unwrap());
+    let agree = bf_drafts.iter().flatten().zip(i8_drafts.iter().flatten()).filter(|(a, b)| a == b).count();
+    let total = lens.len() * DRAFTS;
+    let rel = |a: &[u16], b: &[u16]| {
+        let (mut d, mut w) = (0f64, 0f64);
+        for (&x, &y) in a.iter().zip(b) {
+            let (x, y) = (bf16(x) as f64, bf16(y) as f64);
+            d += (x - y) * (x - y);
+            w += x * x;
+        }
+        (d / w).sqrt()
+    };
+    let kv_l2 = bf_kv.iter().zip(&i8_kv).map(|(a, b)| rel(a, b)).fold(0f64, f64::max);
+    let hd_l2 = bf_tr.iter().zip(&i8_tr).map(|(a, b)| rel(&a.hd, &b.hd)).fold(0f64, f64::max);
+    let mut lg = 0f32;
+    let mut picks = 0usize;
+    for (a, b) in bf_tr.iter().zip(&i8_tr) {
+        for (x, y) in a.logits.iter().zip(&b.logits) {
+            if x.is_finite() {
+                lg = lg.max((x - y).abs());
+            }
+        }
+        picks += a
+            .logits
+            .chunks(a.logits.len() / DRAFTS)
+            .zip(b.logits.chunks(b.logits.len() / DRAFTS))
+            .filter(|(x, y)| x == y)
+            .count();
+    }
+    eprintln!(
+        "int8 vs bf16 plane, lengths {lens:?}: free drafts agree {agree}/{total}; layer-2 K/V rel L2 max {kv_l2:.3e}; forced hd rel L2 max \
+         {hd_l2:.3e}; forced step logits max |d| {lg}; bit-equal forced step logit rows {picks}/{total}"
+    );
+    assert!(kv_l2 < INT8_KV_L2, "layer-2 K/V rel L2 {kv_l2}");
+    assert!(hd_l2 < INT8_HD_L2, "hd rel L2 {hd_l2}");
+    assert!(lg < INT8_LOGIT, "logits max |d| {lg}");
+    assert!(agree * 4 >= total * 3, "free drafts agree {agree}/{total}");
+}
+
+/// Bounds of the int8 plane against the bf16 plane (int8_plane_tracks_the_bf16_plane). Measured (GB10, TP4 emulated, synthetic
+/// features, lengths 5 .. 1,300): free drafts 35/35 equal; layer-2 K/V rel L2 1.18e-2 (7-bit values at a per-head power-of-two
+/// scale); teacher-forced hd rel L2 2.05e-2; step logits max |d| 0.5 (one bf16 step at the softcap's scale). About 1.5-2x margin.
+const INT8_KV_L2: f64 = 2e-2;
+const INT8_HD_L2: f64 = 3e-2;
+const INT8_LOGIT: f32 = 1.0;
+
+/// The prefix-cache snapshot: a slot saved, the slot overwritten by another context, the snapshot loaded (with its layer-2 pages
+/// copied by `copy_plane_page`) proposes the same bits as the original.
+#[test]
+fn slot_snapshot_restores_the_bits() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if pack().is_none() {
+        return;
+    }
+    // rows 0..1100 context A, rows 1100..1800 context B
+    let mut taps = synth_taps(1100, 61);
+    taps.extend(synth_taps(700, 62));
+    let toks = synth_tokens(1101, 63);
+    let pages = 1108usize.div_ceil(PAGE_TOKENS);
+    // slot 1's pages are the copies of slot 0's
+    let tables = interleaved(2, pages);
+    for plane in [PlaneFmt::Bf16, PlaneFmt::Int8] {
+        let got = tp_with(plane, 1, &tables, 1, 1108, &taps, |r| {
+            let opts = ProposeOpts { force: None, trace: true };
+            let geo = Geometry::new(0, 1).unwrap();
+            r.commit(&[CommitSeg { slot: 0, pos0: 0, rows: 1100, tap_row0: 0 }]).unwrap();
+            let a = r.propose(&[ProposeReq { slot: 0, anchor: toks[1100] }], &opts).unwrap();
+            let mut snap = DevBuf::alloc(16 + Drafter::slot_snapshot_bytes(geo)).unwrap();
+            let book = r.d.save_slot(0, &mut snap, 16, &r.st).unwrap();
+            assert_eq!(book.len, 1100);
+            for (s, d) in r.tables[0].clone().into_iter().zip(r.tables[1].clone()) {
+                r.d.copy_plane_page(s, d, &r.st).unwrap();
+            }
+            r.st.sync().unwrap();
+            for pos in [0, 255, 256, 700, 1099] {
+                let (x, y) = (
+                    r.d.kv.read_position(GLOBAL_LAYER, 0, pos, &r.tables[0], &r.st),
+                    r.d.kv.read_position(GLOBAL_LAYER, 1, pos, &r.tables[1], &r.st),
+                );
+                assert_eq!(x.unwrap(), y.unwrap(), "{plane:?}: the copied page at {pos}");
+            }
+            // slot 0 overwritten by B (its rings, f_rnn and pages)
+            r.d.reset_slot(0);
+            r.commit(&[CommitSeg { slot: 0, pos0: 0, rows: 700, tap_row0: 1100 }]).unwrap();
+            let b = r.propose(&[ProposeReq { slot: 0, anchor: toks[700] }], &opts).unwrap();
+            // A back into slot 1 (whose pages hold A's copies), then into slot 0 after copying the pages back
+            r.d.load_slot(1, &snap, 16, book, &r.st).unwrap();
+            let c = r.propose(&[ProposeReq { slot: 1, anchor: toks[1100] }], &opts).unwrap();
+            for (s, d) in r.tables[1].clone().into_iter().zip(r.tables[0].clone()) {
+                r.d.copy_plane_page(s, d, &r.st).unwrap();
+            }
+            r.d.load_slot(0, &snap, 16, book, &r.st).unwrap();
+            let d = r.propose(&[ProposeReq { slot: 0, anchor: toks[1100] }], &opts).unwrap();
+            assert!(
+                r.d.load_slot(2, &snap, 16, book, &r.st).is_err() && r.d.copy_plane_page(0, pages as u32 * 2, &r.st).is_err()
+            );
+            [a, b, c, d].map(|o| (o.tokens, o.trace.unwrap()))
+        });
+        let [a, b, c, d] = &got[0];
+        assert_ne!(a.1[0].hd, b.1[0].hd, "{plane:?}: B is another context");
+        same(&format!("{plane:?}: loaded into another slot"), c, a);
+        same(&format!("{plane:?}: loaded back into its slot"), d, a);
+    }
 }
 
 #[test]
@@ -704,28 +912,31 @@ fn golden_inkling2_dspark_hashes() {
     let toks = synth_tokens(SYN + 1, 32);
     let lens = [1usize, 64, 1024, 1300];
     let tables = interleaved(lens.len(), (SYN + BLOCK).div_ceil(PAGE_TOKENS));
-    let got = tp(4, &tables, lens.len(), SYN + BLOCK, &taps, |r| {
-        let segs: Vec<CommitSeg> =
-            lens.iter().enumerate().map(|(s, &n)| CommitSeg { slot: s, pos0: 0, rows: n, tap_row0: 0 }).collect();
-        r.commit(&segs).unwrap();
-        let reqs: Vec<ProposeReq> = lens.iter().enumerate().map(|(s, &n)| ProposeReq { slot: s, anchor: toks[n] }).collect();
-        let o = r.propose(&reqs, &ProposeOpts { force: None, trace: true }).unwrap();
-        let kv: Vec<u16> = (0..LAYERS).flat_map(|l| r.d.kv.read_position(l, 3, 1299, &r.tables[3], &r.st).unwrap()).collect();
-        (o.tokens, o.trace.unwrap(), kv)
-    });
     let mut text = String::new();
-    for (rank, (tokens, trace, kv)) in got.iter().enumerate() {
-        let hd: Vec<u16> = trace.iter().flat_map(|t| t.hd.iter().copied()).collect();
-        let lg: Vec<f32> = trace.iter().flat_map(|t| t.logits.iter().copied()).collect();
-        let st: Vec<u16> = trace.iter().flat_map(|t| t.state.iter().chain(&t.latent).copied()).collect();
-        text += &format!(
-            "rank {rank} lengths {lens:?} drafts {:016x} hd {:016x} markov {:016x} logits {:016x} kv@1299 {:016x}\n",
-            fnv(bytes(tokens)),
-            fnv(bytes(&hd)),
-            fnv(bytes(&st)),
-            fnv(bytes(&lg)),
-            fnv(bytes(kv))
-        );
+    // the bf16 plane's lines, then the int8 plane's (prefixed `int8`)
+    for (plane, tag) in [(PlaneFmt::Bf16, ""), (PlaneFmt::Int8, "int8 ")] {
+        let got = tp_with(plane, 4, &tables, lens.len(), SYN + BLOCK, &taps, |r| {
+            let segs: Vec<CommitSeg> =
+                lens.iter().enumerate().map(|(s, &n)| CommitSeg { slot: s, pos0: 0, rows: n, tap_row0: 0 }).collect();
+            r.commit(&segs).unwrap();
+            let reqs: Vec<ProposeReq> = lens.iter().enumerate().map(|(s, &n)| ProposeReq { slot: s, anchor: toks[n] }).collect();
+            let o = r.propose(&reqs, &ProposeOpts { force: None, trace: true }).unwrap();
+            let kv: Vec<u16> = (0..LAYERS).flat_map(|l| r.d.kv.read_position(l, 3, 1299, &r.tables[3], &r.st).unwrap()).collect();
+            (o.tokens, o.trace.unwrap(), kv)
+        });
+        for (rank, (tokens, trace, kv)) in got.iter().enumerate() {
+            let hd: Vec<u16> = trace.iter().flat_map(|t| t.hd.iter().copied()).collect();
+            let lg: Vec<f32> = trace.iter().flat_map(|t| t.logits.iter().copied()).collect();
+            let st: Vec<u16> = trace.iter().flat_map(|t| t.state.iter().chain(&t.latent).copied()).collect();
+            text += &format!(
+                "{tag}rank {rank} lengths {lens:?} drafts {:016x} hd {:016x} markov {:016x} logits {:016x} kv@1299 {:016x}\n",
+                fnv(bytes(tokens)),
+                fnv(bytes(&hd)),
+                fnv(bytes(&st)),
+                fnv(bytes(&lg)),
+                fnv(bytes(kv))
+            );
+        }
     }
     let path = common::repo_root().join("testdata/gpu/golden_inkling2_dspark.txt");
     if let Ok(dst) = std::env::var("REXL3_GOLDEN_OUT") {
