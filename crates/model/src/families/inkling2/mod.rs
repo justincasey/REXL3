@@ -22,10 +22,12 @@
 //!   on the built `moe`);
 //! * `logit_softcap_vocab_tp`: the softcapped, vocabulary-sharded unembed and its distributed argmax (3.15);
 //! * `inkling2_tp4` (built: [`model`], [`tp`], [`backend`], [`engine`]): one rank's forward and the four-rank group (all-reduces of
-//!   bf16 partials summed in rank order by the one-shot exchange, expert ownership by `E mod 4`, the lockstep runtime);
-//! * `dspark_inkling2` ([`DRAFTER`], not in [`REQUIRED`]): the 5-layer DSpark drafter with its feature fusion and Markov RNN head (4);
-//! * `vision_inkling2` (built: [`vision`]): the PE-style tower and 2x2 merge projector (5). The four-rank engine does not splice
-//!   image rows yet (rank 0 would encode, the followers need the rows in the prefill call): it serves text, `--no-vision`.
+//!   bf16 partials summed in rank order by the one-shot exchange, expert ownership by `E mod 4`, the lockstep runtime), with the
+//!   prefix cache (a slot's rings, conv state of all four streams, pages and drafter state, snapshot and restore on every rank);
+//! * `dspark_inkling2` (built, [`DRAFTER`], not in [`REQUIRED`]): the 5-layer DSpark drafter with its feature fusion and Markov RNN
+//!   head (4), on every rank in lockstep (`--spec dspark|auto`): the forward taps its features, the window's kept rows feed it;
+//! * `vision_inkling2` (built: [`vision`]): the PE-style tower and 2x2 merge projector (5). Rank 0 encodes; a chunk that meets an
+//!   image carries its rows to every rank in the prefill call, and every rank splices the same bits.
 
 pub mod backend;
 pub mod bind;
@@ -68,9 +70,18 @@ pub const REQUIRED: &[&str] = &[
     "inkling2_tp4",
 ];
 
-/// The DSpark drafter's component: not part of [`REQUIRED`] (the engine serves without drafts, `--spec none`, or with the copy
-/// drafter); the drafter's slice adds its `--spec` mode when it is built.
+/// The DSpark drafter's component: not part of [`REQUIRED`] (the engine also serves without drafts, `--spec none`, or with the copy
+/// drafter alone); the plan offers `dspark` exactly when it is built ([`drafters`]).
 pub const DRAFTER: &str = "dspark_inkling2";
+
+/// The drafters an engine of this family offers: the DSpark drafter when its component is built, and the copy drafter.
+pub fn drafters() -> Vec<&'static str> {
+    if crate::family::BUILT_COMPONENTS.contains(&DRAFTER) {
+        vec!["dspark", "copy"]
+    } else {
+        vec!["copy"]
+    }
+}
 
 pub struct Inkling2Family;
 
@@ -94,7 +105,7 @@ impl Inkling2Family {
             mtp_layers: cfg.mtp_specs(),
             vision: Some(vision),
             chat_format: "inkling2",
-            drafters: vec!["copy"],
+            drafters: drafters(),
             required_components: REQUIRED.to_vec(),
             memory: Box::new(Inkling2MemorySource { cfg, tp: Tp::LEADER_OF_FOUR }),
         }
@@ -133,6 +144,11 @@ impl ModelFamily for Inkling2Family {
         Ok(Some(vision::image_preprocessor(o)))
     }
 
+    /// Snapshot and restore of a slot (its rings, its conv state of all four streams, its pages, the drafter's state) on every rank of
+    /// the group: `backend.rs`, cached == uncached on four ranks in the lab notes's records.
+    fn prefix_cache(&self) -> bool {
+        true
+    }
     fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
         if !plan.missing_components().is_empty() {
             return Err(plan.not_built("Inkling 2 engine"));
@@ -187,10 +203,10 @@ mod tests {
         let dir = dir_with("probe", INKLING2_CONFIG);
         let (fam, plan) = Registry::global().probe(&dir).unwrap();
         assert_eq!((fam.id(), plan.family, fam.max_tp_ranks()), ("inkling2", "inkling2", 4));
-        assert!(fam.tensor_parallel() && !fam.prefix_cache());
+        assert!(fam.tensor_parallel() && fam.prefix_cache());
         assert_eq!((plan.layers.len(), plan.mtp_layers.len()), (48, 5));
         assert!(plan.layers.iter().all(|l| l.mixer == Mixer::Gqa && l.ffn == Ffn::Moe));
-        assert_eq!((plan.chat_format, plan.drafters.clone()), ("inkling2", vec!["copy"]));
+        assert_eq!((plan.chat_format, plan.drafters.clone()), ("inkling2", vec!["dspark", "copy"]));
         let v = plan.vision.clone().unwrap();
         assert_eq!((v.tower, v.patch_size, v.merge_size, v.out_hidden, v.image_token_id), (VISION_TOWER, 20, 2, 4608, 200_054));
         assert_eq!(plan.unbuilt_vision(), None, "vision_inkling2 is built");

@@ -2,16 +2,19 @@
 //! the rank's slices (contiguous copies of every column cut: the `wo` columns of the rank's heads, the dynamic convs' `static_w`
 //! columns), the q-side projections fused into one matrix, the residual queries pre-scaled once (the numerics notes U10), the norms the
 //! fused mixes take as bf16 and the two plain RMSNorms (`embed_norm`, layer 0's `attn_norm`) as f32, and the rank's routed experts
-//! (`E mod R == r`, [`gb_cuda::inkling2::moe::ownership`]) as one owned EXL3 bank a layer. The vision tower is not loaded (this
-//! engine serves text; the tower is the vision component's). Every file is evicted from the page cache once read, so the boot's
-//! `MemAvailable` is what the weights leave.
+//! (`E mod R == r`, [`gb_cuda::inkling2::moe::ownership`]) as one owned EXL3 bank a layer. When the engine drafts, the DSpark drafter
+//! is read at the bind's cuts (its heads, KV heads and MLP columns; norms, `fuse_weight`, `mask_embed` and the Markov head whole) and
+//! uploaded with its Markov head folded into the rank's unembed shard ([`gb_cuda::inkling2::dspark::DraftWeights`]). The vision tower is
+//! not loaded here (rank 0's encoder loads it, `super::vision::load_tower`). Every file is evicted from the page cache once read, so
+//! the boot's `MemAvailable` is what the weights leave.
 
-use super::bind::{AttnNorms, Cut, Inkling2Weights, KvConv, Tensor};
+use super::bind::{AttnNorms, Cut, Drafter as BoundDrafter, Inkling2Weights, KvConv, Tensor};
 use super::config::Inkling2Config;
 use super::inventory::PackInventory;
 use super::memory::{KB_LD, QB_COLS};
 use crate::error::ModelError;
 use gb_cuda::inkling2::conv::ShortConv;
+use gb_cuda::inkling2::dspark::{self, DraftWeights, HostDrafter, HostLayer, HostMarkov};
 use gb_cuda::inkling2::mix::prescale_query;
 use gb_cuda::inkling2::moe::{dims as moe_dims, ownership};
 use gb_cuda::inkling2::router::Router;
@@ -66,6 +69,8 @@ pub struct DevWeights {
     pub norm: DevBuf,
     /// The rank's unembedding rows `[vocab / R, hidden]` bf16.
     pub unembed: DevBuf,
+    /// The DSpark drafter and `embed_norm` as bf16 (the anchor's normalised embedding), when the engine drafts.
+    pub drafter: Option<(DraftWeights, DevBuf)>,
     /// Device bytes the weights hold.
     pub bytes: u64,
 }
@@ -196,13 +201,14 @@ fn group_bytes(g: &LoadedGroup) -> u64 {
     (g.trellis.len() * 2 + (g.suh.len() + g.svh.len()) * 2) as u64
 }
 
-/// Loads rank `w.rank`'s weights from `dir`. `ck` is the scan the inventory came from.
+/// Loads rank `w.rank`'s weights from `dir` (the drafter too when `drafter`). `ck` is the scan the inventory came from.
 pub fn load(
     cfg: &Inkling2Config,
     dir: &Path,
     ck: &Checkpoint,
     inv: &PackInventory,
     w: &Inkling2Weights,
+    drafter: bool,
 ) -> Result<DevWeights, ModelError> {
     let rd = Reader { dir, inv };
     let mut total = 0u64;
@@ -315,10 +321,122 @@ pub fn load(
     let output_query = rd.query(&w.attn_res.output_query, h, &mut total)?;
     let norm = rd.dev(&w.norm, &mut total)?;
     let unembed = rd.dev(&w.unembed, &mut total)?;
+    let drafter = if drafter {
+        let geo = dspark::Geometry::new(w.rank, w.ranks).map_err(|e| ModelError::Config(format!("inkling2 drafter: {e}")))?;
+        let host = host_drafter(&rd, &w.drafter, geo)?;
+        let st = gb_cuda::Stream::new()?;
+        let dw = DraftWeights::upload(&host, &unembed, &st)
+            .map_err(|e| ModelError::Config(format!("inkling2 drafter upload: {e}")))?;
+        drop(host);
+        let embed_norm = rd.dev(&w.embed_norm, &mut total)?;
+        total += dw.bytes();
+        let planned = drafter_weight_bytes(cfg, w);
+        if dw.bytes() + embed_norm.bytes() as u64 != planned {
+            return Err(ModelError::Config(format!(
+                "inkling2: the drafter's weights hold {} bytes, the plan priced {planned}",
+                dw.bytes() + embed_norm.bytes() as u64
+            )));
+        }
+        Some((dw, embed_norm))
+    } else {
+        None
+    };
     // every file of the folder this rank read from: out of the page cache
     evict(inv.files.iter().map(|f| dir.join(f)));
     gb_cuda::rt::device_sync()?;
-    Ok(DevWeights { rank: w.rank, ranks: w.ranks, embed, embed_norm_f32, layers, output_query, norm, unembed, bytes: total })
+    Ok(DevWeights {
+        rank: w.rank,
+        ranks: w.ranks,
+        embed,
+        embed_norm_f32,
+        layers,
+        output_query,
+        norm,
+        unembed,
+        drafter,
+        bytes: total,
+    })
+}
+
+/// The drafter's host weights at the rank's cuts, read as the bind sliced them (nothing whole is read and cut here).
+fn host_drafter(rd: &Reader<'_>, d: &BoundDrafter, geo: dspark::Geometry) -> Result<HostDrafter, ModelError> {
+    let g = |t: &Tensor| -> Result<Vec<u16>, ModelError> { Ok(u16s(&rd.bytes(t)?)) };
+    let mut layers = Vec::with_capacity(d.layers.len());
+    for l in &d.layers {
+        layers.push(HostLayer {
+            dflare_norm: g(&l.dflare_norm)?,
+            input_norm: g(&l.input_norm)?,
+            post_attention_norm: g(&l.post_attention_norm)?,
+            q_proj: g(&l.q_proj)?,
+            k_proj: g(&l.k_proj)?,
+            v_proj: g(&l.v_proj)?,
+            o_proj: g(&l.o_proj)?,
+            q_norm: g(&l.q_norm)?,
+            k_norm: g(&l.k_norm)?,
+            k_proj_ctx: g(&l.k_proj_ctx)?,
+            v_proj_ctx: g(&l.v_proj_ctx)?,
+            k_norm_ctx: g(&l.k_norm_ctx)?,
+            gate_proj: g(&l.gate_proj)?,
+            up_proj: g(&l.up_proj)?,
+            down_proj: g(&l.down_proj)?,
+        });
+    }
+    let m = &d.markov;
+    let host = HostDrafter {
+        geo,
+        fuse_weight: g(&d.fuse_weight)?,
+        mask_embed: g(&d.mask_embed)?,
+        norm: g(&d.norm)?,
+        layers,
+        markov: HostMarkov {
+            dflare_norm: g(&m.dflare_norm)?,
+            rnn_proj: g(&m.rnn_proj)?,
+            rnn_bias: g(&m.rnn_bias)?,
+            markov_w1: g(&m.markov_w1)?,
+            hidden_out: g(&m.hidden_out)?,
+            hidden_out_bias: g(&m.hidden_out_bias)?,
+        },
+    };
+    host.check().map_err(|e| ModelError::Config(format!("inkling2 drafter at the bind's cuts: {e}")))?;
+    Ok(host)
+}
+
+/// Device bytes the drafter's weights take on rank `w.rank` (when the engine drafts), from the bind alone: every tensor at its cut
+/// (q|k|v and gate|up fused, `rnn_proj` split by columns: the same bytes) but the Markov head's `hidden_out` and its bias, which are
+/// folded into the rank's unembed shard (`fold_w` `[shard][256]`, `fold_b` `[shard]`, bf16) and freed; the softmaxed `fuse_weight`
+/// as f32; `embed_norm` once more as bf16. Equal to `DraftWeights::bytes` plus the bf16 norm (the boot checks it).
+pub fn drafter_weight_bytes(cfg: &Inkling2Config, w: &Inkling2Weights) -> u64 {
+    let d = &w.drafter;
+    let mut t = 0u64;
+    for l in &d.layers {
+        for x in [
+            &l.dflare_norm,
+            &l.input_norm,
+            &l.post_attention_norm,
+            &l.q_proj,
+            &l.k_proj,
+            &l.v_proj,
+            &l.o_proj,
+            &l.q_norm,
+            &l.k_norm,
+            &l.k_proj_ctx,
+            &l.v_proj_ctx,
+            &l.k_norm_ctx,
+            &l.gate_proj,
+            &l.up_proj,
+            &l.down_proj,
+        ] {
+            t += x.local_bytes();
+        }
+    }
+    let m = &d.markov;
+    t += d.mask_embed.local_bytes() + d.norm.local_bytes();
+    t += m.dflare_norm.local_bytes() + m.rnn_proj.local_bytes() + m.rnn_bias.local_bytes() + m.markov_w1.local_bytes();
+    // the softmaxed mixing weights, f32 `[6][8]`
+    t += (d.fuse_weight.shape.iter().product::<usize>() * 4) as u64;
+    let shard = (w.unembed.local_shape()[0]) as u64;
+    t += shard * cfg.mtp.markov_rank as u64 * 2 + shard * 2;
+    t + w.embed_norm.local_bytes()
 }
 
 /// Device bytes rank `rank`'s weights take, from the bind alone (no read): what the memory plan takes out before it prices the

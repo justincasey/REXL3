@@ -211,6 +211,11 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // those rows); concurrent (4 slots) == solo, prefill chunk 1000 == 4096 and two boots byte-identical on generated ids (128
     // tokens of 4 prompts up to 8,334 tokens); needles retrieved at 210K and at 1,047,598 tokens (one lane, 1,802 s).
     "inkling2_tp4",
+    // Inkling 2 Small's DSpark drafter on the four-rank group (`gb_cuda::inkling2::dspark`, `families::inkling2::{model, tp,
+    // backend}`; gates crates/cuda/tests/inkling2_dspark.rs against the fp64 reference, golden testdata/gpu/golden_inkling2_dspark.txt):
+    // every rank drafts in lockstep over the target's taps, layer 2 int8 on the target's pages; drafted == serial on four GB10
+    // (a lab record).
+    "dspark_inkling2",
 ];
 
 /// Components of `required` that are not built, in the order given.
@@ -1013,7 +1018,7 @@ mod tests {
                 ("minicpmv4_7", true),
                 ("deepseek_v41", true),
                 ("bailing_moe_v3", true),
-                ("inkling2", false)
+                ("inkling2", true)
             ],
             "a family says true only when its snapshot and restore are proven cached == uncached (a new family starts at false; Flash-Next's bitwise GPU gate remains separate)"
         );

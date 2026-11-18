@@ -2,8 +2,11 @@
 //! communicator, its boot gate and the follower process.
 //!
 //! * **Lockstep.** Rank 0 serves HTTP and runs the engine around a [`TpLeader`] of its [`Inkling2Rank`]; ranks 1..3 replay its calls
-//!   ([`follow`]). The family forwards only the core calls (begin, end, prefill chunk, window, commit, flush); every rank computes
-//!   the same gathered candidates, which the leader compares by digest.
+//!   ([`follow`]). The family forwards the core calls (begin, end, prefill chunk, window, commit, flush) and its own ([`I2Call`], kinds
+//!   32 and up): the DSpark proposal (every rank drafts, the drafter's all-reduces are the group's, the drafts are compared by digest),
+//!   the prefill chunk that carries image rows (rank 0 encodes; the rows travel in the call and every rank splices the same bits), and
+//!   the prefix cache's snapshot, restore and release (cache calls: each rank answers with its digest, rank 0 decides). Every rank
+//!   computes the same gathered candidates, which the leader compares by digest.
 //! * **Collective.** NCCL's one-shot exchange (`NcclComm::oneshot_sum_f32`): every rank sends its operand to every peer and one kernel
 //!   sums the 4 operands in rank order. It is the only collective this family issues, for every message, so the summation order of
 //!   an element is fixed (`((p0 + p1) + p2) + p3`, the numerics notes: the TP all-reduce) and does not depend on the message's size, which the
@@ -19,6 +22,7 @@ use super::device;
 use super::inventory::{self, ExpertStaging};
 use super::memory::Tp;
 use super::model::{GroupComm, Inkling2Rank, ModelOptions};
+use super::vision::{Inkling2ImageFeatures, Inkling2Splice};
 use crate::error::ModelError;
 use crate::forward::Candidates;
 use crate::lockstep::{
@@ -27,6 +31,7 @@ use crate::lockstep::{
 };
 use crate::rows::RowBatch;
 use crate::serve::TpOptions;
+use gb_cuda::inkling2::vision::OUT_HIDDEN;
 use gb_cuda::nccl::{NcclComm, NcclUniqueId};
 use gb_engine::boot;
 use std::path::Path;
@@ -35,9 +40,57 @@ use std::sync::{Arc, Mutex};
 /// The group size this family runs at.
 pub const RANKS: usize = 4;
 
-/// The family's calls beyond the core ones: none yet (the drafter adds its own, kinds from 32).
+/// The family's calls beyond the core ones (kinds from 32).
 #[derive(Clone, Debug, PartialEq)]
-pub enum I2Call {}
+pub enum I2Call {
+    /// The DSpark drafter's block for each `(slot, anchor)` (kind 32). Answered with the digest of the drafts.
+    Propose { reqs: Vec<(u32, u32)> },
+    /// A prefill chunk of one prompt whose image rows take `splices` (kind 33): `Msg::Prefill` with the rows rank 0's tower made.
+    PrefillImage { batch: RowBatch, want: Option<u32>, splices: Vec<SpliceWire> },
+    /// Allocate the prefix cache's snapshot slots (kind 34). Answered with a snapshot slot's bytes.
+    EnableSnapshots { slots: u32 },
+    /// A snapshot of `slot` at `len` tokens (kind 35, a cache call): answered with the snapshot's digest, or
+    /// [`lockstep::SNAPSHOT_SKIPPED`] when the rank had no free slot.
+    Snapshot { slot: u32, len: u32 },
+    /// Start `slot` over from snapshot `snap` (kind 36, a cache call): answered with the restored state's digest.
+    Restore { slot: u32, snap: u32, len: u32, pages: Vec<u32> },
+    /// Let go of snapshot `snap` and its pages (kind 37, a cache call nobody waits for).
+    Release { snap: u32, pages: Vec<u32> },
+}
+
+/// One image splice on the wire: `n` bf16 rows of 4,608 for chunk rows `dst .. dst + n` (`data` little-endian, `n x 9,216` bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpliceWire {
+    pub dst: u32,
+    pub n: u32,
+    pub data: Vec<u8>,
+}
+
+impl SpliceWire {
+    /// The wire form of a splice rank 0 runs.
+    pub fn of(s: &Inkling2Splice) -> SpliceWire {
+        let data = s.rows().iter().flat_map(|x| x.to_le_bytes()).collect();
+        SpliceWire { dst: s.dst as u32, n: s.n as u32, data }
+    }
+
+    /// The splice a follower runs: the same rows at the same chunk rows (its features are the clipped rows alone).
+    pub fn splice(&self) -> Result<Inkling2Splice, ModelError> {
+        let n = self.n as usize;
+        if self.data.len() != n * OUT_HIDDEN * 2 {
+            return Err(ModelError::Request(format!("an image splice of {n} rows carries {} bytes", self.data.len())));
+        }
+        let rows = self.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let feats = Inkling2ImageFeatures::from_rows(rows, (1, n), 0)?;
+        Ok(Inkling2Splice { feats: Arc::new(feats), src: 0, dst: self.dst as usize, n })
+    }
+}
+
+/// The digest of a proposal's drafts (FNV-1a of the token ids): what every rank's ack of a [`I2Call::Propose`] must carry.
+pub fn drafts_digest(d: &[[u32; gb_cuda::inkling2::dspark::DRAFTS]]) -> u64 {
+    d.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, &t| {
+        t.to_le_bytes().iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+    })
+}
 
 /// What the ranks must agree on beyond the shared geometry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,28 +102,123 @@ pub struct I2Facts {
     pub window_rows: u32,
     /// The collective's form and its staging limit.
     pub collective: String,
+    /// The DSpark drafter and its layer-2 plane format (`none` when the group does not draft): every rank drafts or none does.
+    pub drafter: String,
+}
+
+impl I2Facts {
+    /// The drafter fact of a rank with these options.
+    pub fn drafter_label(drafter: bool) -> String {
+        if drafter {
+            format!("dspark:plane={:?}", super::memory::DRAFT_PLANE)
+        } else {
+            "none".into()
+        }
+    }
 }
 
 impl FamilyCall for I2Call {
     type Facts = I2Facts;
 
     fn kind(&self) -> u8 {
-        match *self {}
+        match self {
+            I2Call::Propose { .. } => 32,
+            I2Call::PrefillImage { .. } => 33,
+            I2Call::EnableSnapshots { .. } => 34,
+            I2Call::Snapshot { .. } => 35,
+            I2Call::Restore { .. } => 36,
+            I2Call::Release { .. } => 37,
+        }
     }
     fn name(&self) -> &'static str {
-        match *self {}
+        match self {
+            I2Call::Propose { .. } => "inkling2_propose",
+            I2Call::PrefillImage { .. } => "inkling2_prefill_image",
+            I2Call::EnableSnapshots { .. } => "inkling2_enable_snapshots",
+            I2Call::Snapshot { .. } => "inkling2_snapshot",
+            I2Call::Restore { .. } => "inkling2_restore",
+            I2Call::Release { .. } => "inkling2_release",
+        }
     }
-    fn encode(&self, _e: &mut Enc) {
-        match *self {}
+    fn encode(&self, e: &mut Enc) {
+        match self {
+            I2Call::Propose { reqs } => {
+                e.u32(reqs.len() as u32);
+                for &(s, a) in reqs {
+                    e.u32(s);
+                    e.u32(a);
+                }
+            }
+            I2Call::PrefillImage { batch, want, splices } => {
+                lockstep::enc_batch(e, batch);
+                e.opt_u32(*want);
+                e.u32(splices.len() as u32);
+                for s in splices {
+                    e.u32(s.dst);
+                    e.u32(s.n);
+                    e.bytes(&s.data);
+                }
+            }
+            I2Call::EnableSnapshots { slots } => e.u32(*slots),
+            I2Call::Snapshot { slot, len } => {
+                e.u32(*slot);
+                e.u32(*len);
+            }
+            I2Call::Restore { slot, snap, len, pages } => {
+                e.u32(*slot);
+                e.u32(*snap);
+                e.u32(*len);
+                e.u32s(pages);
+            }
+            I2Call::Release { snap, pages } => {
+                e.u32(*snap);
+                e.u32s(pages);
+            }
+        }
     }
-    fn decode(_kind: u8, _d: &mut Dec<'_>) -> Result<Option<Self>, WireError> {
-        Ok(None)
+    fn decode(kind: u8, d: &mut Dec<'_>) -> Result<Option<Self>, WireError> {
+        Ok(Some(match kind {
+            32 => {
+                let n = d.len(8, "inkling2 proposals")?;
+                let mut reqs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    reqs.push((d.u32("inkling2 proposal slot")?, d.u32("inkling2 proposal anchor")?));
+                }
+                I2Call::Propose { reqs }
+            }
+            33 => {
+                let batch = lockstep::dec_batch(d)?;
+                let want = d.opt_u32("inkling2 prefill want")?;
+                let n = d.len(12, "inkling2 image splices")?;
+                let mut splices = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let dst = d.u32("inkling2 splice row")?;
+                    let n = d.u32("inkling2 splice rows")?;
+                    splices.push(SpliceWire { dst, n, data: d.bytes("inkling2 splice data")? });
+                }
+                I2Call::PrefillImage { batch, want, splices }
+            }
+            34 => I2Call::EnableSnapshots { slots: d.u32("inkling2 snapshot slots")? },
+            35 => I2Call::Snapshot { slot: d.u32("inkling2 snapshot slot")?, len: d.u32("inkling2 snapshot length")? },
+            36 => I2Call::Restore {
+                slot: d.u32("inkling2 restore slot")?,
+                snap: d.u32("inkling2 restore snapshot")?,
+                len: d.u32("inkling2 restore length")?,
+                pages: d.u32s("inkling2 restore pages")?,
+            },
+            37 => I2Call::Release { snap: d.u32("inkling2 release snapshot")?, pages: d.u32s("inkling2 release pages")? },
+            _ => return Ok(None),
+        }))
+    }
+    fn counts_as_prefill(&self) -> bool {
+        matches!(self, I2Call::PrefillImage { .. })
     }
     fn encode_facts(f: &I2Facts, e: &mut Enc) {
         e.str(&f.identity);
         e.str(&f.kv_dtype);
         e.u32(f.window_rows);
         e.str(&f.collective);
+        e.str(&f.drafter);
     }
     fn decode_facts(d: &mut Dec<'_>) -> Result<I2Facts, WireError> {
         Ok(I2Facts {
@@ -78,6 +226,7 @@ impl FamilyCall for I2Call {
             kv_dtype: d.str("inkling2 KV dtype")?,
             window_rows: d.u32("inkling2 window rows")?,
             collective: d.str("inkling2 collective")?,
+            drafter: d.str("inkling2 drafter")?,
         })
     }
     fn check_facts(a: &I2Facts, b: &I2Facts, who: u32) -> Vec<String> {
@@ -91,6 +240,7 @@ impl FamilyCall for I2Call {
             fact_differs("KV dtype (--kv-dtype)", &a.kv_dtype, &b.kv_dtype, who),
             fact_differs("window rows (--window-rows)", a.window_rows, b.window_rows, who),
             fact_differs("collective", &a.collective, &b.collective, who),
+            fact_differs("drafter (--spec)", &a.drafter, &b.drafter, who),
         ]
         .into_iter()
         .flatten()
@@ -106,6 +256,12 @@ impl LockstepRuntime for Inkling2Rank {
 
     fn vocab_size(&self) -> usize {
         Inkling2Rank::vocab_size(self)
+    }
+    fn has_mtp(&self) -> bool {
+        self.has_drafter()
+    }
+    fn snapshots_supported() -> bool {
+        true
     }
     fn begin_slot(&mut self, slot: usize) -> Result<(), ModelError> {
         Inkling2Rank::begin_slot(self, slot)
@@ -126,7 +282,31 @@ impl LockstepRuntime for Inkling2Rank {
         Inkling2Rank::flush(self)
     }
     fn apply_call(&mut self, _seq: u64, call: I2Call) -> Result<CallReply, ModelError> {
-        match call {}
+        match call {
+            I2Call::Propose { reqs } => {
+                let reqs: Vec<(usize, u32)> = reqs.iter().map(|&(s, a)| (s as usize, a)).collect();
+                self.propose(&reqs).map(|d| CallReply::digest(drafts_digest(&d)))
+            }
+            I2Call::PrefillImage { batch, want, splices } => {
+                let splices = splices.iter().map(SpliceWire::splice).collect::<Result<Vec<_>, _>>()?;
+                let c = self.prefill_chunk_mm(&batch, want.map(|w| w as usize), &splices)?;
+                Ok(CallReply::digest(c.as_ref().map_or(0, lockstep::candidates_digest)))
+            }
+            I2Call::EnableSnapshots { slots } => {
+                self.enable_snapshots(slots as usize).map(|()| CallReply::digest(self.snapshot_bytes() as u64))
+            }
+            I2Call::Snapshot { slot, len } => Ok(CallReply::digest(
+                self.take_snapshot(slot as usize, len as usize)?
+                    .map_or(lockstep::SNAPSHOT_SKIPPED, |(_, _, d)| lockstep::taken_digest(d)),
+            )),
+            I2Call::Restore { slot, snap, len, pages } => self
+                .restore_prefix(slot as usize, snap, &pages, len as usize)
+                .map(|d| CallReply::digest(lockstep::taken_digest(d))),
+            I2Call::Release { snap, pages } => {
+                self.release_prefix(snap, &pages);
+                Ok(CallReply::NONE)
+            }
+        }
     }
 }
 
@@ -299,7 +479,7 @@ pub fn load_rank(
 ) -> Result<Inkling2Rank, ModelError> {
     let t0 = std::time::Instant::now();
     let (ck, inv, w) = bind_rank(dir, cfg, topo)?;
-    let dw = device::load(cfg, dir, &ck, &inv, &w)?;
+    let dw = device::load(cfg, dir, &ck, &inv, &w, mo.drafter)?;
     drop((ck, inv, w));
     let bytes = dw.bytes;
     let rank = Inkling2Rank::new(cfg.clone(), topo, dw, comm, mo.clone())?;
@@ -323,6 +503,7 @@ pub fn gate(dir: &Path, mo: &ModelOptions, topo: Tp, max_bytes: usize) -> Result
         kv_dtype: kv_dtype()?,
         window_rows: mo.window_rows as u32,
         collective: collective_label(max_bytes),
+        drafter: I2Facts::drafter_label(mo.drafter),
     };
     Ok(BootGate::new(pack, 0, mo.slots as u32, mo.kv_pages as u64, mo.max_context as u64, mo.prefill_rows as u32, facts)
         .at(topo.rank, topo.ranks))
@@ -424,6 +605,7 @@ pub fn follow(plan: crate::family::FamilyPlan, ctx: &crate::family::BuildCtx<'_>
                 max_context: leader.max_context as usize,
                 prefill_rows: leader.prefill_rows as usize,
                 window_rows: leader.family.window_rows as usize,
+                drafter: leader.family.drafter != I2Facts::drafter_label(false),
             };
             load_rank(&dir, &cfg, topo, &mo, comm)
         },
