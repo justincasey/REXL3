@@ -1,0 +1,177 @@
+//! `bf16_linear_bf16_in` (`csrc/inkling2_linear.cu`): `y [m, n] = x [m, k] @ w [n, k]^T` with bf16 `x` and `w`, fp32 accumulation on
+//! the bf16 tensor cores, one output rounding (NUMERICS U3). The K order is fixed by `k` alone ([`segments`]); the decode (narrow) and
+//! prefill (wide) kernels compute the same per-element sum, so a row's bits do not depend on the row count, its neighbours or the kernel.
+//!
+//! Layouts: `x` bf16 `[m, ldx]` (the first `k` columns used), `w` bf16 `[n, k]` row-major (the checkpoint's `[out, in]`; a TP slice is a
+//! contiguous row range, or a column slice copied out at load), `y` `[m, ldy]` per [`LinOut`]. Constraints: `k % 32 == 0`,
+//! `ldx % 8 == 0`, 16-byte aligned `x` and `w`. No scratch.
+#![allow(clippy::too_many_arguments)]
+
+use super::{check, INVALID};
+use crate::rt::{CudaError, DevBuf, Stream};
+
+mod ffi {
+    use core::ffi::c_void;
+    crate::launchers! {
+        pub fn gb_inkling2_lin_segments(k: i32) -> i32;
+        pub fn gb_inkling2_lin(
+            x: *const c_void,
+            ldx: i32,
+            w: *const c_void,
+            y: *mut c_void,
+            ldy: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            mode: i32,
+            cap: f32,
+            col_base: i32,
+            valid: i32,
+            wide: i32,
+            stream: *mut c_void,
+        ) -> i32;
+    }
+}
+
+/// What the linear stores.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LinOut {
+    /// bf16 `y` (every projection that feeds another op).
+    Bf16,
+    /// f32 `y`, unrounded (the router logits).
+    F32,
+    /// f32 holding `bf16(y)`: a TP rank's partial (`wo`), ready for the fp32 rank-order all-reduce.
+    F32OfBf16,
+    /// f32 `cap * tanh(y / cap)`, `-inf` where `col_base + col >= valid`: the unembed tail on a vocabulary shard (cap 30, col_base the
+    /// shard's first global row, valid 200,058).
+    F32Softcap { cap: f32, col_base: usize, valid: usize },
+}
+
+impl LinOut {
+    fn bytes(self) -> usize {
+        match self {
+            LinOut::Bf16 => 2,
+            _ => 4,
+        }
+    }
+}
+
+/// Which kernel runs: the default picks narrow up to 64 rows and wide above; both give the same bits (tests force each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinKernel {
+    Auto,
+    Narrow,
+    Wide,
+}
+
+/// The K segments of a `k` (the summation order's only parameter): 8, 4, 2 or 1; 0 for a `k` the kernels do not take.
+pub fn segments(k: usize) -> usize {
+    unsafe { ffi::gb_inkling2_lin_segments(k as i32).max(0) as usize }
+}
+
+/// `y = x @ w^T` (see the module doc). Asynchronous on `st`.
+pub fn linear(
+    x: &DevBuf,
+    ldx: usize,
+    w: &DevBuf,
+    y: &mut DevBuf,
+    ldy: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    out: LinOut,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    linear_with(x, ldx, w, y, ldy, m, k, n, out, LinKernel::Auto, st)
+}
+
+/// [`linear`] with the kernel chosen.
+pub fn linear_with(
+    x: &DevBuf,
+    ldx: usize,
+    w: &DevBuf,
+    y: &mut DevBuf,
+    ldy: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    out: LinOut,
+    kernel: LinKernel,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if m == 0 {
+        return Ok(());
+    }
+    if n == 0
+        || k == 0
+        || k % 32 != 0
+        || ldx < k
+        || ldx % 8 != 0
+        || ldy < n
+        || x.bytes() < ((m - 1) * ldx + k) * 2
+        || w.bytes() < n * k * 2
+        || y.bytes() < ((m - 1) * ldy + n) * out.bytes()
+        || m > i32::MAX as usize / ldx.max(ldy)
+    {
+        return Err(INVALID);
+    }
+    let (mode, cap, col_base, valid) = match out {
+        LinOut::Bf16 => (0, 0.0, 0, 0),
+        LinOut::F32 => (1, 0.0, 0, 0),
+        LinOut::F32OfBf16 => (2, 0.0, 0, 0),
+        LinOut::F32Softcap { cap, col_base, valid } => (3, cap, col_base as i32, valid as i32),
+    };
+    let wide = match kernel {
+        LinKernel::Auto => -1,
+        LinKernel::Narrow => 0,
+        LinKernel::Wide => 1,
+    };
+    unsafe {
+        check(ffi::gb_inkling2_lin(
+            x.ptr(),
+            ldx as i32,
+            w.ptr(),
+            y.ptr(),
+            ldy as i32,
+            m as i32,
+            k as i32,
+            n as i32,
+            mode,
+            cap,
+            col_base,
+            valid,
+            wide,
+            st.raw(),
+        ))
+    }
+}
+
+/// A plain BF16 linear's weight on the device: `[n, k]` bf16 row-major.
+pub struct Bf16Linear {
+    pub w: DevBuf,
+    pub n: usize,
+    pub k: usize,
+}
+
+impl Bf16Linear {
+    /// From the bf16 bits `[n, k]` (a TP rank's row slice of the checkpoint tensor).
+    pub fn new(w_bf16: &[u16], n: usize, k: usize) -> Result<Self, CudaError> {
+        if w_bf16.len() != n * k || segments(k) == 0 {
+            return Err(INVALID);
+        }
+        Ok(Self { w: DevBuf::from_slice(w_bf16)?, n, k })
+    }
+
+    /// From a device buffer the loader filled.
+    pub fn from_device(w: DevBuf, n: usize, k: usize) -> Result<Self, CudaError> {
+        if w.bytes() < n * k * 2 || segments(k) == 0 {
+            return Err(INVALID);
+        }
+        Ok(Self { w, n, k })
+    }
+
+    /// `y [m, n] = x [m, k] @ w^T` with contiguous `x` and `y`.
+    pub fn forward(&self, x: &DevBuf, y: &mut DevBuf, m: usize, out: LinOut, st: &Stream) -> Result<(), CudaError> {
+        linear(x, self.k, &self.w, y, self.n, m, self.k, self.n, out, st)
+    }
+}
