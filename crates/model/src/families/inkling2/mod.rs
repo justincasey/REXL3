@@ -25,6 +25,7 @@ pub mod bind;
 pub mod config;
 pub mod inventory;
 pub mod memory;
+pub mod vision;
 
 use crate::error::ModelError;
 use crate::family::{BuildCtx, FamilyError, FamilyPlan, MemorySource, ModelFamily, VisionSpec};
@@ -107,6 +108,15 @@ impl ModelFamily for Inkling2Family {
 
     fn max_tp_ranks(&self) -> usize {
         MAX_TP_RANKS
+    }
+
+    /// `gb_vision::inkling2`: no resize, an image of more than `o.max_image_tokens` 40-pixel cells refused ([`vision`]).
+    fn image_preprocessor(
+        &self,
+        _dir: &Path,
+        o: &crate::serve::ServeOptions,
+    ) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, ModelError> {
+        Ok(Some(vision::image_preprocessor(o)))
     }
 
     fn build(&self, plan: FamilyPlan, _ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
