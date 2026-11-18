@@ -30,6 +30,7 @@
 
 #include "common.cuh"
 #include "exl3_linear_decode.cuh"
+#include "inkling2_act.cuh"
 #include "pdl.cuh"
 
 using gbp_pdl::pdl_trigger;
@@ -323,12 +324,14 @@ __global__ void __launch_bounds__(WK * 32) moe_gemv_kernel(
 
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 
-// Per pair: gate and up partials -> activation -> xd = fp16(H((act * suh_down[e]))). limit > 0 clamps silu(gate) from above and
-// up to +-limit (the oracle's act_gate: the activated gate is clamped, not the pre-activation).
+// Per pair: gate and up partials -> activation -> xd = fp16(H((act * suh_down[e]))). ACT 0: limit > 0 clamps silu(gate) from above and
+// up to +-limit (the oracle's act_gate: the activated gate is clamped, not the pre-activation). ACT 1: Inkling 2's softcapped activation
+// (inkling2_act.cuh; limit unused).
+template <int ACT>
 __global__ void __launch_bounds__(128) gateup_epilogue_kernel(const float* __restrict__ Z, const int* __restrict__ pick,
                                                               const half* __restrict__ svh_g, const half* __restrict__ svh_u,
                                                               const half* __restrict__ suh_d, half* __restrict__ xd, int P, int N,
-                                                              int SK, int E, float limit) {
+                                                              int SK, int E, float limit, float gate_cap, float up_cap) {
     pdl_wait();                                  // Z (the gate / up partials) and pick are the predecessors' outputs
     pdl_trigger();
     const int p = blockIdx.x;
@@ -361,12 +364,16 @@ __global__ void __launch_bounds__(128) gateup_epilogue_kernel(const float* __res
     for (int j = 0; j < 4; ++j) {
         const float g = gv[j] * HAD_SCALE * sg4[j];
         float u = uv[j] * HAD_SCALE * su4[j];
-        float x = silu_f(g);
-        if (limit > 0.0f) {
-            x = fminf(x, limit);
-            u = fminf(fmaxf(u, -limit), limit);
+        if constexpr (ACT == 0) {
+            float x = silu_f(g);
+            if (limit > 0.0f) {
+                x = fminf(x, limit);
+                u = fminf(fmaxf(u, -limit), limit);
+            }
+            v[j] = (x * u) * sd4[j];
+        } else {
+            v[j] = inkling2_softcap_act(g, u, gate_cap, up_cap) * sd4[j];
         }
-        v[j] = (x * u) * sd4[j];
     }
     fwht128(v, lane);
 #pragma unroll
@@ -374,10 +381,16 @@ __global__ void __launch_bounds__(128) gateup_epilogue_kernel(const float* __res
     store4h(xd + (size_t)p * N + n, v);
 }
 
+__device__ __forceinline__ float wload(const half* w, size_t i) { return __half2float(w[i]); }
+__device__ __forceinline__ float wload(const float* w, size_t i) { return w[i]; }
+
 // Block (row, 128 columns of the model width), warp k = slot k: y_k = H(sum of the K splits) * svh_down[e_k] (fp32); warp 0 then
-// adds the slots in slot order, acc = fmaf(w_k, y_k, acc) from 0, and the shared expert's output last.
+// adds the slots in slot order, acc = fmaf(w_k, y_k, acc) from 0, and the shared expert's output last. WT: the weights' type (fp16, or
+// f32 as Inkling 2's router writes them); BF16OUT: out holds bf16(acc) as f32 (a rank's bf16 partial, ready for the fp32 rank-order
+// sum).
+template <typename WT, bool BF16OUT>
 __global__ void __launch_bounds__(32 * kMaxTopK) down_combine_kernel(
-    const float* __restrict__ Z, const int* __restrict__ pick, const half* __restrict__ svh_d, const half* __restrict__ wts,
+    const float* __restrict__ Z, const int* __restrict__ pick, const half* __restrict__ svh_d, const WT* __restrict__ wts,
     const float* __restrict__ shared, float* __restrict__ y_pairs, float* __restrict__ out, int P, int D, int SK, int E,
     int topk) {
     __shared__ float4 part[kMaxTopK][32];
@@ -413,7 +426,7 @@ __global__ void __launch_bounds__(32 * kMaxTopK) down_combine_kernel(
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
     for (int q = 0; q < topk; ++q) {
         if (!ok_sh[q]) continue;
-        const float w = __half2float(wts[(size_t)r * topk + q]);
+        const float w = wload(wts, (size_t)r * topk + q);
         const float4 u = part[q][lane];
         acc[0] = fmaf(w, u.x, acc[0]);
         acc[1] = fmaf(w, u.y, acc[1]);
@@ -423,6 +436,10 @@ __global__ void __launch_bounds__(32 * kMaxTopK) down_combine_kernel(
     if (shared) {
         const float4 sh = *reinterpret_cast<const float4*>(shared + (size_t)r * D + n);
         acc[0] += sh.x; acc[1] += sh.y; acc[2] += sh.z; acc[3] += sh.w;
+    }
+    if constexpr (BF16OUT) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j] = __bfloat162float(__float2bfloat16_rn(acc[j]));
     }
     *reinterpret_cast<float4*>(out + (size_t)r * D + n) = make_float4(acc[0], acc[1], acc[2], acc[3]);
 }
@@ -549,10 +566,26 @@ GB_EXPORT int gb_moe_gateup_epilogue(const void* z, const void* pick, const void
         !suh_d || !xd)
         return (int)cudaErrorInvalidValue;
     const dim3 grid((unsigned)P, (unsigned)((N / 128 + 3) / 4));
-    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), gateup_epilogue_kernel, grid, dim3(128), 0, gb_stream(stream),
+    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), gateup_epilogue_kernel<0>, grid, dim3(128), 0, gb_stream(stream),
                                static_cast<const float*>(z), static_cast<const int*>(pick), static_cast<const half*>(svh_g),
                                static_cast<const half*>(svh_u), static_cast<const half*>(suh_d), static_cast<half*>(xd), P, N, sk, E,
-                               limit);
+                               limit, 0.0f, 0.0f);
+}
+
+// gb_moe_gateup_epilogue with Inkling 2's softcapped activation (inkling2_act.cuh): act = bf16(gate_cap tanh(g / gate_cap) sigmoid(g)
+// up_cap tanh(u / up_cap)), then the same * suh_down, H, fp16. gate_cap, up_cap > 0.
+GB_EXPORT int gb_moe_gateup_epilogue_softcap(const void* z, const void* pick, const void* svh_g, const void* svh_u, const void* suh_d,
+                                             void* xd, int rows, int topk, int N, int sk, int E, float gate_cap, float up_cap,
+                                             void* stream) {
+    const int P = rows * topk;
+    if (rows < 1 || topk < 1 || topk > kMaxTopK || N <= 0 || N % 128 || sk < 1 || E < 1 || !z || !pick || !svh_g || !svh_u ||
+        !suh_d || !xd || !(gate_cap > 0.0f) || !(up_cap > 0.0f))
+        return (int)cudaErrorInvalidValue;
+    const dim3 grid((unsigned)P, (unsigned)((N / 128 + 3) / 4));
+    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), gateup_epilogue_kernel<1>, grid, dim3(128), 0, gb_stream(stream),
+                               static_cast<const float*>(z), static_cast<const int*>(pick), static_cast<const half*>(svh_g),
+                               static_cast<const half*>(svh_u), static_cast<const half*>(suh_d), static_cast<half*>(xd), P, N, sk, E,
+                               0.0f, gate_cap, up_cap);
 }
 
 // out [rows, D] fp32 = sum over slots in order of w * y, then + shared [rows, D] fp32 (null: nothing added). y_pairs [P, D] fp32
@@ -563,9 +596,24 @@ GB_EXPORT int gb_moe_down_combine(const void* z, const void* pick, const void* s
     if (rows < 1 || topk < 1 || topk > kMaxTopK || D <= 0 || D % 128 || sk < 1 || E < 1 || !z || !pick || !svh_d || !wts || !out)
         return (int)cudaErrorInvalidValue;
     const dim3 grid((unsigned)rows, (unsigned)(D / 128));
-    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), down_combine_kernel, grid, dim3(32 * topk), 0, gb_stream(stream),
+    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), down_combine_kernel<half, false>, grid, dim3(32 * topk), 0, gb_stream(stream),
                                static_cast<const float*>(z), static_cast<const int*>(pick), static_cast<const half*>(svh_d),
                                static_cast<const half*>(wts), static_cast<const float*>(shared), static_cast<float*>(y_pairs),
+                               static_cast<float*>(out), P, D, sk, E, topk);
+}
+
+// gb_moe_down_combine with f32 weights wts [rows * topk] (Inkling 2's router) and out = bf16(acc) held as f32: a rank's MoE partial,
+// rounded once to bf16 and ready for the fp32 rank-order all-reduce (PORT-SPEC §2). A pick outside [0, E) (another rank's expert after
+// the ownership remap) contributes nothing.
+GB_EXPORT int gb_moe_down_combine_f32w_bf16(const void* z, const void* pick, const void* svh_d, const void* wts, const void* shared,
+                                            void* y_pairs, void* out, int rows, int topk, int D, int sk, int E, void* stream) {
+    const int P = rows * topk;
+    if (rows < 1 || topk < 1 || topk > kMaxTopK || D <= 0 || D % 128 || sk < 1 || E < 1 || !z || !pick || !svh_d || !wts || !out)
+        return (int)cudaErrorInvalidValue;
+    const dim3 grid((unsigned)rows, (unsigned)(D / 128));
+    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), down_combine_kernel<float, true>, grid, dim3(32 * topk), 0, gb_stream(stream),
+                               static_cast<const float*>(z), static_cast<const int*>(pick), static_cast<const half*>(svh_d),
+                               static_cast<const float*>(wts), static_cast<const float*>(shared), static_cast<float*>(y_pairs),
                                static_cast<float*>(out), P, D, sk, E, topk);
 }
 

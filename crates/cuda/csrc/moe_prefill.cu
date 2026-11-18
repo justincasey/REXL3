@@ -34,6 +34,7 @@
 
 #include "common.cuh"
 #include "exl3_grouped.cuh"
+#include "inkling2_act.cuh"
 
 using namespace gbx;
 using namespace gbp;
@@ -336,14 +337,15 @@ __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x));
 // group of NT 16-row tiles sharing every tile decode (exl3_grouped.cuh). Both teams run the same loops, barriers included. The sums of the
 // two end in shared memory; then the whole block turns them into the down GEMM's input rows (one warp a row): H over the 128 columns, * svh,
 // silu(gate) clamped from above and up clamped to +-limit (the oracle's act_gate: the activated gate is clamped, not the pre-activation), the
-// product, * suh_down, H again, fp16 into A-fragment order at the row's sorted position.
-template <int K2, int CB, int NT, int H, int PD, int AP>
+// product, * suh_down, H again, fp16 into A-fragment order at the row's sorted position. ACT 1: Inkling 2's softcapped activation instead
+// (inkling2_act.cuh, the decode epilogue's expression).
+template <int K2, int CB, int NT, int H, int PD, int AP, int ACT>
 __global__ void __launch_bounds__(2 * kWK * 32, 1) gateup_kernel(const uint32_t* __restrict__ XS0, const uint32_t* __restrict__ XS1,
                                                                  const uint64_t* __restrict__ TP0, const uint64_t* __restrict__ TP1,
                                                                  const int4* __restrict__ items, const int* __restrict__ nitems,
                                                                  const half* __restrict__ svh_g, const half* __restrict__ svh_u,
                                                                  const half* __restrict__ suh_d, uint32_t* __restrict__ xd, int K, int N,
-                                                                 int SK, float limit) {
+                                                                 int SK, float limit, float gate_cap, float up_cap) {
     constexpr int TW = tile_words<K2>();
     constexpr int RC = (8 / H) * 16;                           // columns of a sweep
     constexpr int RED = kWK * 8 * RC, STAGE = NT * 16 * 128;   // floats a team
@@ -384,12 +386,16 @@ __global__ void __launch_bounds__(2 * kWK * 32, 1) gateup_kernel(const uint32_t*
         for (int j = 0; j < 4; ++j) {
             const float g = gv[j] * HAD_SCALE * sg4[j];
             float u = uv[j] * HAD_SCALE * su4[j];
-            float x = silu_f(g);
-            if (limit > 0.0f) {
-                x = fminf(x, limit);
-                u = fminf(fmaxf(u, -limit), limit);
+            if constexpr (ACT == 0) {
+                float x = silu_f(g);
+                if (limit > 0.0f) {
+                    x = fminf(x, limit);
+                    u = fminf(fmaxf(u, -limit), limit);
+                }
+                v[j] = (x * u) * sd4[j];
+            } else {
+                v[j] = inkling2_softcap_act(g, u, gate_cap, up_cap) * sd4[j];
             }
-            v[j] = (x * u) * sd4[j];
         }
         fwht128(v, lane);
 #pragma unroll
@@ -477,7 +483,9 @@ __global__ void __launch_bounds__(32) combine_kernel(const float* __restrict__ y
 // The f32-weight combine (the Qwen grouped path's variant): out = the slots' y in slot order, acc = fmaf(w_k, y_k, acc)
 // from 0, with `wts` f32 [rows * topk] as the router wrote them (no f32 -> fp16 rounding), and the shared expert's output
 // last. Everything else is the fp16 combine's: the same slot order, the same fmaf chain, the same plain adds of the shared
-// slot, the same one fp32 store. Only the weight load differs (float instead of half).
+// slot, the same one fp32 store. Only the weight load differs (float instead of half). BF16OUT: the stored value is bf16(acc)
+// as f32 (Inkling 2's rank partial; the decode down_combine's <float, true> twin).
+template <bool BF16OUT>
 __global__ void __launch_bounds__(32) combine_f32_kernel(const float* __restrict__ y, const int* __restrict__ pick,
                                                          const float* __restrict__ wts, const float* __restrict__ shared,
                                                          float* __restrict__ out, int D, int E, int topk) {
@@ -508,6 +516,10 @@ __global__ void __launch_bounds__(32) combine_f32_kernel(const float* __restrict
     if (shared) {
         const float4 sh = *reinterpret_cast<const float4*>(shared + (size_t)r * D + n);
         acc[0] += sh.x; acc[1] += sh.y; acc[2] += sh.z; acc[3] += sh.w;
+    }
+    if constexpr (BF16OUT) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j] = __bfloat162float(__float2bfloat16_rn(acc[j]));
     }
     *reinterpret_cast<float4*>(out + (size_t)r * D + n) = make_float4(acc[0], acc[1], acc[2], acc[3]);
 }
@@ -565,24 +577,25 @@ struct GuArgs {
     uint32_t* xd;
     int K, N, SK, cap;
     float limit;
+    float gate_cap, up_cap;   // ACT 1 only
 };
 
-template <int K2, int CB, int NT, int PD, int AP>
+template <int K2, int CB, int NT, int PD, int AP, int ACT>
 int launch_gateup_pa(const GuArgs& a, cudaStream_t st) {
     constexpr int H = sweeps_of<K2, CB>(NT);
     constexpr int RC = (8 / H) * 16;
     const size_t smem = 2 * ((size_t)kWK * 8 * RC + (size_t)NT * 16 * 128) * sizeof(float);
-    auto kernel = gateup_kernel<K2, CB, NT, H, PD, AP>;
+    auto kernel = gateup_kernel<K2, CB, NT, H, PD, AP, ACT>;
     set_smem(kernel, smem);
     const dim3 grid((unsigned)(a.N / 128), (unsigned)a.cap);
     kernel<<<grid, 2 * kWK * 32, smem, st>>>(a.xs0, a.xs1, a.tp0, a.tp1, a.items, a.nitems, a.svh_g, a.svh_u, a.suh_d, a.xd, a.K, a.N, a.SK,
-                                             a.limit);
+                                             a.limit, a.gate_cap, a.up_cap);
     return GB_CHECK_LAUNCH();
 }
 
-template <int K2, int CB, int NT>
+template <int K2, int CB, int NT, int ACT = 0>
 int launch_gateup(const GuArgs& a, cudaStream_t st) {
-    return launch_gateup_pa<K2, CB, NT, 1, kAp<K2, CB>>(a, st);
+    return launch_gateup_pa<K2, CB, NT, 1, kAp<K2, CB>, ACT>(a, st);
 }
 
 struct DnArgs {
@@ -719,7 +732,7 @@ GB_EXPORT int gb_moe_pf_gateup(const void* xs0, const void* xs1, const void* tp0
     const GuArgs a{static_cast<const uint32_t*>(xs0), static_cast<const uint32_t*>(xs1), static_cast<const uint64_t*>(tp0),
                    static_cast<const uint64_t*>(tp1), static_cast<const int4*>(items), static_cast<const int*>(nitems),
                    static_cast<const half*>(svh_g), static_cast<const half*>(svh_u), static_cast<const half*>(suh_d),
-                   static_cast<uint32_t*>(xd), K, N, sk, cap, limit};
+                   static_cast<uint32_t*>(xd), K, N, sk, cap, limit, 0.0f, 0.0f};
     cudaStream_t st = gb_stream(stream);
     int rc = 0;
     // the heaviest class first: its blocks fill the machine and the single-tile ones fill in behind them
@@ -738,6 +751,39 @@ GB_EXPORT int gb_moe_pf_gateup(const void* xs0, const void* xs1, const void* tp0
         return rc;                                                                                                      \
     }
     GB_PF_FOR_ALL(GB_G)
+#undef GB_G
+    return (int)cudaErrorInvalidValue;
+}
+
+// gb_moe_pf_gateup with Inkling 2's softcapped activation (inkling2_act.cuh, the decode epilogue gb_moe_gateup_epilogue_softcap's
+// expression), for the mcg codebook (codebook 1) at every width. gate_cap, up_cap > 0.
+GB_EXPORT int gb_moe_pf_gateup_softcap(const void* xs0, const void* xs1, const void* tp0, const void* tp1, const void* items,
+                                       const void* nitems, const void* svh_g, const void* svh_u, const void* suh_d, void* xd, int K, int N,
+                                       int bits, int codebook, int sk, int wk, int cap, float gate_cap, float up_cap, void* stream) {
+    if (!gemm_args_ok(K, N, bits, codebook, sk, wk, cap) || codebook != 1 || !(gate_cap > 0.0f) || !(up_cap > 0.0f) || !xs0 || !xs1 ||
+        !tp0 || !tp1 || !items || !nitems || !svh_g || !svh_u || !suh_d || !xd)
+        return (int)cudaErrorInvalidValue;
+    const GuArgs a{static_cast<const uint32_t*>(xs0), static_cast<const uint32_t*>(xs1), static_cast<const uint64_t*>(tp0),
+                   static_cast<const uint64_t*>(tp1), static_cast<const int4*>(items), static_cast<const int*>(nitems),
+                   static_cast<const half*>(svh_g), static_cast<const half*>(svh_u), static_cast<const half*>(suh_d),
+                   static_cast<uint32_t*>(xd), K, N, sk, cap, 0.0f, gate_cap, up_cap};
+    cudaStream_t st = gb_stream(stream);
+    int rc = 0;
+#define GB_G(K2_)                                                                                                       \
+    if (2 * bits == K2_) {                                                                                              \
+        GuArgs c = a;                                                                                                   \
+        c.items = a.items + 2 * cap;                                                                                    \
+        c.nitems = a.nitems + 2;                                                                                        \
+        rc = launch_gateup<K2_, 1, 4, 1>(c, st);                                                                        \
+        c.items = a.items + cap;                                                                                        \
+        c.nitems = a.nitems + 1;                                                                                        \
+        if (!rc) rc = launch_gateup<K2_, 1, 2, 1>(c, st);                                                               \
+        c.items = a.items;                                                                                              \
+        c.nitems = a.nitems;                                                                                            \
+        if (!rc) rc = launch_gateup<K2_, 1, 1, 1>(c, st);                                                               \
+        return rc;                                                                                                      \
+    }
+    GB_G(2) GB_G(4) GB_G(6) GB_G(8) GB_G(10) GB_G(12) GB_G(14) GB_G(16)
 #undef GB_G
     return (int)cudaErrorInvalidValue;
 }
@@ -788,8 +834,19 @@ GB_EXPORT int gb_moe_pf_combine_f32(const void* y, const void* pick, const void*
                                     int E, void* stream) {
     if (rows < 1 || topk < 1 || topk > kMaxTopK || D <= 0 || D % 128 || E < 1 || !y || !pick || !wts || !out) return (int)cudaErrorInvalidValue;
     const dim3 grid((unsigned)rows, (unsigned)(D / 128));
-    combine_f32_kernel<<<grid, 32, 0, gb_stream(stream)>>>(static_cast<const float*>(y), static_cast<const int*>(pick), static_cast<const float*>(wts),
+    combine_f32_kernel<false><<<grid, 32, 0, gb_stream(stream)>>>(static_cast<const float*>(y), static_cast<const int*>(pick), static_cast<const float*>(wts),
                                                             static_cast<const float*>(shared), static_cast<float*>(out), D, E, topk);
+    return GB_CHECK_LAUNCH();
+}
+
+// gb_moe_pf_combine_f32 with out = bf16(acc) held as f32 (Inkling 2's rank partial; the decode gb_moe_down_combine_f32w_bf16's twin).
+GB_EXPORT int gb_moe_pf_combine_f32_bf16(const void* y, const void* pick, const void* wts, const void* shared, void* out, int rows, int topk,
+                                         int D, int E, void* stream) {
+    if (rows < 1 || topk < 1 || topk > kMaxTopK || D <= 0 || D % 128 || E < 1 || !y || !pick || !wts || !out) return (int)cudaErrorInvalidValue;
+    const dim3 grid((unsigned)rows, (unsigned)(D / 128));
+    combine_f32_kernel<true><<<grid, 32, 0, gb_stream(stream)>>>(static_cast<const float*>(y), static_cast<const int*>(pick),
+                                                                 static_cast<const float*>(wts), static_cast<const float*>(shared),
+                                                                 static_cast<float*>(out), D, E, topk);
     return GB_CHECK_LAUNCH();
 }
 

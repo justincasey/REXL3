@@ -1,0 +1,12 @@
+moe softcap bits=4 rank3=false rows=1 dbbae6e3f1350e37
+moe softcap bits=4 rank3=false rows=8 ef22e2589c3c95bd
+moe softcap bits=4 rank3=false rows=300 eced4a34bb1adc33
+moe softcap bits=4 rank3=true rows=1 52c9a8174e54eb51
+moe softcap bits=4 rank3=true rows=8 503737b0466a6fbf
+moe softcap bits=4 rank3=true rows=300 cb72a022f56c9f62
+moe softcap bits=3 rank3=false rows=1 dcabdc96c6c0e616
+moe softcap bits=3 rank3=false rows=8 ed1e4d8074dd8fac
+moe softcap bits=3 rank3=false rows=300 e1859833cddd88dd
+moe softcap bits=3 rank3=true rows=1 09d031358c5354ed
+moe softcap bits=3 rank3=true rows=8 7c7cf81bc2dec053
+moe softcap bits=3 rank3=true rows=300 b46d1c08f5e62da5
