@@ -157,7 +157,34 @@ fn an_image_part_renders_as_one_placeholder_and_is_recognised_as_the_template_do
     // a part with no type renders as (empty) text in this template, not as an image
     assert!(!f.is_image_part(&json!({"image_url": {"url": "x"}})));
     assert!(!f.is_image_part(&json!({"type": "text", "text": "x"})));
-    assert!(!f.serves_images(), "no Inkling 2 vision tower is served");
+    assert!(f.serves_images(), "the Inkling 2 tower is served (vision_inkling2)");
+}
+
+/// The expansion: each image's one `<|unused_200054|>` becomes `rows x cols` of them right after its `<|content_image|>`, and the span
+/// the engine sees starts at the first placeholder; a literal placeholder in text that does not pair with an image is refused.
+#[test]
+fn each_image_expands_to_rows_times_cols_placeholders_after_its_marker() {
+    let f = format();
+    let tok = Tok::from_dir(&inkling_mock_dir()).unwrap();
+    let messages = json!([{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        {"type": "text", "text": "and"},
+        {"type": "image", "image": "data:image/png;base64,AAAA"}
+    ]}]);
+    let ids = tok.encode(&f.render(&messages, &Map::new()).unwrap().text).unwrap();
+    let (pad, marker) = (special("<|unused_200054|>"), special("<|content_image|>"));
+    assert_eq!(f.image_placeholder(&tok).unwrap(), (pad, "<|unused_200054|>"));
+    // a 333 x 517 image is 13 x 9 cells, a 40 x 40 one is 1
+    let counts = [117usize, 1];
+    let (out, spans) = f.expand_images(&tok, &ids, &counts).unwrap();
+    assert_eq!(spans.iter().map(|s| s.tokens).collect::<Vec<_>>(), counts);
+    for (s, &n) in spans.iter().zip(&counts) {
+        assert_eq!(out[s.start - 1], marker, "the marker stays a text token right before the run");
+        assert!(out[s.start..s.start + n].iter().all(|&t| t == pad));
+        assert_ne!(out[s.start + n], pad);
+    }
+    assert_eq!(out.len(), ids.len() + 116);
+    assert!(f.expand_images(&tok, &ids, &[117]).is_err(), "two placeholders, one image");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
