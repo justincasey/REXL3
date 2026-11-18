@@ -1,0 +1,4 @@
+rank 0 lengths [1, 64, 1024, 1300] drafts bfb95bc7149a1919 hd 98fe95e18cf0bc24 markov f04d54499d031232 logits 6381152ccf9b0c98 kv@1299 7192e084053cc406
+rank 1 lengths [1, 64, 1024, 1300] drafts bfb95bc7149a1919 hd 98fe95e18cf0bc24 markov f04d54499d031232 logits 7984c16155d2209a kv@1299 b03afacd409fe2a9
+rank 2 lengths [1, 64, 1024, 1300] drafts bfb95bc7149a1919 hd 98fe95e18cf0bc24 markov f04d54499d031232 logits 1fe922ab09d85bad kv@1299 5c5d3ace87dcb96b
+rank 3 lengths [1, 64, 1024, 1300] drafts bfb95bc7149a1919 hd 98fe95e18cf0bc24 markov f04d54499d031232 logits d7044afeb4812052 kv@1299 85cc79191bea1f2b
