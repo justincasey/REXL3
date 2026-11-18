@@ -190,6 +190,15 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // unembed softcap 30 + vocabulary mask + TP top-k/argmax merge: fp32 within 1e-6 of sum|h u| + 4 ulps, the oracle's argmax on the rank-3
     // shard, the sharded top-k equal to the global one (ties to the lowest index, NaN as -inf)
     "logit_softcap_vocab_tp",
+    // Inkling 2 Small attention of one TP rank (`gb_cuda::inkling2_attn`, csrc/inkling2_attn.cu; gates crates/cuda/tests/
+    // inkling2_attn.rs and inkling2_attn_oracle.rs, golden testdata/gpu/golden_inkling2_attn.txt): the prologue (K/V short convs over
+    // the per-slot conv state, clips, value norm, log scaling, relative-bias table, int8 KV write) equals its CPU transcription bit
+    // for bit; the attention (bias, input-conditioned sink, output gate; 1,024 window over a bf16 ring or full context over int8
+    // pages) is within max-rel 5.8e-3 / cosine 0.999994 of the f64 attention on the same K/V, and of the recipe's Python oracle
+    // (float64, bf16 KV) within 7.7e-3 / 0.999992 on local layers and 3.2e-2 / 0.99966 on global ones (the int8 KV); chunked ==
+    // whole == serial decode with neighbours, verify windows with rejected rows == serial replay, partial == fold mode, graph == eager.
+    "inkling2_attn_prologue",
+    "inkling2_window_sink_attention",
 ];
 
 /// Components of `required` that are not built, in the order given.
