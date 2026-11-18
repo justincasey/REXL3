@@ -190,6 +190,9 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // unembed softcap 30 + vocabulary mask + TP top-k/argmax merge: fp32 within 1e-6 of sum|h u| + 4 ulps, the oracle's argmax on the rank-3
     // shard, the sharded top-k equal to the global one (ties to the lowest index, NaN as -inf)
     "logit_softcap_vocab_tp",
+    // Inkling 2 vision tower + 2x2 merge projector (`gb_cuda::inkling2::vision`, `families::inkling2::vision`; gates `crates/model/tests/
+    // inkling2_vision.rs`): per-token cos vs HF fp32 min >= 0.9954 / mean >= 0.99966 on the fixtures, batch == solo bits; preprocessing exact
+    "vision_inkling2",
 ];
 
 /// Components of `required` that are not built, in the order given.
