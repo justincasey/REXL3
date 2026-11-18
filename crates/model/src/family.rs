@@ -171,6 +171,25 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // DEAD mask over image spans; the preprocessing is `gb_vision::dsv4`. The kernels are `csrc/dsv4_vision.cu`
     // (host twins in `gb_cuda::dsv4_vision`), and the numerics gates are `crates/cuda/tests/dsv4_vision.rs`.
     "vision_deepseek",
+    // Inkling 2 Small's non-attention kernels (`gb_cuda::inkling2`; gates `crates/cuda/tests/inkling2_{ops,moe}.rs`: float64 references,
+    // the recipe's oracle on the real rank-3 pack, row invariance, decode == prefill, graph == eager, goldens
+    // `testdata/gpu/golden_inkling2_{ops,moe}.txt`). bf16-input linear: fp32 error <= 1e-6 of sum|x w| (measured 1.7e-7), bf16 out
+    // within one step beyond that (measured <= 0.05% of elements differ; real wq_du vs the oracle 0.04%).
+    "bf16_linear_bf16_in",
+    // fp32 sigmoid + bias top-8 router: logits <= 1e-6 of sum|x w| (measured 6e-8), picks equal to the oracle on layers 0 and 47 of the
+    // pack (no near-tie: margins >= 2.5e-3), weights within 4 fp32 ulps
+    "router_sigmoid_bias_f32",
+    // softcapped SwiGLU experts, E mod 4 ownership, bf16 rank partial: cosine >= 0.9999 and max error <= 3% of the row RMS against the
+    // oracle's rank-3 partial on layers 0 and 47 (measured 0.999998 / 2.5%); decode == prefill bit for bit; other families' goldens unchanged
+    "moe_softcap_swiglu",
+    // AttnRes mix + RMSNorm: within one bf16 step beyond 1e-5 |gamma| (measured <= 0.03% of elements differ) at 1..9 sources, 1 or 3 queries
+    "inkling2_attn_res_mix",
+    // static 4-tap conv with window-record rollback and the fused residual: equal to the oracle (0 elements differ on layer 0's mlp_sconv),
+    // residual exact, streaming == batch == rollback-replay bit for bit
+    "inkling2_short_conv",
+    // unembed softcap 30 + vocabulary mask + TP top-k/argmax merge: fp32 within 1e-6 of sum|h u| + 4 ulps, the oracle's argmax on the rank-3
+    // shard, the sharded top-k equal to the global one (ties to the lowest index, NaN as -inf)
+    "logit_softcap_vocab_tp",
 ];
 
 /// Components of `required` that are not built, in the order given.
