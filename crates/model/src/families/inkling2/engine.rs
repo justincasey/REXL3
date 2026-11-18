@@ -154,7 +154,6 @@ pub fn plan_rank(fam: &FamilyPlan, cfg: &Inkling2Config, o: &ServeOptions, topo:
             snapshot_bytes as f64 / 1048576.0
         )));
     }
-    eprintln!("{}", hostmem::memory_view_line(cuda_free as u64, host.as_ref(), o.floor_bytes));
     // the pool holds the cache's pages on top of the pages admission hands out
     let model = ModelOptions { slots: choice.slots, kv_pages: p.kv_blocks + p.cache.page_blocks, ..mo0 };
     let vision_reserve = reserve(choice.slots)?;
