@@ -10,6 +10,7 @@
 //! | [`mix`] | `csrc/inkling2_mix.cu` | `inkling2_attn_res_mix` |
 //! | [`conv`] | `csrc/inkling2_conv.cu` | `inkling2_short_conv` |
 //! | [`vocab`] | `csrc/inkling2_vocab.cu` (+ [`linear`] mode `F32Softcap`) | `logit_softcap_vocab_tp` |
+//! | [`vision`] | `csrc/inkling2_vision.cu` (+ [`linear`]) | `vision_inkling2` |
 //!
 //! [`reference`] holds the float64 CPU references of every op (the oracle's formulas, the Python reference oracle) the tests compare with.
 
@@ -19,6 +20,7 @@ pub mod mix;
 pub mod moe;
 pub mod reference;
 pub mod router;
+pub mod vision;
 pub mod vocab;
 
 use crate::rt::CudaError;
