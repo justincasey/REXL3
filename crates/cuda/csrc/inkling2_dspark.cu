@@ -1,0 +1,667 @@
+// gb-nvcc: --fmad=false
+// Inkling 2's DSpark drafter on one TP rank (recipe docs/PORT-SPEC.md §4, oracle/dspark_ref.py; vLLM PR #67325 @1448919f
+// vllm/models/inkling2/nvidia/{dspark.py, ops/dspark.py}). The Rust side (src/inkling2/dspark.rs) strings these kernels together with
+// the bf16-input linear (inkling2_linear.cu), the vocabulary top-k exchange (inkling2_vocab.cu) and the family's rank-order fp32
+// all-reduce. Every kernel is row-invariant: a row's bits are a function of its own inputs, its slot's cached context and its position,
+// never of the other rows of the call, their number or the launch shape. Fixed arithmetic, per kernel:
+//
+//   mix_norm     m = sum_i alpha[mix][i] * f_i  (double, taps in order);  out = bf16(float((m * inv) * w)),
+//                inv = 1 / sqrt(ss / H + 1e-6), ss = sum m^2 (double: 9 columns a thread in order, shfl_xor tree, warps in order)
+//   rmsnorm / add_norm / block_input   the same norm over a bf16 row (add_norm first forms h' = bf16(h + sum) with one fp32 add)
+//   head prep    per head of 128: the same norm (4 warps), then neox RoPE: ang = fp32(pos * inv_freq[i]),
+//                inv_freq[i] = fp32(1 / fp32(1e6 ^ (2i / 128))), c / s = fp32(cos / sin(double(ang))),
+//                out = bf16(float(x1 * c - x2 * s)) / bf16(float(x2 * c + x1 * s)) in double
+//   attention    ctx keys in 256-key tiles at absolute multiples of 256, 16 tiles a partial (CTA), then the block's 8 keys as the last
+//                partial. Per tile: s = fp32(q . k) (fmaf chain over d ascending) * fp32(128^-1/2); m' = max(m, max_j s);
+//                p_j = expf(s_j - m'); c = expf(m - m'); l = l * c + sum_j p_j (lane-strided sums, shfl_xor tree);
+//                o = o * c, then o = fmaf(p_j, v_j, o) over the tile's keys in order. Merge: M = max m, L = sum l * expf(m - M),
+//                O = sum o * expf(m - M) over the partials in order; out = bf16(O / L)
+//   silu_mul     a = bf16(float(g / (1 + exp(-g)) * u)) in double
+//   markov_step  raw = fp32(dot + fp32(ctx + bias)), dot over [state | w1(prev)] (16 a lane in order, shfl_xor tree); then the gate in
+//                bf16 steps (V:n/ops/dspark.py `_markov_gate_kernel`), sigmoid / tanh in double
+//   markov_logits bias = bf16(dot + fold_b) (8 a lane in order, shfl_xor tree); x = bf16(base + bias);
+//                logit = bf16(float(30 * tanh(x / 30))) in double; -inf past the valid vocabulary
+//   fold         fold_W = bf16(float(U . W_out)), fold_b = bf16(float(U . b_out)): double, k ascending
+
+#include <math.h>
+#include <stdint.h>
+
+#include "common.cuh"
+
+namespace {
+
+typedef __nv_bfloat16 bf16;
+
+constexpr int H = 4608;
+constexpr int D = 128;
+constexpr int HALF = 64;
+constexpr int GQA = 6;
+constexpr int BLK = 8;
+constexpr int TAPS = 8;
+constexpr int MIXES = 6;
+constexpr int RANK = 256;
+constexpr int RNN_OUT = 3 * RANK;
+constexpr int RNN_LO = 2 * RANK;
+constexpr int TILE = 256;
+constexpr int GROUP = 16;
+constexpr int QV = GQA * BLK;   // query vectors of one (request, KV head): 6 heads x 8 rows
+constexpr int NT_ROW = 512;
+constexpr int PER = H / NT_ROW;  // 9
+constexpr int ATT_THREADS = 256;
+constexpr int PV_Q = QV / 2;     // query vectors a thread accumulates (two halves of 128 threads)
+constexpr int WINDOW = 1024;
+constexpr double EPS = 1e-6;
+
+__device__ __forceinline__ float bf(bf16 x) { return __bfloat162float(x); }
+__device__ __forceinline__ bf16 tobf(float x) { return __float2bfloat16_rn(x); }
+__device__ __forceinline__ bf16 tobf_d(double x) { return __float2bfloat16_rn((float)x); }
+__device__ __forceinline__ float rbf(float x) { return bf(tobf(x)); }
+
+__device__ __forceinline__ double warp_sum_d(double v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float warp_sum_f(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ float warp_max_f(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+// Sum over a block of NT threads: shfl_xor tree in each warp (lane 0's value), then the warps in order by thread 0. `sh` holds
+// NT / 32 + 1 doubles.
+template <int NT>
+__device__ double block_sum_d(double v, double* sh) {
+    v = warp_sum_d(v);
+    const int w = threadIdx.x >> 5;
+    if ((threadIdx.x & 31) == 0) sh[w] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double t = 0.0;
+        for (int i = 0; i < NT / 32; ++i) t += sh[i];
+        sh[NT / 32] = t;
+    }
+    __syncthreads();
+    const double t = sh[NT / 32];
+    __syncthreads();
+    return t;
+}
+
+// out[c] = bf16((m[c] * inv) * w[c]) for the 9 columns of this thread (c = tid + 512 j).
+__device__ void store_norm(const double (&m)[PER], const bf16* __restrict__ w, bf16* __restrict__ out, double* sh) {
+    double ss = 0.0;
+#pragma unroll
+    for (int j = 0; j < PER; ++j) ss += m[j] * m[j];
+    const double tot = block_sum_d<NT_ROW>(ss, sh);
+    const double inv = 1.0 / sqrt(tot / (double)H + EPS);
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int c = threadIdx.x + j * NT_ROW;
+        out[c] = tobf_d((m[j] * inv) * (double)bf(w[c]));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------- feature mix
+
+// grid (rows, mixes): out[dst][mix - mix0] = rmsnorm_w(sum_i alpha[mix][i] f_i, norms[mix]).
+__global__ void __launch_bounds__(NT_ROW) mix_norm_kernel(const bf16* __restrict__ taps, long long ld_tap, const int* __restrict__ src_rows,
+                                                          const float* __restrict__ alpha, const bf16* __restrict__ norms, int mix0,
+                                                          bf16* __restrict__ out, long long ld_out, long long mix_stride,
+                                                          const int* __restrict__ dst_rows) {
+    __shared__ double sh[NT_ROW / 32 + 1];
+    const int i = blockIdx.x, mix = mix0 + blockIdx.y;
+    const long long src = src_rows ? src_rows[i] : i;
+    const long long dst = dst_rows ? dst_rows[i] : i;
+    const bf16* f = taps + src * ld_tap;
+    double a[TAPS];
+#pragma unroll
+    for (int t = 0; t < TAPS; ++t) a[t] = (double)alpha[mix * TAPS + t];
+    double m[PER];
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int c = threadIdx.x + j * NT_ROW;
+        double acc = 0.0;
+#pragma unroll
+        for (int t = 0; t < TAPS; ++t) acc += a[t] * (double)bf(f[(size_t)t * H + c]);
+        m[j] = acc;
+    }
+    store_norm(m, norms + (size_t)mix * H, out + dst * ld_out + (long long)blockIdx.y * mix_stride, sh);
+}
+
+// ---------------------------------------------------------------------------------------------------------------- row norms
+
+// Block rows: h[b*8] = rmsnorm_w(embed[anchor_b], embed_norm), h[b*8 + r] = mask_embed (r >= 1); x = rmsnorm_w(h, w0).
+__global__ void __launch_bounds__(NT_ROW) block_input_kernel(const bf16* __restrict__ embed, const bf16* __restrict__ embed_norm,
+                                                             const bf16* __restrict__ mask, const int* __restrict__ drafts,
+                                                             const bf16* __restrict__ w0, bf16* __restrict__ h, bf16* __restrict__ x) {
+    __shared__ double sh[NT_ROW / 32 + 1];
+    const int row = blockIdx.x, b = row / BLK, r = row % BLK;
+    bf16* hr = h + (size_t)row * H;
+    double m[PER];
+    if (r == 0) {
+        const bf16* e = embed + (size_t)drafts[b * BLK] * H;
+#pragma unroll
+        for (int j = 0; j < PER; ++j) m[j] = (double)bf(e[threadIdx.x + j * NT_ROW]);
+        store_norm(m, embed_norm, hr, sh);
+        __syncthreads();
+    } else {
+#pragma unroll
+        for (int j = 0; j < PER; ++j) hr[threadIdx.x + j * NT_ROW] = mask[threadIdx.x + j * NT_ROW];
+    }
+#pragma unroll
+    for (int j = 0; j < PER; ++j) m[j] = (double)bf(hr[threadIdx.x + j * NT_ROW]);
+    store_norm(m, w0, x + (size_t)row * H, sh);
+}
+
+// h' = bf16(h + sum) (one fp32 add), written back; x = rmsnorm_w(h', w).
+__global__ void __launch_bounds__(NT_ROW) add_norm_kernel(bf16* __restrict__ h, const float* __restrict__ sum, const bf16* __restrict__ w,
+                                                          bf16* __restrict__ x) {
+    __shared__ double sh[NT_ROW / 32 + 1];
+    const size_t row = blockIdx.x;
+    double m[PER];
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const size_t c = row * H + threadIdx.x + j * NT_ROW;
+        const bf16 v = tobf(__fadd_rn(bf(h[c]), sum[c]));
+        h[c] = v;
+        m[j] = (double)bf(v);
+    }
+    store_norm(m, w, x + row * H, sh);
+}
+
+// ---------------------------------------------------------------------------------------------------------------- heads
+
+__device__ __forceinline__ float inv_freq(int i) {
+    const float p = (float)pow(1.0e6, (double)(2 * i) / (double)D);
+    return (float)(1.0 / (double)p);
+}
+
+// Per-head RMSNorm (128 threads = one head) and neox RoPE at `pos`. `sh` holds 5 doubles, `xs` 128 floats.
+__device__ bf16 head_norm_rope(float x, float w, int pos, double* sh, float* xs) {
+    const int d = threadIdx.x;
+    const double tot = block_sum_d<D>((double)x * (double)x, sh);
+    const double inv = 1.0 / sqrt(tot / (double)D + EPS);
+    const float xn = bf(tobf_d(((double)x * inv) * (double)w));
+    xs[d] = xn;
+    __syncthreads();
+    const int i = d & (HALF - 1);
+    const float other = xs[d < HALF ? d + HALF : d - HALF];
+    const float ang = __fmul_rn((float)pos, inv_freq(i));
+    const double c = (double)(float)cos((double)ang), s = (double)(float)sin((double)ang);
+    const double o = d < HALF ? (double)xn * c - (double)other * s : (double)xn * c + (double)other * s;
+    return tobf_d(o);
+}
+
+// grid (rows, nq + 2 nkv), 128 threads. qkv [rows][ldq]: q heads, k heads, v heads. q_hat [rows][nq*128]; kv [rows][2 nkv*128]
+// (K heads, then V heads). Row r of request b sits at position p_b + r % 8.
+__global__ void __launch_bounds__(D) block_prep_kernel(const bf16* __restrict__ qkv, int ldq, int nq, int nkv, const int* __restrict__ req_p,
+                                                       const bf16* __restrict__ q_norm, const bf16* __restrict__ k_norm,
+                                                       bf16* __restrict__ q_hat, bf16* __restrict__ kv) {
+    __shared__ double sh[D / 32 + 1];
+    __shared__ float xs[D];
+    const int row = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const bf16* src = qkv + (size_t)row * ldq + (size_t)head * D;
+    const int kvrow = 2 * nkv * D;
+    if (head >= nq + nkv) {
+        kv[(size_t)row * kvrow + (size_t)(head - nq) * D + d] = src[d];
+        return;
+    }
+    const int pos = req_p[row / BLK] + row % BLK;
+    const bool isq = head < nq;
+    const bf16 y = head_norm_rope(bf(src[d]), bf((isq ? q_norm : k_norm)[d]), pos, sh, xs);
+    if (isq)
+        q_hat[(size_t)row * nq * D + (size_t)head * D + d] = y;
+    else
+        kv[(size_t)row * kvrow + (size_t)(head - nq) * D + d] = y;
+}
+
+__device__ __forceinline__ long long kv_row_offset(bool local, int slot, int pos, int ring_rows, const int* table, int max_blocks,
+                                                   int kvrow) {
+    if (local) return ((long long)slot * ring_rows + pos % ring_rows) * kvrow;
+    const int page = table[(size_t)slot * max_blocks + pos / TILE];
+    return ((long long)page * TILE + pos % TILE) * kvrow;
+}
+
+// Context K/V of committed rows: grid (rows, 2 nkv), 128 threads. kvr [rows][2 nkv*128] = ctx . [Wk_ctx; Wv_ctx]^T. K heads: norm with
+// k_norm_ctx + RoPE at the row's position; V heads as they are. Written to the local ring (`local`) or the page of the position.
+__global__ void __launch_bounds__(D) ctx_kv_kernel(const bf16* __restrict__ kvr, int nkv, const int* __restrict__ row_slot,
+                                                   const int* __restrict__ row_pos, const bf16* __restrict__ k_norm, int local,
+                                                   bf16* __restrict__ dst, int ring_rows, const int* __restrict__ table, int max_blocks) {
+    __shared__ double sh[D / 32 + 1];
+    __shared__ float xs[D];
+    const int row = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const int kvrow = 2 * nkv * D;
+    const bf16 x = kvr[(size_t)row * kvrow + (size_t)head * D + d];
+    const int slot = row_slot[row], pos = row_pos[row];
+    const bf16 y = head < nkv ? head_norm_rope(bf(x), bf(k_norm[d]), pos, sh, xs) : x;
+    dst[kv_row_offset(local != 0, slot, pos, ring_rows, table, max_blocks, kvrow) + (size_t)head * D + d] = y;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- attention
+
+struct AttnArgs {
+    const bf16* q_hat;  // [B*8][nq*128]
+    const bf16* kv_blk; // [B*8][kvrow]
+    const int* req_slot;
+    const int* req_p;
+    const bf16* ring;   // local: [slots][ring_rows][kvrow]
+    int ring_rows;
+    const bf16* plane;  // global: [pages][256][kvrow]
+    const int* table;   // [slots][max_blocks]
+    int max_blocks;
+    int local;
+    int nkv;
+    int max_parts;
+    float* part_ml;     // [B][max_parts][nq][8][2]
+    float* part_o;      // [B][max_parts][nq][8][128]
+    bf16* out;          // [B*8][nq*128]
+};
+
+__device__ __forceinline__ void ctx_span(bool local, int p, int& lo, int& t0, int& groups) {
+    lo = local ? max(0, p - WINDOW) : 0;
+    if (p <= lo) {
+        t0 = 0;
+        groups = 0;
+        return;
+    }
+    t0 = lo / TILE;
+    const int tiles = (p - 1) / TILE - t0 + 1;
+    groups = (tiles + GROUP - 1) / GROUP;
+}
+
+constexpr int ATT_SMEM = (QV * D + QV * TILE + 3 * QV) * 4 + TILE * 8;
+
+// grid (max_parts, nkv, B), 256 threads. Partial `part` < groups: ctx tiles t0 + 16 part ..; part == groups: the block's 8 keys.
+__global__ void __launch_bounds__(ATT_THREADS) attn_part_kernel(AttnArgs a) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    float* qs = reinterpret_cast<float*>(smem);   // [48][128]
+    float* S = qs + QV * D;                        // [48][256]
+    float* sm = S + QV * TILE;                     // [48]
+    float* sl = sm + QV;
+    float* sc = sl + QV;
+    long long* koff = reinterpret_cast<long long*>(sc + QV);   // [256]
+    const int part = blockIdx.x, g = blockIdx.y, b = blockIdx.z, tid = threadIdx.x;
+    const int p = a.req_p[b], slot = a.req_slot[b];
+    const bool local = a.local != 0;
+    int lo, t0, groups;
+    ctx_span(local, p, lo, t0, groups);
+    if (part > groups) return;
+    const int nq = GQA * a.nkv, kvrow = 2 * a.nkv * D;
+    for (int idx = tid; idx < QV * D; idx += ATT_THREADS) {
+        const int qv = idx / D, d = idx % D;
+        const int j = qv / BLK, r = qv % BLK;
+        qs[idx] = bf(a.q_hat[(size_t)(b * BLK + r) * nq * D + (size_t)(g * GQA + j) * D + d]);
+    }
+    if (tid < QV) {
+        sm[tid] = __int_as_float(0xff800000);
+        sl[tid] = 0.f;
+    }
+    const int d = tid & (D - 1), half = tid >> 7;
+    float acc[PV_Q];
+#pragma unroll
+    for (int i = 0; i < PV_Q; ++i) acc[i] = 0.f;
+    const bool blk = part == groups;
+    const bf16* base = blk ? a.kv_blk : (local ? a.ring : a.plane);
+    const int tiles = blk ? 1 : min(GROUP, (p - 1) / TILE - t0 - part * GROUP + 1);
+    const int kofs = g * D, vofs = (a.nkv + g) * D;
+    __syncthreads();
+    for (int ti = 0; ti < tiles; ++ti) {
+        int kstart, nk;
+        if (blk) {
+            kstart = 0;
+            nk = BLK;
+        } else {
+            const int t = t0 + part * GROUP + ti;
+            kstart = max(lo, t * TILE);
+            nk = min(p, (t + 1) * TILE) - kstart;
+        }
+        if (tid < nk) {
+            koff[tid] = blk ? (long long)(b * BLK + tid) * kvrow
+                            : kv_row_offset(local, slot, kstart + tid, a.ring_rows, a.table, a.max_blocks, kvrow);
+        }
+        __syncthreads();
+        // scores: thread = key
+        if (tid < nk) {
+            const bf16* kr = base + koff[tid] + kofs;
+            float s[QV];
+#pragma unroll
+            for (int q = 0; q < QV; ++q) s[q] = 0.f;
+            for (int d8 = 0; d8 < D; d8 += 8) {
+                const uint4 u = *reinterpret_cast<const uint4*>(kr + d8);
+                const bf16* kb = reinterpret_cast<const bf16*>(&u);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float kf = bf(kb[e]);
+#pragma unroll
+                    for (int q = 0; q < QV; ++q) s[q] = __fmaf_rn(qs[q * D + d8 + e], kf, s[q]);
+                }
+            }
+            const float scale = 0.08838834764831845f;
+#pragma unroll
+            for (int q = 0; q < QV; ++q) S[q * TILE + tid] = __fmul_rn(s[q], scale);
+        }
+        __syncthreads();
+        // softmax bookkeeping: warp w takes query vectors w, w + 8, ...
+        {
+            const int w = tid >> 5, lane = tid & 31;
+            for (int q = w; q < QV; q += ATT_THREADS / 32) {
+                float mx = __int_as_float(0xff800000);
+                for (int j = lane; j < nk; j += 32) mx = fmaxf(mx, S[q * TILE + j]);
+                mx = warp_max_f(mx);
+                const float mold = sm[q];
+                const float mnew = fmaxf(mold, mx);
+                float sum = 0.f;
+                for (int j = lane; j < nk; j += 32) {
+                    const float e = expf(__fsub_rn(S[q * TILE + j], mnew));
+                    S[q * TILE + j] = e;
+                    sum = __fadd_rn(sum, e);
+                }
+                sum = warp_sum_f(sum);
+                if (lane == 0) {
+                    const float c = expf(__fsub_rn(mold, mnew));
+                    sl[q] = __fadd_rn(__fmul_rn(sl[q], c), sum);
+                    sm[q] = mnew;
+                    sc[q] = c;
+                }
+            }
+        }
+        __syncthreads();
+        // P V: thread (d, half) accumulates query vectors half*24 .. +24 at column d
+#pragma unroll
+        for (int i = 0; i < PV_Q; ++i) acc[i] = __fmul_rn(acc[i], sc[half * PV_Q + i]);
+        for (int j = 0; j < nk; ++j) {
+            const float v = bf(base[koff[j] + vofs + d]);
+#pragma unroll
+            for (int i = 0; i < PV_Q; ++i) acc[i] = __fmaf_rn(S[(half * PV_Q + i) * TILE + j], v, acc[i]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < PV_Q; ++i) {
+        const int q = half * PV_Q + i;
+        const int j = q / BLK, r = q % BLK;
+        const size_t idx = (((size_t)b * a.max_parts + part) * nq + (size_t)(g * GQA + j)) * BLK + r;
+        a.part_o[idx * D + d] = acc[i];
+        if (d == 0) {
+            a.part_ml[idx * 2] = sm[q];
+            a.part_ml[idx * 2 + 1] = sl[q];
+        }
+    }
+}
+
+// grid (B*8, nq), 128 threads: merge the partials of (row, head) in order.
+__global__ void __launch_bounds__(D) attn_merge_kernel(AttnArgs a) {
+    const int row = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const int b = row / BLK, r = row % BLK;
+    const int nq = GQA * a.nkv;
+    int lo, t0, groups;
+    ctx_span(a.local != 0, a.req_p[b], lo, t0, groups);
+    const int parts = groups + 1;
+    auto at = [&](int part) { return (((size_t)b * a.max_parts + part) * nq + head) * BLK + r; };
+    float M = __int_as_float(0xff800000);
+    for (int pt = 0; pt < parts; ++pt) M = fmaxf(M, a.part_ml[at(pt) * 2]);
+    float L = 0.f, O = 0.f;
+    for (int pt = 0; pt < parts; ++pt) {
+        const size_t i = at(pt);
+        const float w = expf(__fsub_rn(a.part_ml[i * 2], M));
+        L = __fadd_rn(L, __fmul_rn(a.part_ml[i * 2 + 1], w));
+        O = __fadd_rn(O, __fmul_rn(a.part_o[i * D + d], w));
+    }
+    a.out[(size_t)row * nq * D + (size_t)head * D + d] = tobf(__fdiv_rn(O, L));
+}
+
+// ---------------------------------------------------------------------------------------------------------------- MLP
+
+// gu [rows][2n] (gate n | up n) -> a [rows][n].
+__global__ void silu_mul_kernel(const bf16* __restrict__ gu, int n, bf16* __restrict__ out) {
+    const int row = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    const double g = (double)bf(gu[(size_t)row * 2 * n + c]), u = (double)bf(gu[(size_t)row * 2 * n + n + c]);
+    out[(size_t)row * n + c] = tobf_d(g / (1.0 + exp(-g)) * u);
+}
+
+// ---------------------------------------------------------------------------------------------------------------- Markov head
+
+// out [(b*7 + i)][2H] = [hd row b*8 + 1 + i | f_rnn of the request's slot].
+__global__ void markov_concat_kernel(const bf16* __restrict__ hd, const bf16* __restrict__ frnn, const int* __restrict__ req_slot,
+                                     bf16* __restrict__ out) {
+    const int row = blockIdx.x, b = row / (BLK - 1), i = row % (BLK - 1);
+    const uint4* s0 = reinterpret_cast<const uint4*>(hd + (size_t)(b * BLK + 1 + i) * H);
+    const uint4* s1 = reinterpret_cast<const uint4*>(frnn + (size_t)req_slot[b] * H);
+    uint4* o = reinterpret_cast<uint4*>(out + (size_t)row * 2 * H);
+    for (int c = threadIdx.x; c < H / 8; c += blockDim.x) {
+        o[c] = s0[c];
+        o[H / 8 + c] = s1[c];
+    }
+}
+
+// grid B, 256 threads: step `step` (1..7) of the recurrence. prev = drafts[b][step - 1].
+__global__ void __launch_bounds__(256) markov_step_kernel(int step, const int* __restrict__ drafts, bf16* __restrict__ state,
+                                                          const bf16* __restrict__ w1, const bf16* __restrict__ wlo,
+                                                          const float* __restrict__ ctx_raw, const bf16* __restrict__ brnn,
+                                                          bf16* __restrict__ latent) {
+    __shared__ float inp[RNN_LO];
+    __shared__ float raw[RNN_OUT];
+    const int b = blockIdx.x, tid = threadIdx.x;
+    const int prev = drafts[b * BLK + step - 1];
+    inp[tid] = bf(state[(size_t)b * RANK + tid]);
+    inp[RANK + tid] = bf(w1[(size_t)prev * RANK + tid]);
+    __syncthreads();
+    const int w = tid >> 5, lane = tid & 31;
+    const float* ctx = ctx_raw + ((size_t)b * (BLK - 1) + step - 1) * RNN_OUT;
+    for (int o = w; o < RNN_OUT; o += 8) {
+        const bf16* wr = wlo + (size_t)o * RNN_LO + lane * 16;
+        float part = 0.f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) part = __fmaf_rn(inp[lane * 16 + k], bf(wr[k]), part);
+        part = warp_sum_f(part);
+        if (lane == 0) raw[o] = __fadd_rn(part, __fadd_rn(ctx[o], bf(brnn[o])));
+    }
+    __syncthreads();
+    const float g = rbf(raw[tid]);
+    const float gate = rbf((float)(1.0 / (1.0 + exp(-(double)g))));
+    const float cand = rbf((float)tanh((double)rbf(raw[RANK + tid])));
+    const float out = rbf(raw[2 * RANK + tid]);
+    const float keep = rbf(__fmul_rn(gate, inp[tid]));
+    const float upd = rbf(__fmul_rn(rbf(__fsub_rn(1.f, gate)), cand));
+    state[(size_t)b * RANK + tid] = tobf(__fadd_rn(keep, upd));
+    latent[(size_t)b * RANK + tid] = tobf_d(tanh((double)out));
+}
+
+// grid (ceil(n / 8), B), 256 threads (a warp a vocabulary row): logits [b][v] (f32 holding bf16 values).
+__global__ void __launch_bounds__(256) markov_logits_kernel(int step, const bf16* __restrict__ latent, const bf16* __restrict__ fold_w,
+                                                            const bf16* __restrict__ fold_b, const bf16* __restrict__ base, int n,
+                                                            int col_base, int valid, float* __restrict__ logits) {
+    __shared__ float lat[RANK];
+    const int b = blockIdx.y, tid = threadIdx.x;
+    lat[tid] = bf(latent[(size_t)b * RANK + tid]);
+    __syncthreads();
+    const int v = blockIdx.x * 8 + (tid >> 5), lane = tid & 31;
+    if (v >= n) return;
+    const uint4 u = *reinterpret_cast<const uint4*>(fold_w + (size_t)v * RANK + lane * 8);
+    const bf16* wb = reinterpret_cast<const bf16*>(&u);
+    float part = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) part = __fmaf_rn(lat[lane * 8 + k], bf(wb[k]), part);
+    part = warp_sum_f(part);
+    if (lane) return;
+    const float bias = rbf(__fadd_rn(part, bf(fold_b[v])));
+    const float x = rbf(__fadd_rn(bf(base[((size_t)b * BLK + step) * n + v]), bias));
+    const float lg = rbf((float)(30.0 * tanh((double)x / 30.0)));
+    logits[(size_t)b * n + v] = col_base + v >= valid ? __int_as_float(0xff800000) : lg;
+}
+
+// fold_w [n][256] = bf16(U . W_out), fold_b [n] = bf16(U . b_out), in double. grid ceil(n / 32), 256 threads.
+constexpr int FOLD_ROWS = 32;
+constexpr int FOLD_K = 256;
+__global__ void __launch_bounds__(256) fold_kernel(const bf16* __restrict__ U, int n, const bf16* __restrict__ wout,
+                                                   const bf16* __restrict__ bout, bf16* __restrict__ fold_w, bf16* __restrict__ fold_b) {
+    __shared__ float us[FOLD_ROWS][FOLD_K + 1];
+    const int v0 = blockIdx.x * FOLD_ROWS, tid = threadIdx.x;
+    double acc[FOLD_ROWS];
+#pragma unroll
+    for (int r = 0; r < FOLD_ROWS; ++r) acc[r] = 0.0;
+    double accb = 0.0;
+    for (int k0 = 0; k0 < H; k0 += FOLD_K) {
+        for (int idx = tid; idx < FOLD_ROWS * FOLD_K; idx += 256) {
+            const int r = idx / FOLD_K, kk = idx % FOLD_K;
+            us[r][kk] = v0 + r < n ? bf(U[(size_t)(v0 + r) * H + k0 + kk]) : 0.f;
+        }
+        __syncthreads();
+        for (int kk = 0; kk < FOLD_K; ++kk) {
+            const double w = (double)bf(wout[(size_t)(k0 + kk) * RANK + tid]);
+#pragma unroll
+            for (int r = 0; r < FOLD_ROWS; ++r) acc[r] += (double)us[r][kk] * w;
+        }
+        if (tid < FOLD_ROWS)
+            for (int kk = 0; kk < FOLD_K; ++kk) accb += (double)us[tid][kk] * (double)bf(bout[k0 + kk]);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < FOLD_ROWS; ++r)
+        if (v0 + r < n) fold_w[(size_t)(v0 + r) * RANK + tid] = tobf_d(acc[r]);
+    if (tid < FOLD_ROWS && v0 + tid < n) fold_b[v0 + tid] = tobf_d(accb);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------- C ABI
+
+#define I2D_BAD() return (int)cudaErrorInvalidValue
+
+// Mixed + normed features: rows `rows`, mixes mix0 .. mix0 + nmix - 1 (0..4: draft layers, 5: the Markov head). taps bf16 rows of
+// [8][4608] at stride ld_tap elements, row src_rows[i] (null: i); out row dst_rows[i] (null: i) at stride ld_out, mix m at
+// + (m - mix0) * mix_stride. alpha f32 [6][8], norms bf16 [6][4608].
+GB_EXPORT int gb_i2d_mix_norm(const void* taps, long long ld_tap, const int* src_rows, int rows, const float* alpha, const void* norms,
+                              int mix0, int nmix, void* out, long long ld_out, long long mix_stride, const int* dst_rows, void* stream) {
+    if (rows < 0 || mix0 < 0 || nmix < 1 || mix0 + nmix > MIXES || !taps || !alpha || !norms || !out || ld_tap < TAPS * H) I2D_BAD();
+    if (rows == 0) return 0;
+    mix_norm_kernel<<<dim3((unsigned)rows, (unsigned)nmix), NT_ROW, 0, gb_stream(stream)>>>(
+        static_cast<const bf16*>(taps), ld_tap, src_rows, alpha, static_cast<const bf16*>(norms), mix0, static_cast<bf16*>(out), ld_out,
+        mix_stride, dst_rows);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_i2d_block_input(const void* embed, const void* embed_norm, const void* mask, const int* drafts, int reqs, const void* w0,
+                                 void* h, void* x, void* stream) {
+    if (reqs < 0 || !embed || !embed_norm || !mask || !drafts || !w0 || !h || !x) I2D_BAD();
+    if (reqs == 0) return 0;
+    block_input_kernel<<<(unsigned)(reqs * BLK), NT_ROW, 0, gb_stream(stream)>>>(
+        static_cast<const bf16*>(embed), static_cast<const bf16*>(embed_norm), static_cast<const bf16*>(mask), drafts,
+        static_cast<const bf16*>(w0), static_cast<bf16*>(h), static_cast<bf16*>(x));
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_i2d_add_norm(void* h, const float* sum, const void* w, void* x, int rows, void* stream) {
+    if (rows < 0 || !h || !sum || !w || !x) I2D_BAD();
+    if (rows == 0) return 0;
+    add_norm_kernel<<<(unsigned)rows, NT_ROW, 0, gb_stream(stream)>>>(static_cast<bf16*>(h), sum, static_cast<const bf16*>(w),
+                                                                       static_cast<bf16*>(x));
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_i2d_block_prep(const void* qkv, int ldq, int nq, int nkv, const int* req_p, int reqs, const void* q_norm,
+                                const void* k_norm, void* q_hat, void* kv, void* stream) {
+    if (reqs < 0 || nkv < 1 || nq != GQA * nkv || ldq < (nq + 2 * nkv) * D || !qkv || !req_p || !q_norm || !k_norm || !q_hat || !kv)
+        I2D_BAD();
+    if (reqs == 0) return 0;
+    block_prep_kernel<<<dim3((unsigned)(reqs * BLK), (unsigned)(nq + 2 * nkv)), D, 0, gb_stream(stream)>>>(
+        static_cast<const bf16*>(qkv), ldq, nq, nkv, req_p, static_cast<const bf16*>(q_norm), static_cast<const bf16*>(k_norm),
+        static_cast<bf16*>(q_hat), static_cast<bf16*>(kv));
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_i2d_ctx_kv(const void* kvr, int nkv, int rows, const int* row_slot, const int* row_pos, const void* k_norm, int local,
+                            void* dst, int ring_rows, const int* table, int max_blocks, void* stream) {
+    if (rows < 0 || nkv < 1 || !kvr || !row_slot || !row_pos || !k_norm || !dst || (local && ring_rows < WINDOW) ||
+        (!local && (!table || max_blocks < 1)))
+        I2D_BAD();
+    if (rows == 0) return 0;
+    ctx_kv_kernel<<<dim3((unsigned)rows, (unsigned)(2 * nkv)), D, 0, gb_stream(stream)>>>(
+        static_cast<const bf16*>(kvr), nkv, row_slot, row_pos, static_cast<const bf16*>(k_norm), local, static_cast<bf16*>(dst), ring_rows,
+        table, max_blocks);
+    return GB_CHECK_LAUNCH();
+}
+
+// Partials a request at block start p needs (ctx groups + the block): host twin of ctx_span.
+GB_EXPORT int gb_i2d_attn_parts(int local, int p) {
+    if (p < 0) return -1;
+    const int lo = local ? (p - WINDOW > 0 ? p - WINDOW : 0) : 0;
+    if (p <= lo) return 1;
+    const int tiles = (p - 1) / TILE - lo / TILE + 1;
+    return (tiles + GROUP - 1) / GROUP + 1;
+}
+
+GB_EXPORT int gb_i2d_attention(const void* q_hat, const void* kv_blk, const int* req_slot, const int* req_p, int reqs, const void* ring,
+                               int ring_rows, const void* plane, const int* table, int max_blocks, int local, int nkv, int max_parts,
+                               void* part_ml, void* part_o, void* out, void* stream) {
+    if (reqs < 0 || nkv < 1 || max_parts < 1 || !q_hat || !kv_blk || !req_slot || !req_p || !part_ml || !part_o || !out ||
+        (local && (!ring || ring_rows < WINDOW + BLK)) || (!local && (!plane || !table || max_blocks < 1)))
+        I2D_BAD();
+    if (reqs == 0) return 0;
+    static bool attr = false;
+    if (!attr) {
+        const cudaError_t e = cudaFuncSetAttribute(attn_part_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, ATT_SMEM);
+        if (e != cudaSuccess) return (int)e;
+        attr = true;
+    }
+    AttnArgs a{static_cast<const bf16*>(q_hat), static_cast<const bf16*>(kv_blk), req_slot, req_p, static_cast<const bf16*>(ring),
+               ring_rows, static_cast<const bf16*>(plane), table, max_blocks, local, nkv, max_parts, static_cast<float*>(part_ml),
+               static_cast<float*>(part_o), static_cast<bf16*>(out)};
+    cudaStream_t st = gb_stream(stream);
+    attn_part_kernel<<<dim3((unsigned)max_parts, (unsigned)nkv, (unsigned)reqs), ATT_THREADS, ATT_SMEM, st>>>(a);
+    int rc = GB_CHECK_LAUNCH();
+    if (rc) return rc;
+    attn_merge_kernel<<<dim3((unsigned)(reqs * BLK), (unsigned)(GQA * nkv)), D, 0, st>>>(a);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_i2d_silu_mul(const void* gu, int rows, int n, void* out, void* stream) {
+    if (rows < 0 || n < 1 || !gu || !out) I2D_BAD();
+    if (rows == 0) return 0;
+    silu_mul_kernel<<<dim3((unsigned)((n + 255) / 256), (unsigned)rows), 256, 0, gb_stream(stream)>>>(static_cast<const bf16*>(gu), n,
+                                                                                                    static_cast<bf16*>(out));
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_i2d_markov_concat(const void* hd, const void* frnn, const int* req_slot, int reqs, void* out, void* stream) {
+    if (reqs < 0 || !hd || !frnn || !req_slot || !out) I2D_BAD();
+    if (reqs == 0) return 0;
+    markov_concat_kernel<<<(unsigned)(reqs * (BLK - 1)), 256, 0, gb_stream(stream)>>>(static_cast<const bf16*>(hd),
+                                                                                       static_cast<const bf16*>(frnn), req_slot,
+                                                                                       static_cast<bf16*>(out));
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_i2d_markov_step(int step, const int* drafts, int reqs, void* state, const void* w1, const void* wlo, const float* ctx_raw,
+                                 const void* brnn, void* latent, void* stream) {
+    if (step < 1 || step >= BLK || reqs < 0 || !drafts || !state || !w1 || !wlo || !ctx_raw || !brnn || !latent) I2D_BAD();
+    if (reqs == 0) return 0;
+    markov_step_kernel<<<(unsigned)reqs, 256, 0, gb_stream(stream)>>>(step, drafts, static_cast<bf16*>(state), static_cast<const bf16*>(w1),
+                                                                      static_cast<const bf16*>(wlo), ctx_raw, static_cast<const bf16*>(brnn),
+                                                                      static_cast<bf16*>(latent));
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_i2d_markov_logits(int step, const void* latent, int reqs, const void* fold_w, const void* fold_b, const void* base, int n,
+                                   int col_base, int valid, float* logits, void* stream) {
+    if (step < 1 || step >= BLK || reqs < 0 || n < 1 || !latent || !fold_w || !fold_b || !base || !logits) I2D_BAD();
+    if (reqs == 0) return 0;
+    markov_logits_kernel<<<dim3((unsigned)((n + 7) / 8), (unsigned)reqs), 256, 0, gb_stream(stream)>>>(
+        step, static_cast<const bf16*>(latent), static_cast<const bf16*>(fold_w), static_cast<const bf16*>(fold_b),
+        static_cast<const bf16*>(base), n, col_base, valid, logits);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_i2d_fold(const void* unembed, int n, const void* wout, const void* bout, void* fold_w, void* fold_b, void* stream) {
+    if (n < 1 || !unembed || !wout || !bout || !fold_w || !fold_b) I2D_BAD();
+    fold_kernel<<<(unsigned)((n + FOLD_ROWS - 1) / FOLD_ROWS), 256, 0, gb_stream(stream)>>>(
+        static_cast<const bf16*>(unembed), n, static_cast<const bf16*>(wout), static_cast<const bf16*>(bout), static_cast<bf16*>(fold_w),
+        static_cast<bf16*>(fold_b));
+    return GB_CHECK_LAUNCH();
+}
