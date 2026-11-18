@@ -26,6 +26,25 @@ pub enum AlphaPolicy {
     Drop,
     /// ExLlamaV3 `convert_to_rgb`: composited onto white.
     CompositeWhite,
+    /// Inkling 2 (HF `Inkling2ImageProcessor.convert_to_rgb`, vLLM `_composite_on_checkerboard`): an image with transparency data
+    /// (Pillow `has_transparency_data`: an alpha channel or a `tRNS` key, RGB's included) is converted to RGBA and composited onto an
+    /// 8-pixel checkerboard, `(c * a + bg * (255 - a) + 127) / 255` with `bg` 204 where `x / 8 + y / 8` is even and 153 elsewhere, `(x, y)`
+    /// the pixel's position in the image as delivered (after EXIF orientation).
+    Checkerboard,
+}
+
+/// [`AlphaPolicy::Checkerboard`]'s background at pixel `(x, y)`.
+pub fn checkerboard(x: usize, y: usize) -> u32 {
+    if (x / 8 + y / 8) % 2 == 0 {
+        204
+    } else {
+        153
+    }
+}
+
+/// [`AlphaPolicy::Checkerboard`]'s composite of sample `c` with alpha `a` at pixel `(x, y)`.
+pub fn over_checkerboard(c: u8, a: u8, x: usize, y: usize) -> u8 {
+    ((c as u32 * a as u32 + checkerboard(x, y) * (255 - a as u32) + 127) / 255) as u8
 }
 
 fn bad(m: impl Into<String>) -> VisionError {
@@ -57,10 +76,12 @@ fn over_white(x: u8, a: u8) -> u8 {
     (mul(255, inv) + mul(x as u32, m)).min(255) as u8
 }
 
-fn apply(policy: AlphaPolicy, x: u8, a: u8) -> u8 {
+/// `x` with alpha `a` at pixel `(px, py)` under `policy`.
+fn apply(policy: AlphaPolicy, x: u8, a: u8, px: usize, py: usize) -> u8 {
     match policy {
         AlphaPolicy::Drop => x,
         AlphaPolicy::CompositeWhite => over_white(x, a),
+        AlphaPolicy::Checkerboard => over_checkerboard(x, a, px, py),
     }
 }
 
@@ -80,10 +101,11 @@ fn decode_png(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
     }
     let (bit_depth, color_type) = (bytes[24], bytes[25]);
     let gray16_image = color_type == 0 && bit_depth == 16;
-    // RGB never carries alpha in Pillow (a tRNS key is ignored), so it is not expanded; 16-bit gray keeps both bytes for `gray16`
+    // RGB never carries alpha in Pillow's RGB conversion (a tRNS key is ignored), so it is not expanded, except where the policy converts
+    // an image with a key to RGBA first (Inkling 2); 16-bit gray keeps both bytes for `gray16`
     let tf = if gray16_image {
         png::Transformations::EXPAND
-    } else if color_type == 2 {
+    } else if color_type == 2 && policy != AlphaPolicy::Checkerboard {
         png::Transformations::STRIP_16
     } else {
         png::Transformations::EXPAND | png::Transformations::STRIP_16
@@ -107,8 +129,9 @@ fn decode_png(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
     match (fr.color_type, sixteen) {
         (png::ColorType::Rgb, false) => out.extend_from_slice(data),
         (png::ColorType::Rgba, false) => {
-            for p in data.chunks_exact(4) {
-                out.extend([apply(policy, p[0], p[3]), apply(policy, p[1], p[3]), apply(policy, p[2], p[3])]);
+            for (i, p) in data.chunks_exact(4).enumerate() {
+                let (x, y) = (i % w, i / w);
+                out.extend([apply(policy, p[0], p[3], x, y), apply(policy, p[1], p[3], x, y), apply(policy, p[2], p[3], x, y)]);
             }
         }
         (png::ColorType::Grayscale, false) => {
@@ -117,8 +140,8 @@ fn decode_png(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
             }
         }
         (png::ColorType::GrayscaleAlpha, false) => {
-            for p in data.chunks_exact(2) {
-                let g = apply(policy, p[0], p[1]);
+            for (i, p) in data.chunks_exact(2).enumerate() {
+                let g = apply(policy, p[0], p[1], i % w, i / w);
                 out.extend([g, g, g]);
             }
         }
@@ -130,8 +153,8 @@ fn decode_png(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
         }
         // 16-bit gray with a tRNS key: Pillow's I;16 image plus a `transparency` entry; the sample rule is the same, the key adds alpha
         (png::ColorType::GrayscaleAlpha, true) => {
-            for p in data.chunks_exact(4) {
-                let g = apply(policy, gray16(p[0], p[1]), p[2]);
+            for (i, p) in data.chunks_exact(4).enumerate() {
+                let g = apply(policy, gray16(p[0], p[1]), p[2], i % w, i / w);
                 out.extend([g, g, g]);
             }
         }
@@ -155,7 +178,21 @@ mod tests {
         );
         // a = 0 gives white, a = 255 keeps the value, in between Pillow's rounding
         assert_eq!((over_white(10, 0), over_white(10, 255), over_white(0, 128), over_white(255, 7)), (255, 10, 127, 255));
-        assert_eq!((apply(AlphaPolicy::Drop, 10, 0), apply(AlphaPolicy::CompositeWhite, 10, 0)), (10, 255));
+        assert_eq!((apply(AlphaPolicy::Drop, 10, 0, 0, 0), apply(AlphaPolicy::CompositeWhite, 10, 0, 0, 0)), (10, 255));
+        // the checkerboard: 204 on the cells where x / 8 + y / 8 is even, 153 on the others; HF's `(c * a + bg * (255 - a) + 127) // 255`
+        assert_eq!(
+            (
+                over_checkerboard(10, 0, 0, 0),
+                over_checkerboard(10, 0, 8, 0),
+                over_checkerboard(10, 0, 8, 8),
+                over_checkerboard(10, 0, 7, 15)
+            ),
+            (204, 153, 204, 153)
+        );
+        assert_eq!(
+            (over_checkerboard(10, 255, 3, 3), over_checkerboard(100, 128, 0, 0)),
+            (10, ((100 * 128 + 204 * 127 + 127) / 255) as u8)
+        );
     }
 
     #[test]

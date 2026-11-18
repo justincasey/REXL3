@@ -156,6 +156,13 @@ impl ChatFormat for Inkling2Format {
         let id = tok.token_to_id(IMAGE_PAD).ok_or("the tokenizer has no <|unused_200054|> image placeholder")?;
         Ok((id, IMAGE_PAD))
     }
+
+    /// Rank 0 runs the tower (`vision_inkling2`, `gb_model::families::inkling2::vision`); the image's count comes with its preprocessing
+    /// (`rows x cols` 40-pixel cells, no resize), and the expansion repeats the one `<|unused_200054|>` after each `<|content_image|>`
+    /// to that count: `200005, 200054 x (rows * cols)`.
+    fn serves_images(&self) -> bool {
+        true
+    }
 }
 
 /// Where the reply is, between two markers.

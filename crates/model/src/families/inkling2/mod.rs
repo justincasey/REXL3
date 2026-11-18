@@ -24,7 +24,8 @@
 //! * `inkling2_tp4` (built: [`model`], [`tp`], [`backend`], [`engine`]): one rank's forward and the four-rank group (all-reduces of
 //!   bf16 partials summed in rank order by the one-shot exchange, expert ownership by `E mod 4`, the lockstep runtime);
 //! * `dspark_inkling2` ([`DRAFTER`], not in [`REQUIRED`]): the 5-layer DSpark drafter with its feature fusion and Markov RNN head (4);
-//! * `vision_inkling2`: the PE-style tower and 2x2 merge projector (5), refused by name until built (`--no-vision` serves text).
+//! * `vision_inkling2` (built: [`vision`]): the PE-style tower and 2x2 merge projector (5). The four-rank engine does not splice
+//!   image rows yet (rank 0 would encode, the followers need the rows in the prefill call): it serves text, `--no-vision`.
 
 pub mod backend;
 pub mod bind;
@@ -35,6 +36,7 @@ pub mod inventory;
 pub mod memory;
 pub mod model;
 pub mod tp;
+pub mod vision;
 
 use crate::error::ModelError;
 use crate::family::{BuildCtx, FamilyError, FamilyPlan, MemorySource, ModelFamily, VisionSpec};
@@ -122,6 +124,15 @@ impl ModelFamily for Inkling2Family {
         MAX_TP_RANKS
     }
 
+    /// `gb_vision::inkling2`: no resize, an image of more than `o.max_image_tokens` 40-pixel cells refused ([`vision`]).
+    fn image_preprocessor(
+        &self,
+        _dir: &Path,
+        o: &crate::serve::ServeOptions,
+    ) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, ModelError> {
+        Ok(Some(vision::image_preprocessor(o)))
+    }
+
     fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
         if !plan.missing_components().is_empty() {
             return Err(plan.not_built("Inkling 2 engine"));
@@ -182,7 +193,7 @@ mod tests {
         assert_eq!((plan.chat_format, plan.drafters.clone()), ("inkling2", vec!["copy"]));
         let v = plan.vision.clone().unwrap();
         assert_eq!((v.tower, v.patch_size, v.merge_size, v.out_hidden, v.image_token_id), (VISION_TOWER, 20, 2, 4608, 200_054));
-        assert_eq!(plan.unbuilt_vision(), Some(VISION_TOWER));
+        assert_eq!(plan.unbuilt_vision(), None, "vision_inkling2 is built");
         // every required component is built; the drafter is not required
         assert!(plan.missing_components().is_empty());
         assert!(!REQUIRED.contains(&DRAFTER));
