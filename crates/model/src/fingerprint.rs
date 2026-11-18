@@ -517,24 +517,55 @@ fn canonical(v: &Value, out: &mut String) {
     }
 }
 
+/// Version of the canonical form of a pack staged split across the ranks of a group; bump it if [`description`]'s split form changes.
+const FORM_SPLIT: &str = "rexl3-pack-fingerprint-split-v1";
+
+/// The index's `weight_map` (tensor -> shard) when the folder lacks some of the shards it lists: a pack staged split across the ranks
+/// of a tensor-parallel group, each rank holding only its own routed experts' shards beside every shared file. `None` for a whole pack
+/// (or one without an index).
+pub fn split_weight_map(ck: &Checkpoint) -> Option<std::collections::BTreeMap<String, String>> {
+    let text = std::fs::read(ck.root.join("model.safetensors.index.json")).ok()?;
+    let v: Value = serde_json::from_slice(&text).ok()?;
+    let wm: std::collections::BTreeMap<String, String> =
+        v.get("weight_map")?.as_object()?.iter().filter_map(|(k, f)| f.as_str().map(|f| (k.clone(), f.to_string()))).collect();
+    let absent = wm.values().any(|f| !ck.root.join(f).is_file());
+    absent.then_some(wm)
+}
+
 /// The canonical text a fingerprint hashes (exposed for tests and for diffing two packs).
+///
+/// A pack staged split ([`split_weight_map`]) is described by what EVERY rank holds alike, so that all ranks of the group compute one
+/// identity and one validated entry covers the group: the config, every plain tensor (the shared shards are whole on every rank), and
+/// the index's every `tensor shard` line, the manifest of the expert shards no single rank holds. The groups a rank does hold are not
+/// in it (they differ by rank); the family's bind checks them against the config. The split must keep every plain tensor on every
+/// rank (the expert shards of a split pack hold EXL3 groups only), or the ranks' identities differ and the boot gate refuses them.
 pub fn description(ck: &Checkpoint) -> String {
     let mut s = String::new();
-    s.push_str(FORM);
+    let split = split_weight_map(ck);
+    s.push_str(if split.is_some() { FORM_SPLIT } else { FORM });
     s.push_str("\nconfig ");
     canonical(&ck.config, &mut s);
     s.push('\n');
-    for (name, g) in &ck.groups {
-        s.push_str(&format!(
-            "group {name} bits={} codebook={} k={} n={} in={} out={} bias={}\n",
-            g.bits.as_f64(),
-            g.codebook.name(),
-            g.k,
-            g.n,
-            g.in_scales,
-            g.out_scales,
-            g.bias
-        ));
+    match &split {
+        Some(wm) => {
+            for (name, file) in wm {
+                s.push_str(&format!("index {name} {file}\n"));
+            }
+        }
+        None => {
+            for (name, g) in &ck.groups {
+                s.push_str(&format!(
+                    "group {name} bits={} codebook={} k={} n={} in={} out={} bias={}\n",
+                    g.bits.as_f64(),
+                    g.codebook.name(),
+                    g.k,
+                    g.n,
+                    g.in_scales,
+                    g.out_scales,
+                    g.bias
+                ));
+            }
+        }
     }
     for (name, e) in &ck.plain {
         s.push_str(&format!("tensor {name} {} {:?}\n", e.dtype, e.shape));
@@ -912,5 +943,66 @@ mod tests {
         let c = crate::draft::DraftCheck { fingerprint: d.into(), geometry: "qwen38-flash-next" };
         assert_eq!(c.how(t), format!("listed ({name})"));
         assert_eq!(c.how(VALIDATED_GLM53_DRAFT[0].1), "structural (qwen38-flash-next)");
+    }
+
+    /// A minimal safetensors file of BF16 tensors `(name, elements)`.
+    fn write_st(path: &std::path::Path, tensors: &[(&str, usize)]) {
+        let mut hdr = serde_json::Map::new();
+        let mut off = 0usize;
+        for (n, k) in tensors {
+            hdr.insert((*n).into(), json!({"dtype": "BF16", "shape": [k], "data_offsets": [off, off + 2 * k]}));
+            off += 2 * k;
+        }
+        let mut h = Value::Object(hdr).to_string().into_bytes();
+        while h.len() % 8 != 0 {
+            h.push(b' ');
+        }
+        let mut b = (h.len() as u64).to_le_bytes().to_vec();
+        b.extend(h);
+        b.extend(vec![0u8; off]);
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn a_pack_staged_split_has_one_identity_on_every_rank() {
+        let root = std::env::temp_dir().join(format!("rexl3-fp-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // the expert shards hold EXL3 group parts only (here incomplete groups, which the scan sets aside): no plain tensor
+        let wm = json!({"weight_map": {"shared.w": "shared.safetensors", "e0.trellis": "experts-0.safetensors", "e1.trellis": "experts-1.safetensors"}});
+        let mut fps = Vec::new();
+        for rank in 0..2 {
+            let d = root.join(format!("rank{rank}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("config.json"), r#"{"model_type": "toy"}"#).unwrap();
+            std::fs::write(d.join("model.safetensors.index.json"), wm.to_string()).unwrap();
+            write_st(&d.join("shared.safetensors"), &[("shared.w", 4)]);
+            // each rank holds only its own expert shard
+            write_st(
+                &d.join(format!("experts-{rank}.safetensors")),
+                &[(if rank == 0 { "e0.trellis" } else { "e1.trellis" }, 2 + rank)],
+            );
+            let ck = gb_exl3::checkpoint::scan(&d, true).unwrap();
+            assert!(split_weight_map(&ck).is_some());
+            assert!(description(&ck).starts_with(FORM_SPLIT));
+            fps.push(fingerprint(&ck));
+        }
+        assert_eq!(fps[0], fps[1], "every rank of a split pack computes one identity");
+        // the whole pack (every shard present) keeps the full form, and is another identity
+        let whole = root.join("whole");
+        std::fs::create_dir_all(&whole).unwrap();
+        std::fs::write(whole.join("config.json"), r#"{"model_type": "toy"}"#).unwrap();
+        std::fs::write(whole.join("model.safetensors.index.json"), wm.to_string()).unwrap();
+        write_st(&whole.join("shared.safetensors"), &[("shared.w", 4)]);
+        write_st(&whole.join("experts-0.safetensors"), &[("e0.trellis", 2)]);
+        write_st(&whole.join("experts-1.safetensors"), &[("e1.trellis", 3)]);
+        let ck = gb_exl3::checkpoint::scan(&whole, true).unwrap();
+        assert!(split_weight_map(&ck).is_none() && description(&ck).starts_with(FORM));
+        assert_ne!(fingerprint(&ck), fps[0]);
+        // a different manifest is a different split identity
+        let d = root.join("rank0");
+        let other = json!({"weight_map": {"shared.w": "shared.safetensors", "e0.trellis": "experts-0.safetensors", "e1.trellis": "experts-9.safetensors"}});
+        std::fs::write(d.join("model.safetensors.index.json"), other.to_string()).unwrap();
+        assert_ne!(fingerprint(&gb_exl3::checkpoint::scan(&d, true).unwrap()), fps[0]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

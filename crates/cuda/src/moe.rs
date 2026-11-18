@@ -622,9 +622,28 @@ unsafe fn router_logits_launch(
 
 /// K splits and warps a block for a K x N layer run as `mats` matrices (2: gate and up, 1: down): the shape's alone.
 pub fn default_plan(k: usize, n: usize, bits: usize, mats: usize) -> Result<(usize, usize), CudaError> {
-    let mut out = [0i32; 2];
-    unsafe { check(ffi::gb_moe_default_plan(k as i32, n as i32, bits as i32, mats as i32, out.as_mut_ptr()))? };
-    Ok((out[0] as usize, out[1] as usize))
+    #[cfg(not(gb_no_cuda))]
+    {
+        let mut out = [0i32; 2];
+        unsafe { check(ffi::gb_moe_default_plan(k as i32, n as i32, bits as i32, mats as i32, out.as_mut_ptr()))? };
+        Ok((out[0] as usize, out[1] as usize))
+    }
+    // a build without the kernels prices the scratch from the same host arithmetic (`gb_moe_default_plan`, moe_experts.cu)
+    #[cfg(gb_no_cuda)]
+    {
+        if k == 0 || n == 0 || k % 128 != 0 || n % 128 != 0 || !(1..=8).contains(&bits) || !(1..=2).contains(&mats) {
+            return Err(INVALID);
+        }
+        let (wk, kt, nb) = (4usize, k / 16, n / 128);
+        let mut sk = (64 / (nb * mats)).max(1);
+        while sk > 1 && (kt % (sk * wk) != 0 || kt / (sk * wk) < 8) {
+            sk /= 2;
+        }
+        if kt % (sk * wk) != 0 {
+            return Err(INVALID);
+        }
+        Ok((sk, wk))
+    }
 }
 
 /// One band of [`MoeExperts`]: the experts that share a (bits_gu, bits_d, codebook) triple. Every buffer is LOCAL to the band:

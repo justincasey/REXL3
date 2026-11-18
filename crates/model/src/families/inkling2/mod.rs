@@ -21,14 +21,21 @@
 //! * `moe_softcap_swiglu`: the softcapped expert activation in the EXL3 MoE epilogues (3.14; the mcg experts themselves run
 //!   on the built `moe`);
 //! * `logit_softcap_vocab_tp`: the softcapped, vocabulary-sharded unembed and its distributed argmax (3.15);
-//! * `inkling2_tp4`: the four-rank group (all-reduces of bf16 partials in rank order, expert ownership by `E mod 4`);
-//! * `dspark_inkling2`: the 5-layer DSpark drafter with its feature fusion and Markov RNN head (4);
-//! * `vision_inkling2`: the PE-style tower and 2x2 merge projector (5), refused by name until built (`--no-vision` serves text).
+//! * `inkling2_tp4` (built: [`model`], [`tp`], [`backend`], [`engine`]): one rank's forward and the four-rank group (all-reduces of
+//!   bf16 partials summed in rank order by the one-shot exchange, expert ownership by `E mod 4`, the lockstep runtime);
+//! * `dspark_inkling2` ([`DRAFTER`], not in [`REQUIRED`]): the 5-layer DSpark drafter with its feature fusion and Markov RNN head (4);
+//! * `vision_inkling2` (built: [`vision`]): the PE-style tower and 2x2 merge projector (5). The four-rank engine does not splice
+//!   image rows yet (rank 0 would encode, the followers need the rows in the prefill call): it serves text, `--no-vision`.
 
+pub mod backend;
 pub mod bind;
 pub mod config;
+pub mod device;
+pub mod engine;
 pub mod inventory;
 pub mod memory;
+pub mod model;
+pub mod tp;
 pub mod vision;
 
 use crate::error::ModelError;
@@ -59,8 +66,11 @@ pub const REQUIRED: &[&str] = &[
     "moe_softcap_swiglu",
     "logit_softcap_vocab_tp",
     "inkling2_tp4",
-    "dspark_inkling2",
 ];
+
+/// The DSpark drafter's component: not part of [`REQUIRED`] (the engine serves without drafts, `--spec none`, or with the copy
+/// drafter); the drafter's slice adds its `--spec` mode when it is built.
+pub const DRAFTER: &str = "dspark_inkling2";
 
 pub struct Inkling2Family;
 
@@ -84,7 +94,7 @@ impl Inkling2Family {
             mtp_layers: cfg.mtp_specs(),
             vision: Some(vision),
             chat_format: "inkling2",
-            drafters: vec!["dspark", "copy"],
+            drafters: vec!["copy"],
             required_components: REQUIRED.to_vec(),
             memory: Box::new(Inkling2MemorySource { cfg, tp: Tp::LEADER_OF_FOUR }),
         }
@@ -123,13 +133,20 @@ impl ModelFamily for Inkling2Family {
         Ok(Some(vision::image_preprocessor(o)))
     }
 
-    fn build(&self, plan: FamilyPlan, _ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
-        // nothing here runs until every component is built; the engine lands with the last of them
-        Err(plan.not_built("Inkling 2 engine"))
+    fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
+        if !plan.missing_components().is_empty() {
+            return Err(plan.not_built("Inkling 2 engine"));
+        }
+        let cfg = Inkling2Config::from_dir(&plan.dir).map_err(ModelError::Config)?;
+        engine::build(&plan, ctx, &cfg)
     }
 
-    fn run_follower(&self, plan: FamilyPlan, _ctx: &BuildCtx<'_>) -> Result<(), ModelError> {
-        Err(plan.not_built("Inkling 2 tensor-parallel follower"))
+    fn run_follower(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<(), ModelError> {
+        if !plan.missing_components().is_empty() {
+            return Err(plan.not_built("Inkling 2 tensor-parallel follower"));
+        }
+        let cfg = Inkling2Config::from_dir(&plan.dir).map_err(ModelError::Config)?;
+        tp::follow(plan, ctx, cfg)
     }
 }
 
@@ -173,27 +190,29 @@ mod tests {
         assert!(fam.tensor_parallel() && !fam.prefix_cache());
         assert_eq!((plan.layers.len(), plan.mtp_layers.len()), (48, 5));
         assert!(plan.layers.iter().all(|l| l.mixer == Mixer::Gqa && l.ffn == Ffn::Moe));
-        assert_eq!((plan.chat_format, plan.drafters.clone()), ("inkling2", vec!["dspark", "copy"]));
+        assert_eq!((plan.chat_format, plan.drafters.clone()), ("inkling2", vec!["copy"]));
         let v = plan.vision.clone().unwrap();
         assert_eq!((v.tower, v.patch_size, v.merge_size, v.out_hidden, v.image_token_id), (VISION_TOWER, 20, 2, 4608, 200_054));
         assert_eq!(plan.unbuilt_vision(), None, "vision_inkling2 is built");
-        // the components not yet built are named as missing, in order; the built ones (`moe`, the non-attention kernels and
-        // the attention) are not
-        assert_eq!(plan.missing_components(), vec!["inkling2_tp4", "dspark_inkling2"]);
-        // the plan's memory model is rank 0 of four
+        // every required component is built; the drafter is not required
+        assert!(plan.missing_components().is_empty());
+        assert!(!REQUIRED.contains(&DRAFTER));
+        // the plan's memory model is rank 0 of four: int8 KV of the 8 global layers
         let p = plan.memory_profile(&MemoryOptions::serving_defaults()).unwrap();
-        assert_eq!((p.family(), p.kv_bytes_per_token()), ("inkling2", 8 << 10));
+        assert_eq!((p.family(), p.kv_bytes_per_token()), ("inkling2", 8 * 516));
         assert!(p.vision().is_some());
-        // build and the follower both refuse by naming every missing component
-        let o = crate::serve::ServeOptions::new(dir.clone());
+        // a process that is not a four-rank group is refused by name, leader and follower alike
+        let mut o = crate::serve::ServeOptions::new(dir.clone());
+        o.vision = None;
         let e = match Inkling2Family.build(plan, &BuildCtx { options: &o }) {
             Err(e) => e.to_string(),
-            Ok(_) => panic!("built an engine with components missing"),
+            Ok(_) => panic!("built an engine outside a group"),
         };
-        assert!(e.contains("Inkling 2 engine") && e.contains("inkling2_tp4") && e.contains("dspark_inkling2"), "{e}");
+        assert!(e.contains("group of 4 ranks"), "{e}");
+        o.tp = Some(crate::serve::TpOptions::new(2, 1, "127.0.0.1:1"));
         let (_, plan) = Registry::global().probe(&dir).unwrap();
         let e = Inkling2Family.run_follower(plan, &BuildCtx { options: &o }).unwrap_err().to_string();
-        assert!(e.contains("follower") && e.contains("inkling2_tp4"), "{e}");
+        assert!(e.contains("exactly 4 ranks") && e.contains("--tp-ranks 2"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

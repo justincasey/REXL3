@@ -11,7 +11,7 @@
 //!   of the real pack (222,602 indexed + 84 drafter), so the bind's refusals are tested everywhere without 290 GiB of weights.
 
 pub use crate::families::glm::inventory::{GroupInfo, PackInventory, TensorInfo};
-use gb_exl3::checkpoint::{dtype_size, read_header_checked, scan_indexed};
+use gb_exl3::checkpoint::{dtype_size, read_header_checked, scan_indexed, Checkpoint};
 use std::path::Path;
 
 /// The drafter's file in the pack folder (not in the index).
@@ -34,10 +34,15 @@ pub fn from_table(text: &str) -> Result<PackInventory, String> {
 /// Scan a pack folder: the indexed target shards plus the drafter's header. A group the scanner refused is kept in
 /// [`PackInventory::refused`] for the bind to name.
 pub fn from_pack(dir: &Path) -> Result<PackInventory, String> {
+    scan(dir).map(|(_, inv)| inv)
+}
+
+/// [`from_pack`] that also returns the scan itself (the loader reads the expert groups through it).
+pub fn scan(dir: &Path) -> Result<(Checkpoint, PackInventory), String> {
     let ck = scan_indexed(dir, true).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut inv = PackInventory::from_checkpoint(&ck)?;
     add_drafter(&mut inv, &dir.join(DRAFTER_FILE))?;
-    Ok(inv)
+    Ok((ck, inv))
 }
 
 /// Merge one unindexed safetensors file's tensors into `inv` as plain tensors (the drafter is all bf16: no EXL3 group).
