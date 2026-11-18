@@ -839,6 +839,14 @@ fn apply_family_defaults(a: &mut Args) {
                 a.queue_timeout_secs = 14_400;
             }
         }
+        // a follower that loaded its shard before rank 0 hears nothing until rank 0's own load ends (tens of seconds apart on a
+        // node whose page cache is cold), and one prefill slice at a million tokens is silent for seconds: the group is lost by the
+        // collective's health probe and the links' EOF, not by a 15 s silence (DeepSeek-V4.1's long-context rule)
+        if let Some(tp) = &mut a.tp {
+            if tp.peer_timeout < Duration::from_secs(14_400) {
+                tp.peer_timeout = Duration::from_secs(14_400);
+            }
+        }
     }
     if a.vision && plan.unbuilt_vision().is_some() {
         eprintln!("rexl3 event=vision_disabled family={} reason=tower_not_built", family.id());
