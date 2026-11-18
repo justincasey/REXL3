@@ -199,6 +199,9 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // whole == serial decode with neighbours, verify windows with rejected rows == serial replay, partial == fold mode, graph == eager.
     "inkling2_attn_prologue",
     "inkling2_window_sink_attention",
+    // Inkling 2 vision tower + 2x2 merge projector (`gb_cuda::inkling2::vision`, `families::inkling2::vision`; gates `crates/model/tests/
+    // inkling2_vision.rs`): per-token cos vs HF fp32 min >= 0.9954 / mean >= 0.99966 on the fixtures, batch == solo bits; preprocessing exact
+    "vision_inkling2",
 ];
 
 /// Components of `required` that are not built, in the order given.

@@ -29,6 +29,7 @@ pub mod bind;
 pub mod config;
 pub mod inventory;
 pub mod memory;
+pub mod vision;
 
 use crate::error::ModelError;
 use crate::family::{BuildCtx, FamilyError, FamilyPlan, MemorySource, ModelFamily, VisionSpec};
@@ -113,6 +114,15 @@ impl ModelFamily for Inkling2Family {
         MAX_TP_RANKS
     }
 
+    /// `gb_vision::inkling2`: no resize, an image of more than `o.max_image_tokens` 40-pixel cells refused ([`vision`]).
+    fn image_preprocessor(
+        &self,
+        _dir: &Path,
+        o: &crate::serve::ServeOptions,
+    ) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, ModelError> {
+        Ok(Some(vision::image_preprocessor(o)))
+    }
+
     fn build(&self, plan: FamilyPlan, _ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
         // nothing here runs until every component is built; the engine lands with the last of them
         Err(plan.not_built("Inkling 2 engine"))
@@ -166,7 +176,7 @@ mod tests {
         assert_eq!((plan.chat_format, plan.drafters.clone()), ("inkling2", vec!["dspark", "copy"]));
         let v = plan.vision.clone().unwrap();
         assert_eq!((v.tower, v.patch_size, v.merge_size, v.out_hidden, v.image_token_id), (VISION_TOWER, 20, 2, 4608, 200_054));
-        assert_eq!(plan.unbuilt_vision(), Some(VISION_TOWER));
+        assert_eq!(plan.unbuilt_vision(), None, "vision_inkling2 is built");
         // the components not yet built are named as missing, in order; the built ones (`moe`, the non-attention kernels and
         // the attention) are not
         assert_eq!(plan.missing_components(), vec!["inkling2_tp4", "dspark_inkling2"]);
