@@ -27,7 +27,8 @@
 
 use super::config::Inkling2Config;
 use super::device::DevWeights;
-use super::memory::{self, Tp, KB_LD, MAX_CANDIDATES, QB_COLS, QB_LD, SLOT_WINDOW_ROWS};
+use super::memory::{self, Tp, DRAFT_PLANE, KB_LD, MAX_CANDIDATES, QB_COLS, QB_LD, SLOT_WINDOW_ROWS};
+use super::vision::Inkling2Splice;
 use crate::error::ModelError;
 use crate::forward::Candidates;
 use crate::kvtables::{KvError, KvTables};
@@ -35,6 +36,9 @@ use crate::memory::MemoryOptions;
 use crate::rows::RowBatch;
 use gb_cuda::attention::BlockTable;
 use gb_cuda::inkling2::conv::{self, CommitDesc, ConvIn, Residual, RowDesc};
+use gb_cuda::inkling2::dspark::{
+    self, CommitSeg, DraftComm, Drafter, DrafterOptions, ProposeOpts, ProposeReq, SlotBook, TargetTables, DRAFTS, TAP_ROW,
+};
 use gb_cuda::inkling2::linear::{linear, LinOut};
 use gb_cuda::inkling2::mix::mix;
 use gb_cuda::inkling2::moe::{dims as moe_dims, SoftcapAct};
@@ -54,23 +58,25 @@ use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelOptions {
     pub slots: usize,
-    /// KV pages of the pool (each 256 tokens of all 8 global layers).
+    /// KV pages of the pool (each 256 tokens of all 8 global layers, and of the drafter's layer 2 when it drafts).
     pub kv_pages: usize,
     pub max_context: usize,
     /// Rows of the widest prefill chunk.
     pub prefill_rows: usize,
     /// Rows of the widest window (all slots).
     pub window_rows: usize,
+    /// Whether the rank runs the DSpark drafter (`--spec dspark|auto`): its weights, state, taps and layer-2 plane.
+    pub drafter: bool,
 }
 
 impl ModelOptions {
-    /// The memory model's settings these options are priced at.
+    /// The memory model's settings these options are priced at (the tower is rank 0's encoder's, priced by the plan, not here).
     pub fn memory_options(&self) -> MemoryOptions {
         MemoryOptions {
             window_rows: self.window_rows,
             prefill_rows: self.prefill_rows,
             max_context: self.max_context,
-            mtp: false,
+            mtp: self.drafter,
             vision: None,
             trees: false,
         }
@@ -96,6 +102,88 @@ impl GroupComm {
         }
         self.comm.oneshot_sum_f32(buf, 0, count, st)
     }
+}
+
+/// A drafter error as the rank's: a device error is the device's, a refusal a request error.
+fn draft_err(e: dspark::DraftError) -> ModelError {
+    match e {
+        dspark::DraftError::Cuda(c) => ModelError::Cuda(c),
+        dspark::DraftError::Refused(why) => ModelError::Request(why),
+    }
+}
+
+/// The drafter's all-reduce: the target's own rank-order sum (`DraftComm`'s contract is the target's), on the rank's stream.
+struct RankComm<'a>(&'a GroupComm);
+
+impl DraftComm for RankComm<'_> {
+    fn allreduce_sum_f32(&mut self, buf: &mut DevBuf, n: usize, st: &Stream) -> Result<(), CudaError> {
+        self.0.sum(buf, n, st)
+    }
+}
+
+/// The rank's DSpark drafter: its weights and state, `embed_norm` as bf16 (a proposal's anchor row), and the step's taps
+/// (`[rows][8][4608]` bf16, every row of the last prefill chunk or window: the partial block entering target layers 5, 11, …, 41
+/// as stored and the final norm's output), from which a prefill chunk and a window's commit feed the drafter's context.
+struct RankDraft {
+    d: Drafter,
+    embed_norm: DevBuf,
+    taps: DevBuf,
+    /// `tap_of[layer]`: the tap the partial block entering `layer` fills (the last tap is the final norm's output).
+    tap_of: Vec<Option<usize>>,
+}
+
+/// One prefix-cache snapshot held by a snapshot slot: the sequence length it was taken at, the pages it holds a reference to (its
+/// last one partial when `len` is not a page multiple) and the drafter's book.
+#[derive(Clone, Debug)]
+struct SnapMeta {
+    len: usize,
+    pages: Vec<u32>,
+    book: Option<SlotBook>,
+}
+
+/// The rank's prefix-cache snapshot slots (`enable_snapshots`): one device region of `slots x bytes`, a slot's state laid out as
+/// [`SnapLayout`] says.
+struct SnapPool {
+    buf: DevBuf,
+    bytes: usize,
+    held: Vec<Option<SnapMeta>>,
+}
+
+/// What a snapshot holds, in order: the 40 local rings' rows of the slot, every layer's K/V conv state, its attention and MoE
+/// output conv states, then the drafter's rings and `f_rnn` (`Drafter::save_slot`).
+struct SnapLayout {
+    ring: usize,
+    kv_conv: usize,
+    out_conv: usize,
+    draft: usize,
+}
+
+impl SnapLayout {
+    fn total(&self, locals: usize, layers: usize) -> usize {
+        locals * self.ring + layers * (self.kv_conv + 2 * self.out_conv) + self.draft
+    }
+}
+
+/// A snapshot's content digest (what the group's book compares at restore): its length, its pages with their pool generations, and
+/// the drafter's book.
+fn snap_digest(len: usize, pages: &[u32], gens: &[u32], book: Option<SlotBook>) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |x: u64| {
+        for b in x.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    eat(len as u64);
+    for (p, g) in pages.iter().zip(gens) {
+        eat(*p as u64);
+        eat(*g as u64);
+    }
+    if let Some(b) = book {
+        eat(b.len as u64);
+        eat(b.high.map_or(u64::MAX, |x| x as u64));
+        eat(b.frnn_at.map_or(u64::MAX, |x| x as u64));
+    }
+    h
 }
 
 /// Where the oracle dump goes (`REXL3_INKLING2_DUMP=<dir>`): every prefill chunk's logits shard on every rank, and on rank 0 the
@@ -179,7 +267,12 @@ pub struct Inkling2Rank {
     /// The first error a call that cannot return one hit (`commit`, `end_slot`): reported by the next `flush`.
     error: Option<ModelError>,
     dump: Option<Dump>,
-    /// Device bytes of the slots' state, the window records and the step buffers (the plan's figure, checked at boot).
+    /// The DSpark drafter (`ModelOptions::drafter`).
+    draft: Option<RankDraft>,
+    /// The prefix cache's snapshot slots (`enable_snapshots`).
+    snaps: Option<SnapPool>,
+    /// Device bytes of the slots' state, the window records, the step buffers and the drafter less its layer-2 plane (the plan's
+    /// figure, checked at boot).
     pub buffer_bytes: u64,
 }
 
@@ -203,7 +296,13 @@ fn pair(v: &mut [DevBuf], i: usize, j: usize) -> (&DevBuf, &mut DevBuf) {
 impl Inkling2Rank {
     /// Allocates the rank's state and step buffers around loaded weights. `comm` must have its one-shot staging reserved for
     /// `max(prefill_rows, window_rows) x hidden` f32.
-    pub fn new(cfg: Inkling2Config, tp: Tp, w: DevWeights, comm: Arc<GroupComm>, opts: ModelOptions) -> Result<Self, ModelError> {
+    pub fn new(
+        cfg: Inkling2Config,
+        tp: Tp,
+        mut w: DevWeights,
+        comm: Arc<GroupComm>,
+        opts: ModelOptions,
+    ) -> Result<Self, ModelError> {
         if tp.ranks != 4 {
             return Err(ModelError::Config(format!(
                 "inkling2: the kernels are built for 12 query and 2 KV heads a rank, i.e. a group of 4 ranks, not {}",
@@ -302,6 +401,47 @@ impl Inkling2Rank {
         let own = OwnScratch::new(&d, rows)?;
         total += OwnScratch::bytes_for(&d, rows) as u64;
         total += NcclComm::oneshot_staging_bytes(tp.ranks, comm.max_bytes) as u64;
+        let draft = match (opts.drafter, w.drafter.take()) {
+            (false, None) => None,
+            (true, Some((dw, embed_norm))) => {
+                let geo = dw.geo;
+                let o = DrafterOptions {
+                    slots,
+                    pages: opts.kv_pages,
+                    max_reqs: slots,
+                    max_context: opts.max_context,
+                    plane: DRAFT_PLANE,
+                };
+                let d = Drafter::new(dw, o).map_err(|e| ModelError::Config(format!("inkling2 drafter: {e}")))?;
+                // the layer-2 plane is the pool's (priced per page); the rest is the drafter's slot state and scratch
+                total += d.bytes() - opts.kv_pages as u64 * dspark::DraftKv::page_bytes(geo, DRAFT_PLANE);
+                let taps = alloc(r * TAP_ROW as u64 * 2, &mut total)?;
+                let (last, layers) = cfg
+                    .mtp
+                    .target_layer_ids
+                    .split_last()
+                    .ok_or_else(|| ModelError::Config("inkling2: the drafter taps no target layer".into()))?;
+                if *last != cfg.layers || layers.len() + 1 != dspark::TAPS {
+                    return Err(ModelError::Config(format!(
+                        "inkling2: the drafter is built for {} taps ending at the final norm, the config names {:?}",
+                        dspark::TAPS,
+                        cfg.mtp.target_layer_ids
+                    )));
+                }
+                let mut tap_of = vec![None; cfg.layers];
+                for (k, &l) in layers.iter().enumerate() {
+                    tap_of[l] = Some(k);
+                }
+                Some(RankDraft { d, embed_norm, taps, tap_of })
+            }
+            (want, _) => {
+                return Err(ModelError::Config(format!(
+                    "inkling2: the model options {} the drafter and the weights {}",
+                    if want { "ask for" } else { "leave out" },
+                    if want { "do not hold it" } else { "hold it" }
+                )))
+            }
+        };
         let planned = memory::planned_buffer_bytes(&cfg, tp, &mo, slots).map_err(|e| ModelError::Config(e.to_string()))?;
         if planned != total {
             return Err(ModelError::Config(format!(
@@ -359,6 +499,8 @@ impl Inkling2Rank {
             error: None,
             dump,
             buffer_bytes: total,
+            draft,
+            snaps: None,
         })
     }
 
@@ -396,6 +538,9 @@ impl Inkling2Rank {
             self.tables.release(slot);
             self.table_dirty = true;
         }
+        if let Some(dr) = self.draft.as_mut() {
+            dr.d.reset_slot(slot);
+        }
         self.len[slot] = 0;
         self.live[slot] = true;
         Ok(())
@@ -416,6 +561,9 @@ impl Inkling2Rank {
         if !self.tables.blocks_of(slot).is_empty() {
             self.tables.release(slot);
             self.table_dirty = true;
+        }
+        if let Some(dr) = self.draft.as_mut() {
+            dr.d.reset_slot(slot);
         }
         self.live[slot] = false;
         self.len[slot] = 0;
@@ -511,7 +659,8 @@ impl Inkling2Rank {
         Ok(())
     }
 
-    /// Keeps `keep` rows of the slot's segment of the last window (applied before the next step).
+    /// Keeps `keep` rows of the slot's segment of the last window (applied before the next step). The drafter takes the kept rows'
+    /// taps now (the window's taps are still in the buffer; a commit at the window's first position rewrites what a longer one left).
     pub fn commit(&mut self, slot: usize, keep: usize) {
         let r = (|| -> Result<(), ModelError> {
             let p = self.pending.as_mut().ok_or_else(|| ModelError::Request(format!("slot {slot} has no window to commit")))?;
@@ -520,7 +669,7 @@ impl Inkling2Rank {
                 .iter()
                 .position(|s| s.0 == slot)
                 .ok_or_else(|| ModelError::Request(format!("slot {slot} was not in the last window")))?;
-            let (_, _, rows, first) = p.segs[i];
+            let (_, row0, rows, first) = p.segs[i];
             if keep == 0 || keep > rows || p.keep[i].is_some() {
                 return Err(ModelError::Request(format!(
                     "slot {slot}: a commit of {keep} rows of a window of {rows} (or a second commit)"
@@ -528,16 +677,44 @@ impl Inkling2Rank {
             }
             p.keep[i] = Some(keep);
             self.len[slot] = first + keep;
-            Ok(())
+            self.feed_drafter(&[CommitSeg { slot, pos0: first, rows: keep, tap_row0: row0 }])
         })();
         if let Err(e) = r {
             self.error.get_or_insert(e);
         }
     }
 
+    /// Commits rows of the last step to the drafter (their taps are in the taps buffer). A slot whose drafter context does not reach
+    /// the rows (it was reset after a refusal) is skipped: it drafts again at its next sequence. A commit the drafter refuses costs
+    /// that slot its drafts the same way, never a reply (said once, here). A device error is the rank's.
+    fn feed_drafter(&mut self, segs: &[CommitSeg]) -> Result<(), ModelError> {
+        let Some(dr) = self.draft.as_mut() else { return Ok(()) };
+        let segs: Vec<CommitSeg> = segs.iter().filter(|g| dr.d.kv.book(g.slot).len >= g.pos0).copied().collect();
+        if segs.is_empty() {
+            return Ok(());
+        }
+        match dr.d.commit(&segs, &dr.taps, TAP_ROW, &self.table, &self.st) {
+            Ok(()) => Ok(()),
+            Err(dspark::DraftError::Cuda(e)) => Err(ModelError::Cuda(e)),
+            Err(dspark::DraftError::Refused(why)) => {
+                for g in &segs {
+                    dr.d.reset_slot(g.slot);
+                }
+                eprintln!(
+                    "rexl3 level=warn event=inkling2_drafter_commit_refused segs={segs:?} reason=\"{why}\" (these slots draft again at \
+                     their next sequence)"
+                );
+                Ok(())
+            }
+        }
+    }
+
     /// Waits for the device; returns the first error a call that could not return one recorded.
     pub fn flush(&mut self) -> Result<(), ModelError> {
         self.stage.sync(&self.st)?;
+        if let Some(dr) = self.draft.as_mut() {
+            dr.d.sync(&self.st)?;
+        }
         match self.error.take() {
             Some(e) => Err(e),
             None => Ok(()),
@@ -558,11 +735,7 @@ impl Inkling2Rank {
             })?;
             self.table_dirty |= self.tables.blocks_of(slot).len() != before;
         }
-        if self.table_dirty {
-            let lists: Vec<Vec<u32>> = (0..self.opts.slots).map(|s| self.tables.blocks_of(s).to_vec()).collect();
-            self.table.upload_on(&lists, &mut self.stage, &self.st)?;
-            self.table_dirty = false;
-        }
+        self.upload_table()?;
         self.stage.upload(&mut self.b.ids, &b.ids, &self.st)?;
         self.rows.upload_on(&b.row_slot, &b.positions, &self.st)?;
         let mut desc = Vec::with_capacity(b.rows);
@@ -578,13 +751,26 @@ impl Inkling2Rank {
         Ok(())
     }
 
-    /// The forward of a step over every layer: the final norm output lands in `b.xq` `[rows, hidden]`.
-    fn forward(&mut self, n: usize, nseg: usize, window: bool) -> Result<(), ModelError> {
+    /// Uploads the block table when a slot's pages changed since the last upload.
+    fn upload_table(&mut self) -> Result<(), ModelError> {
+        if self.table_dirty {
+            let lists: Vec<Vec<u32>> = (0..self.opts.slots).map(|s| self.tables.blocks_of(s).to_vec()).collect();
+            self.table.upload_on(&lists, &mut self.stage, &self.st)?;
+            self.table_dirty = false;
+        }
+        Ok(())
+    }
+
+    /// The forward of a step over every layer: the final norm output lands in `b.xq` `[rows, hidden]`. `splices` (a prefill chunk of
+    /// one prompt with images) replace their rows of the normed embeddings. With a drafter, every row's 8 features land in its taps.
+    fn forward(&mut self, n: usize, nseg: usize, window: bool, splices: &[Inkling2Splice]) -> Result<(), ModelError> {
         let c = &self.cfg;
         let h = c.hidden;
         let st = &self.st;
         let b = &mut self.b;
         let w = &self.w;
+        let mut taps = self.draft.as_mut().map(|d| (&mut d.taps, &d.tap_of));
+        let tap_ld = TAP_ROW * 2;
         let mut dump_hidden: Option<Vec<u16>> = self.dump.as_ref().filter(|_| !window && self.tp.rank == 0).map(|_| Vec::new());
         let mut dump_router: Option<(Vec<i32>, Vec<f32>)> = dump_hidden.as_ref().map(|_| (Vec::new(), Vec::new()));
         let grab = |buf: &DevBuf, into: &mut Vec<u16>| -> Result<(), ModelError> {
@@ -601,11 +787,19 @@ impl Inkling2Rank {
             glue::embed(w.embed.ptr(), b.ids.ptr(), b.res[p].ptr(), n, h, c.vocab, st)?;
             glue::rmsnorm(b.res[p].ptr(), w.embed_norm_f32.ptr(), b.res[p].ptr(), n, h, c.rms_norm_eps, st)?;
         }
+        // an image's rows are its projector's output in place of their normed text embeddings (`vision.rs`, the splice contract)
+        for s in splices {
+            s.write(&mut b.res[p], st)?;
+        }
         for l in 0..c.layers {
             let lw = &w.layers[l];
             let first = l % c.attn_res.block == 0;
             if let Some(v) = dump_hidden.as_mut() {
                 grab(&b.res[p], v)?;
+            }
+            // the drafter's feature: the partial block entering this layer, as stored
+            if let Some((t, Some(k))) = taps.as_mut().map(|(t, of)| (&mut **t, of[l])) {
+                t.copy_2d_from(k * h * 2, tap_ld, &b.res[p], 0, h * 2, h * 2, n, st)?;
             }
             // the attention input(s)
             if l == 0 {
@@ -746,6 +940,9 @@ impl Inkling2Rank {
         // the final mix and norm
         let srcs: Vec<&DevBuf> = blk.iter().map(|&i| &b.res[i]).chain([&b.res[p]]).collect();
         mix(&srcs, None, &w.output_query, &[&w.norm], &mut [&mut b.xq], n, h, h, h, st)?;
+        if let Some((t, _)) = taps.as_mut() {
+            t.copy_2d_from((dspark::TAPS - 1) * h * 2, tap_ld, &b.xq, 0, h * 2, h * 2, n, st)?;
+        }
         if let (Some(hid), Some((idx, wt))) = (dump_hidden, dump_router) {
             let mut fin = Vec::new();
             grab(&b.xq, &mut fin)?;
@@ -772,18 +969,41 @@ impl Inkling2Rank {
         Ok(Candidates { rows: m, count, ids, vals })
     }
 
-    /// One prefill chunk; the candidates of batch row `want` when asked. The slots' state advances by every row.
+    /// One prefill chunk; the candidates of batch row `want` when asked. The slots' state advances by every row, the drafter's too.
     pub fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
+        self.prefill_chunk_mm(b, want, &[])
+    }
+
+    /// [`Inkling2Rank::prefill_chunk`] of one prompt's chunk whose image rows take `splices` (chunk-relative, every written row an
+    /// image placeholder).
+    pub fn prefill_chunk_mm(
+        &mut self,
+        b: &RowBatch,
+        want: Option<usize>,
+        splices: &[Inkling2Splice],
+    ) -> Result<Option<Candidates>, ModelError> {
         self.apply_pending()?;
         let segs = self.segments(b, false)?;
         if want.is_some_and(|r| r >= b.rows) {
             return Err(ModelError::Request(format!("candidates of row {want:?} of a chunk of {}", b.rows)));
         }
+        if !splices.is_empty() {
+            if segs.len() != 1 {
+                return Err(ModelError::Request(format!("image rows in a chunk of {} prompts (one prompt a chunk)", segs.len())));
+            }
+            let ids: Vec<u32> = b.ids.iter().map(|&t| t as u32).collect();
+            for s in splices {
+                s.check_ids(&ids)?;
+            }
+        }
         self.prepare(b, &segs, false)?;
-        self.forward(b.rows, segs.len(), false)?;
+        self.forward(b.rows, segs.len(), false, splices)?;
         for &(slot, _, n, first) in &segs {
             self.len[slot] = first + n;
         }
+        let feed: Vec<CommitSeg> =
+            segs.iter().map(|&(slot, row0, rows, pos0)| CommitSeg { slot, pos0, rows, tap_row0: row0 }).collect();
+        self.feed_drafter(&feed)?;
         if self.dump.is_some() {
             self.write_logits_dump(b, &segs)?;
         }
@@ -809,10 +1029,215 @@ impl Inkling2Rank {
         }
         let segs = self.segments(b, true)?;
         self.prepare(b, &segs, true)?;
-        self.forward(b.rows, segs.len(), true)?;
+        self.forward(b.rows, segs.len(), true, &[])?;
         let c = self.vocab_tail(b.rows, count, true)?;
         self.pending = Some(Pending { keep: vec![None; segs.len()], segs });
         Ok(c)
+    }
+
+    // ---- the drafter
+
+    /// Whether this rank runs the DSpark drafter.
+    pub fn has_drafter(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// Why `slot` cannot draft a block at position `pos` (its anchor's) now: the drafter's context must end exactly there and hold
+    /// what the block reads. `None`: it can.
+    pub fn draft_refusal(&self, slot: usize, pos: usize) -> Option<String> {
+        let dr = self.draft.as_ref()?;
+        if slot >= self.opts.slots || !self.live[slot] {
+            return Some(format!("slot {slot} holds no sequence"));
+        }
+        let len = dr.d.kv.book(slot).len;
+        if len != pos {
+            return Some(format!("the drafter's context of slot {slot} ends at {len}, the anchor is at {pos}"));
+        }
+        dr.d.refuse(slot)
+    }
+
+    /// Seven greedy drafts for each `(slot, anchor)` (the block at the slot's committed length). Every rank makes this call with the same
+    /// requests (a family call): the drafter's all-reduces are the group's. Refused by name, before any collective, when a request
+    /// cannot draft ([`Inkling2Rank::draft_refusal`]).
+    pub fn propose(&mut self, reqs: &[(usize, u32)]) -> Result<Vec<[u32; DRAFTS]>, ModelError> {
+        self.apply_pending()?;
+        self.upload_table()?;
+        let dr = self.draft.as_mut().ok_or_else(|| ModelError::Request("this rank runs no drafter".into()))?;
+        let pr: Vec<ProposeReq> = reqs.iter().map(|&(slot, anchor)| ProposeReq { slot, anchor }).collect();
+        let t = TargetTables { embed: &self.w.embed, embed_norm: &dr.embed_norm, unembed: &self.w.unembed };
+        let mut comm = RankComm(&self.comm);
+        match dr.d.propose(&pr, &t, &self.table, &mut comm, &ProposeOpts::default(), &self.st) {
+            Ok(out) => Ok(out.tokens),
+            Err(dspark::DraftError::Cuda(e)) => Err(ModelError::Cuda(e)),
+            Err(dspark::DraftError::Refused(why)) => Err(ModelError::Request(why)),
+        }
+    }
+
+    // ---- the prefix cache
+
+    fn snap_layout(&self) -> SnapLayout {
+        SnapLayout {
+            ring: Ring::bytes_for(1, attn::RING_ROWS),
+            kv_conv: ConvState::SLOT_BYTES,
+            out_conv: conv::STATE_ROWS * self.cfg.hidden * 2,
+            draft: self.draft.as_ref().map_or(0, |dr| Drafter::slot_snapshot_bytes(dr.d.w.geo)),
+        }
+    }
+
+    /// Bytes of one snapshot slot (the memory model's [`memory::snapshot_bytes`]).
+    pub fn snapshot_bytes(&self) -> usize {
+        self.snap_layout().total(self.rings.len(), self.cfg.layers)
+    }
+
+    /// Allocates `slots` snapshot slots (once).
+    pub fn enable_snapshots(&mut self, slots: usize) -> Result<(), ModelError> {
+        if self.snaps.is_some() || slots == 0 {
+            return Err(ModelError::Config(format!("inkling2: snapshot slots enabled twice or with {slots} slots")));
+        }
+        let bytes = self.snapshot_bytes();
+        let priced =
+            memory::snapshot_bytes(&self.cfg, self.tp, self.draft.is_some()).map_err(|e| ModelError::Config(e.to_string()))?;
+        if bytes as u64 != priced {
+            return Err(ModelError::Config(format!(
+                "inkling2: a snapshot holds {bytes} bytes, the memory model priced {priced}"
+            )));
+        }
+        let buf = DevBuf::zeroed(slots * bytes)?;
+        self.snaps = Some(SnapPool { buf, bytes, held: vec![None; slots] });
+        Ok(())
+    }
+
+    /// Snapshot slots no snapshot holds.
+    pub fn free_snapshots(&self) -> usize {
+        self.snaps.as_ref().map_or(0, |s| s.held.iter().filter(|h| h.is_none()).count())
+    }
+
+    /// Copies (`save`) or restores (`!save`) `slot`'s state to or from snapshot slot `idx`, in the layout of [`SnapLayout`].
+    fn move_state(&mut self, slot: usize, idx: usize, save: bool) -> Result<(), ModelError> {
+        let lay = self.snap_layout();
+        let st = &self.st;
+        let pool = self.snaps.as_mut().expect("snapshots enabled");
+        let mut off = idx * pool.bytes;
+        let mut mv = |dev: &mut DevBuf, dev_off: usize, bytes: usize, off: &mut usize| -> Result<(), ModelError> {
+            if save {
+                pool.buf.copy_from_at(*off, dev, dev_off, bytes, st)?;
+            } else {
+                dev.copy_from_at(dev_off, &pool.buf, *off, bytes, st)?;
+            }
+            *off += bytes;
+            Ok(())
+        };
+        for r in self.rings.iter_mut() {
+            mv(&mut r.buf, slot * lay.ring, lay.ring, &mut off)?;
+        }
+        for l in 0..self.cfg.layers {
+            mv(&mut self.kv_conv[l].buf, slot * lay.kv_conv, lay.kv_conv, &mut off)?;
+            mv(&mut self.attn_state[l], slot * lay.out_conv, lay.out_conv, &mut off)?;
+            mv(&mut self.mlp_state[l], slot * lay.out_conv, lay.out_conv, &mut off)?;
+        }
+        Ok(())
+    }
+
+    /// Offset of the drafter's part of snapshot slot `idx`.
+    fn snap_draft_off(&self, idx: usize) -> usize {
+        let lay = self.snap_layout();
+        idx * self.snapshot_bytes() + lay.total(self.rings.len(), self.cfg.layers) - lay.draft
+    }
+
+    /// A snapshot of `slot` after its first `len` tokens (the pending commits applied first): its state into a free snapshot slot,
+    /// a reference to each of its pages. Returns the snapshot slot, the pages and the snapshot's digest. `None` when no slot is free.
+    pub fn take_snapshot(&mut self, slot: usize, len: usize) -> Result<Option<(u32, Vec<u32>, u64)>, ModelError> {
+        self.check_slot(slot)?;
+        self.apply_pending()?;
+        if !self.live[slot] || self.len[slot] != len || len == 0 {
+            return Err(ModelError::Request(format!(
+                "a snapshot of slot {slot} at {len}: the slot holds {} tokens (live {})",
+                self.len[slot], self.live[slot]
+            )));
+        }
+        let pool = self.snaps.as_ref().ok_or_else(|| ModelError::Request("the prefix cache is not enabled".into()))?;
+        let Some(idx) = pool.held.iter().position(|h| h.is_none()) else { return Ok(None) };
+        self.move_state(slot, idx, true)?;
+        let off = self.snap_draft_off(idx);
+        let book = match self.draft.as_ref() {
+            Some(dr) => {
+                let pool = self.snaps.as_mut().expect("checked above");
+                Some(dr.d.save_slot(slot, &mut pool.buf, off, &self.st).map_err(draft_err)?)
+            }
+            None => None,
+        };
+        let pages = self.tables.retain_prefix(slot, len.div_ceil(memory::PAGE_TOKENS as usize));
+        let gens: Vec<u32> = pages.iter().map(|&p| self.tables.generation(p)).collect();
+        let digest = snap_digest(len, &pages, &gens, book);
+        self.snaps.as_mut().expect("checked above").held[idx] = Some(SnapMeta { len, pages: pages.clone(), book });
+        Ok(Some((idx as u32, pages, digest)))
+    }
+
+    /// Starts `slot` over from snapshot `snap` (its `len` tokens, its `pages`): the slot's previous pages are let go, the snapshot's full
+    /// pages shared by reference, its partial last page copied into a fresh one (every global layer's K and V and the drafter's layer
+    /// 2), its rings, conv state and drafter state copied in. Returns the restored state's digest. On an error the slot holds nothing.
+    pub fn restore_prefix(&mut self, slot: usize, snap: u32, pages: &[u32], len: usize) -> Result<u64, ModelError> {
+        self.check_slot(slot)?;
+        self.apply_pending()?;
+        let pool = self.snaps.as_ref().ok_or_else(|| ModelError::Request("the prefix cache is not enabled".into()))?;
+        let meta = match pool.held.get(snap as usize) {
+            Some(Some(m)) if m.len == len && m.pages == pages => m.clone(),
+            other => {
+                return Err(ModelError::Request(format!(
+                    "snapshot {snap} of {len} tokens and {} pages is not held (it holds {:?})",
+                    pages.len(),
+                    other.as_ref().and_then(|o| o.as_ref()).map(|m| (m.len, m.pages.len()))
+                )))
+            }
+        };
+        self.end_slot(slot);
+        let page = memory::PAGE_TOKENS as usize;
+        let full = len / page;
+        self.tables.adopt_shared(slot, &pages[..full]);
+        self.table_dirty = true;
+        if len % page != 0 {
+            let (src, dst) = match self.tables.alloc_block(slot) {
+                Ok(b) => (pages[full], b),
+                Err(e) => {
+                    self.end_slot(slot);
+                    return Err(ModelError::Request(format!("slot {slot}: no page for the restored prefix's last page: {e:?}")));
+                }
+            };
+            for kv in self.kv.iter_mut() {
+                let pb = kv.dtype.page_bytes();
+                kv.k.copy_within(dst as usize * pb, src as usize * pb, pb, &self.st)?;
+                kv.v.copy_within(dst as usize * pb, src as usize * pb, pb, &self.st)?;
+            }
+            if let Some(dr) = self.draft.as_mut() {
+                dr.d.copy_plane_page(src, dst, &self.st).map_err(draft_err)?;
+            }
+        }
+        self.move_state(slot, snap as usize, false)?;
+        let off = self.snap_draft_off(snap as usize);
+        if let Some(dr) = self.draft.as_mut() {
+            let pool = self.snaps.as_ref().expect("checked above");
+            dr.d.load_slot(slot, &pool.buf, off, meta.book.unwrap_or_default(), &self.st).map_err(draft_err)?;
+        }
+        self.len[slot] = len;
+        self.live[slot] = true;
+        let gens: Vec<u32> = pages.iter().map(|&p| self.tables.generation(p)).collect();
+        Ok(snap_digest(len, pages, &gens, meta.book))
+    }
+
+    /// Lets go of snapshot `snap` and its page references. A snapshot this rank does not hold (it skipped it) has nothing to let go.
+    pub fn release_prefix(&mut self, snap: u32, pages: &[u32]) {
+        let Some(pool) = self.snaps.as_mut() else { return };
+        match pool.held.get_mut(snap as usize) {
+            Some(h @ Some(_)) if h.as_ref().is_some_and(|m| m.pages == pages) => {
+                *h = None;
+                self.tables.release_pages(pages);
+            }
+            _ => eprintln!(
+                "rexl3 level=warn event=inkling2_release_not_held rank={} snapshot={snap} pages={} (nothing let go)",
+                self.tp.rank,
+                pages.len()
+            ),
+        }
     }
 
     fn dump_path(&self, ext: &str) -> PathBuf {

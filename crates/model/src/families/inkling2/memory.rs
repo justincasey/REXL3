@@ -12,7 +12,8 @@
 //! * **Paged KV** lives only on the 8 global layers, int8 with a power-of-two exponent per (token, KV head) (the Nemotron page,
 //!   `gb_cuda::inkling2_attn::kv8`): `8 x (K + V) x 2 KV heads x (128 + 1) B` = 4,128 B a token (516 a layer), 4.03 GiB for a
 //!   1,048,576-token lane. Relative-position logits cache nothing (the bias is recomputed from the query's `r` and the distance).
-//!   The drafter's global layer (when it drafts: not built yet) is priced bf16, 1 KiB a token.
+//!   The DSpark drafter's global layer (draft layer 2, when it drafts: `MemoryOptions::mtp`) rides on the same pages, int8 with an
+//!   exponent per (token, KV head) too (`gb_cuda::inkling2::dspark::PlaneFmt::Int8`): 516 B a token more, 4,644 B in all.
 //! * **Sliding rings** (per slot): the 40 local layers keep the last `window + draft tokens` = 1,031 positions (a verify window
 //!   at `p..p+7` reaches back to `p - 1023`), 40.3 MiB. Positions are absolute in the ring, so a rejected draft row is simply
 //!   overwritten later: no K/V rollback is needed.
@@ -21,12 +22,18 @@
 //! * **Window records**: the raw conv inputs of a verify window's rows, from which `commit` advances the conv state by the rows
 //!   kept. The attention's K/V record is per window row (`48 x 512 x 2 B` = 48 KiB a row); the output convs record per slot
 //!   (`48 x 2 x 8 rows x 4,608 x 2 B` = 6.75 MiB a slot: a slot's window is at most an anchor and 7 drafts).
+//! * **The drafter** (when it drafts): per slot its local layers' bf16 rings, `f_rnn` and one proposal's scratch ([`draft_slot_bytes`]);
+//!   the scratch it shares across slots and the taps of the widest step (`[rows][8][4,608]` bf16: the partial block entering target
+//!   layers 5, 11, …, 41 and the final norm's output, what a commit mixes) in [`step_items`]; layer 2 on the pages (above).
 //! * **Step buffers**: the residual blocks, mixes, projections, attention and MoE scratch, the all-reduce partial and the one-shot
 //!   collective's staging, the vocabulary tail ([`step_items`]).
+//! * **Prefix-cache snapshots** (per snapshot slot, [`snapshot_bytes`]): a slot's rings, its conv state of all four streams and
+//!   the drafter's rings and `f_rnn`; the snapshot's pages are the pool's, shared by reference.
 //! * **Vision** (rank 0 only): the tower's weights, one encode's buffers and one image's features at the largest image.
 
 use super::config::Inkling2Config;
 use crate::memory::MemoryOptions;
+use gb_cuda::inkling2::dspark::{self, DraftKv, Geometry, PlaneFmt};
 use gb_cuda::inkling2::moe::dims as moe_dims;
 use gb_cuda::inkling2_attn::{self as attn, kv8};
 use gb_sched::{KvLayerClass, KvLayout, KvPlane, MemoryError, MemoryModel, MemoryProfile, StepShape, VisionMemory};
@@ -89,6 +96,41 @@ pub fn local_ring_bytes(cfg: &Inkling2Config, tp: Tp) -> u64 {
 pub fn draft_ring_bytes(cfg: &Inkling2Config, tp: Tp) -> u64 {
     let m = &cfg.mtp;
     m.local_layer_ids.len() as u64 * draft_ring_tokens(cfg) * kv_row_bytes(m.kv_heads, m.head_dim, tp.ranks)
+}
+
+/// The format of the drafter's layer-2 plane on the target's pages: int8, so four 1M lanes fit beside the target's own int8 pages
+/// (bf16 would add 1 KiB a token a rank; the plane's format changes acceptance only, never a committed byte).
+pub const DRAFT_PLANE: PlaneFmt = PlaneFmt::Int8;
+
+/// The drafter's slice at this rank (the kernels split it over 1, 2, 4 or 8 ranks).
+pub fn draft_geo(tp: Tp) -> Result<Geometry, MemoryError> {
+    Geometry::new(tp.rank, tp.ranks).map_err(|e| MemoryError::Inconsistent(format!("inkling2 drafter: {e}")))
+}
+
+/// Per-slot bytes of the drafter: its rings and `f_rnn` ([`DraftKv::slot_bytes`]) and one proposal's scratch (a drafter takes one
+/// proposal a slot a call). What `dspark::Drafter::new` allocates for `slots` slots is `slots x` this, plus [`draft_shared_bytes`]
+/// and the layer-2 plane on the pages.
+pub fn draft_slot_bytes(tp: Tp, max_context: usize) -> Result<u64, MemoryError> {
+    let g = draft_geo(tp)?;
+    Ok(DraftKv::slot_bytes(g) + dspark::scratch_bytes_per_req(g, max_context))
+}
+
+/// The drafter's scratch that does not grow with the slots (a commit's mixes and K/V rows).
+pub fn draft_shared_bytes(tp: Tp) -> Result<u64, MemoryError> {
+    Ok(dspark::scratch_fixed_bytes(draft_geo(tp)?))
+}
+
+/// Bytes one page of the target's pool adds for the drafter's layer 2.
+pub fn draft_page_bytes(tp: Tp) -> Result<u64, MemoryError> {
+    Ok(DraftKv::page_bytes(draft_geo(tp)?, DRAFT_PLANE))
+}
+
+/// One prefix-cache snapshot slot of a sequence slot: the 40 local layers' rings, the conv state of the K and V streams and of the
+/// attention and MoE outputs, and (drafting) the drafter's rings and `f_rnn`. The KV pages (the drafter's layer 2 among them) are
+/// shared by reference, the partial last page copied at restore.
+pub fn snapshot_bytes(cfg: &Inkling2Config, tp: Tp, mtp: bool) -> Result<u64, MemoryError> {
+    let draft = if mtp { dspark::Drafter::slot_snapshot_bytes(draft_geo(tp)?) as u64 } else { 0 };
+    Ok(local_ring_bytes(cfg, tp) + conv_state_bytes(cfg, tp) + draft)
 }
 
 /// The rank's K and V channels (`2 x KV heads / R x head_dim`).
@@ -155,7 +197,7 @@ pub fn step_items(cfg: &Inkling2Config, tp: Tp, opts: &MemoryOptions) -> Result<
     let moe_prefill =
         gb_cuda::moe_prefill::PrefillScratch::bytes_for(&dims, p as usize).map_err(|e| err("the MoE prefill scratch", e))?;
     let oneshot = gb_cuda::nccl::NcclComm::oneshot_staging_bytes(tp.ranks, (rows * h * F32) as usize) as u64;
-    Ok(vec![
+    let mut items = vec![
         ("ids", rows * 4),
         // the completed blocks, the running partial block and the next one
         ("residual", (blocks + 2) * rows * h * BF16),
@@ -181,7 +223,13 @@ pub fn step_items(cfg: &Inkling2Config, tp: Tp, opts: &MemoryOptions) -> Result<
         ("logits", w * vocab_shard * F32),
         ("topk_exchange", gb_cuda::inkling2::vocab::exch_bytes(tp.ranks, w as usize, MAX_CANDIDATES) as u64),
         ("topk_out", 2 * w * MAX_CANDIDATES as u64 * 4),
-    ])
+    ];
+    if opts.mtp {
+        // every row of the widest step leaves its 8 target features for the drafter's commit
+        items.push(("draft_taps", rows * dspark::TAP_ROW as u64 * BF16));
+        items.push(("draft_scratch", draft_shared_bytes(tp)?));
+    }
+    Ok(items)
 }
 
 fn sum(items: &[(&'static str, u64)]) -> u64 {
@@ -226,10 +274,18 @@ impl MemoryModel for Inkling2Memory<'_> {
             ],
         });
         if self.opts.mtp {
+            // the drafter's layer 2 on the same pages, in the same int8 form ([`DRAFT_PLANE`], `DraftKv::page_bytes`)
             let m = &c.mtp;
+            let (heads, d) = ((m.kv_heads / r) as u64, m.head_dim as u64);
             layout = layout.with(KvLayerClass {
-                name: "draft_gqa_global",
-                ..KvLayerClass::gqa(m.global_layer_ids().len() as u64, (m.kv_heads / r) as u64, m.head_dim as u64, BF16)
+                name: "draft_gqa_global_int8",
+                layers: m.global_layer_ids().len() as u64,
+                planes: vec![
+                    KvPlane::per_token("k", heads * d, 1),
+                    KvPlane::per_token("k_exp", heads, 1),
+                    KvPlane::per_token("v", heads * d, 1),
+                    KvPlane::per_token("v_exp", heads, 1),
+                ],
             });
         }
         layout
@@ -259,11 +315,12 @@ impl MemoryModel for Inkling2Memory<'_> {
         ACTIVATION_RESERVE
     }
 
+    /// The drafter's rings, `f_rnn` and one proposal's scratch ([`draft_slot_bytes`]; validated by [`memory_profile`]).
     fn drafter_state_bytes_per_slot(&self) -> u64 {
         if !self.opts.mtp {
             return 0;
         }
-        draft_ring_bytes(self.cfg, self.tp) + self.cfg.mtp.target_layer_ids.len() as u64 * self.cfg.hidden as u64 * BF16
+        draft_slot_bytes(self.tp, self.opts.max_context).unwrap_or(u64::MAX)
     }
 
     fn vision(&self) -> Option<VisionMemory> {
@@ -293,6 +350,16 @@ pub fn memory_profile(cfg: &Inkling2Config, tp: Tp, opts: &MemoryOptions) -> Res
         return Err(MemoryError::Inconsistent(format!("inkling2: rank {} of a {}-rank group", tp.rank, tp.ranks)));
     }
     step_items(cfg, tp, opts)?;
+    if opts.mtp {
+        draft_slot_bytes(tp, opts.max_context)?;
+        // the kernels' page is the one the layout prices
+        let (kernel, layout) = (draft_page_bytes(tp)?, draft_plane_layout_bytes(cfg, tp));
+        if kernel != layout {
+            return Err(MemoryError::Inconsistent(format!(
+                "inkling2: the drafter's layer-2 page is {kernel} bytes, the layout prices {layout}"
+            )));
+        }
+    }
     let shape = StepShape {
         page_tokens: PAGE_TOKENS,
         window_rows: opts.window_rows as u64,
@@ -301,9 +368,17 @@ pub fn memory_profile(cfg: &Inkling2Config, tp: Tp, opts: &MemoryOptions) -> Res
     MemoryProfile::new(&Inkling2Memory { cfg, tp, opts: *opts }, shape)
 }
 
-/// The bytes the plan holds for `slots` slots' state, a window's records and the step buffers: what `model::Bufs` must hold.
+/// Bytes of one page of the drafter's layer 2 as the KV layout prices it (`(K + V) x KV heads x (head_dim + 1)` x 256 tokens).
+fn draft_plane_layout_bytes(cfg: &Inkling2Config, tp: Tp) -> u64 {
+    let m = &cfg.mtp;
+    m.global_layer_ids().len() as u64 * 2 * PAGE_TOKENS * (m.kv_heads / tp.ranks) as u64 * (m.head_dim as u64 + 1)
+}
+
+/// The bytes the plan holds for `slots` slots' state (the drafter's too), a window's records and the step buffers: what `model::Bufs`
+/// and the drafter (less its layer-2 plane, which is the pool's) must hold.
 pub fn planned_buffer_bytes(cfg: &Inkling2Config, tp: Tp, opts: &MemoryOptions, slots: usize) -> Result<u64, MemoryError> {
-    Ok(slots as u64 * sum(&slot_items(cfg, tp, opts))
+    let draft = if opts.mtp { draft_slot_bytes(tp, opts.max_context)? } else { 0 };
+    Ok(slots as u64 * (sum(&slot_items(cfg, tp, opts)) + draft)
         + opts.window_rows as u64 * sum(&window_record_items(cfg, tp))
         + sum(&step_items(cfg, tp, opts)?))
 }
@@ -335,9 +410,11 @@ mod tests {
         // a page is exactly the kernels' int8 page of every global layer, K and V
         assert_eq!(kv8_page_bytes_per_layer(&c, Tp::LEADER_OF_FOUR), kv8_page_bytes_tp4());
         assert_eq!(p.kv_page_bytes(), 8 * kv8_page_bytes_tp4());
-        // the drafter's layer, when it drafts, is bf16: 1 KiB a token on top
+        // the drafter's layer 2, when it drafts, rides on the same pages in the same int8 form: 516 B a token more, the kernels' page
         let d = memory_profile(&c, Tp::LEADER_OF_FOUR, &opts(true)).unwrap();
-        assert_eq!(d.kv_bytes_per_token(), 8 * 516 + 1024);
+        assert_eq!(d.kv_bytes_per_token(), 9 * 516);
+        assert_eq!(draft_page_bytes(Tp::LEADER_OF_FOUR).unwrap(), 256 * 516);
+        assert_eq!(d.kv_page_bytes(), 8 * kv8_page_bytes_tp4() + 256 * 516);
         // the whole cluster: 4 x the rank's
         let one = memory_profile(&c, Tp { rank: 0, ranks: 1 }, &opts(false)).unwrap();
         assert_eq!(one.kv_bytes_per_token(), 4 * 8 * 516);
@@ -395,6 +472,56 @@ mod tests {
         let items = step_items(&c, tp, &o).unwrap();
         let stage = items.iter().find(|x| x.0 == "oneshot_staging").unwrap().1;
         assert_eq!(stage, 3 * 4096 * 4608 * 4);
+    }
+
+    #[test]
+    fn the_drafter_is_priced_as_it_allocates() {
+        let c = cfg();
+        let tp = Tp::LEADER_OF_FOUR;
+        let (o, off) = (opts(true), opts(false));
+        let p = memory_profile(&c, tp, &o).unwrap();
+        let base = memory_profile(&c, tp, &off).unwrap();
+        let geo = draft_geo(tp).unwrap();
+        // per slot: the rings and f_rnn, and one proposal's scratch at the full context
+        assert_eq!(
+            p.drafter_state_bytes_per_slot(),
+            DraftKv::slot_bytes(geo) + dspark::scratch_bytes_per_req(geo, LANE as usize)
+        );
+        assert_eq!(DraftKv::slot_bytes(geo), draft_ring_bytes(&c, tp) + 4608 * 2);
+        assert_eq!(p.state_bytes_per_slot(), base.state_bytes_per_slot() + p.drafter_state_bytes_per_slot());
+        // the step: the taps of the widest step and the shared scratch
+        let step = step_items(&c, tp, &o).unwrap();
+        let get = |n: &str| step.iter().find(|x| x.0 == n).unwrap().1;
+        assert_eq!(get("draft_taps"), 4096 * 8 * 4608 * 2);
+        assert_eq!(get("draft_scratch"), dspark::scratch_fixed_bytes(geo));
+        // what the drafter allocates for 4 slots and a pool of `pages` is the plan's per-slot, shared and per-page figures
+        let pages = 16_388;
+        let d = dspark::DrafterOptions { slots: 4, pages, max_reqs: 4, max_context: LANE as usize, plane: DRAFT_PLANE };
+        assert_eq!(
+            dspark::planned_bytes(geo, &d),
+            4 * p.drafter_state_bytes_per_slot() + get("draft_scratch") + pages as u64 * draft_page_bytes(tp).unwrap()
+        );
+        // and the rank's listed buffers are the target's plus the drafter's less its plane
+        assert_eq!(
+            planned_buffer_bytes(&c, tp, &o, 4).unwrap(),
+            planned_buffer_bytes(&c, tp, &off, 4).unwrap() + dspark::planned_bytes(geo, &d)
+                - pages as u64 * draft_page_bytes(tp).unwrap()
+                + get("draft_taps")
+        );
+    }
+
+    #[test]
+    fn a_snapshot_is_a_slots_rings_conv_state_and_drafter_state() {
+        let c = cfg();
+        let tp = Tp::LEADER_OF_FOUR;
+        let geo = draft_geo(tp).unwrap();
+        assert_eq!(snapshot_bytes(&c, tp, false).unwrap(), local_ring_bytes(&c, tp) + conv_state_bytes(&c, tp));
+        assert_eq!(
+            snapshot_bytes(&c, tp, true).unwrap(),
+            local_ring_bytes(&c, tp) + conv_state_bytes(&c, tp) + DraftKv::slot_bytes(geo)
+        );
+        // about 49 MiB a snapshot slot at TP4
+        assert_eq!(format!("{:.1}", snapshot_bytes(&c, tp, true).unwrap() as f64 / 1048576.0), "47.0");
     }
 
     #[test]

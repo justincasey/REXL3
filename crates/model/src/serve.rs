@@ -686,11 +686,12 @@ pub fn draft_dir_for(spec: SpecMode, dir: Option<PathBuf>) -> Option<PathBuf> {
     dir
 }
 
-/// `--spec mtp` and `--spec copy` name a drafter; a family that does not offer it refuses by name instead of serving with another one (`auto` and
-/// `none` mean whatever the family has, or nothing, and are always allowed).
+/// `--spec mtp`, `--spec dspark` and `--spec copy` name a drafter; a family that does not offer it refuses by name instead of serving with
+/// another one (`auto` and `none` mean whatever the family has, or nothing, and are always allowed).
 fn refuse_unoffered_drafter(plan: &crate::family::FamilyPlan, o: &ServeOptions) -> Result<(), ModelError> {
     let asked = match o.spec {
         SpecMode::Mtp => "mtp",
+        SpecMode::Dspark => "dspark",
         SpecMode::Copy => "copy",
         SpecMode::Auto | SpecMode::None => return Ok(()),
     };
