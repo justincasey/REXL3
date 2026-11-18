@@ -11,10 +11,12 @@
 //! | [`conv`] | `csrc/inkling2_conv.cu` | `inkling2_short_conv` |
 //! | [`vocab`] | `csrc/inkling2_vocab.cu` (+ [`linear`] mode `F32Softcap`) | `logit_softcap_vocab_tp` |
 //! | [`vision`] | `csrc/inkling2_vision.cu` (+ [`linear`]) | `vision_inkling2` |
+//! | [`dspark`] | `csrc/inkling2_dspark.cu` (+ [`linear`], [`vocab`]) | `dspark_inkling2` (the drafter of one rank) |
 //!
 //! [`reference`] holds the float64 CPU references of every op (the oracle's formulas, the Python reference oracle) the tests compare with.
 
 pub mod conv;
+pub mod dspark;
 pub mod linear;
 pub mod mix;
 pub mod moe;
