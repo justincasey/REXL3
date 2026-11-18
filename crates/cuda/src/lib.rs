@@ -80,6 +80,8 @@ pub mod glm_vision;
 pub mod glue;
 pub mod graph;
 pub mod hcx;
+pub mod inkling2_attn;
+pub mod inkling2_attn_ref;
 pub mod kda;
 pub mod ling_fmoe;
 pub mod ling_kda_fused;

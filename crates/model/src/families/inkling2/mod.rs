@@ -8,10 +8,14 @@
 //! that commit:
 //!
 //! * `inkling2_attn_res_mix`: the block attention residual's softmax mix over completed blocks with the fused RMSNorm (3.2);
-//! * `inkling2_short_conv`: the width-4 static and dynamic short convolutions with their per-slot history and window records (3.4);
-//! * `inkling2_attn_prologue`: q/k/r l2 clips, the value norm, log-scaling and the relative-logit bias (3.5-3.10);
-//! * `inkling2_window_sink_attention`: GQA 6 at head dim 128 over a paged (global) or ring (local) KV with the relative bias,
-//!   the input-conditioned sink and the output gate (3.11);
+//! * `inkling2_short_conv`: the width-4 static short convolutions of the attention and MoE outputs (`attn_sconv`, `mlp_sconv`)
+//!   with their per-slot history and window records (3.4);
+//! * `inkling2_attn_prologue` (built: `gb_cuda::inkling2_attn::prologue`): the K/V short convolutions (static on local layers,
+//!   input-conditioned on global ones) over their per-slot conv state, with the raw window records `conv_commit` advances it from
+//!   (3.4); the k l2 clip, the value norm, the q and r l2 clips, log-scaling and the relative-logit bias table (3.5-3.10); the
+//!   int8 KV write of global layers;
+//! * `inkling2_window_sink_attention` (built: `gb_cuda::inkling2_attn::{attention, ring_write}`): GQA 6 at head dim 128 over int8
+//!   pages (global) or a bf16 ring (local) with the relative bias, the input-conditioned sink and the output gate (3.11);
 //! * `bf16_linear_bf16_in`: dense bf16 projections taking bf16 activations (the hidden stream exceeds fp16's range);
 //! * `router_sigmoid_bias_f32`: the fp32 sigmoid router with selection bias and scaled renormalisation (3.13);
 //! * `moe_softcap_swiglu`: the softcapped expert activation in the EXL3 MoE epilogues (3.14; the mcg experts themselves run
@@ -163,8 +167,9 @@ mod tests {
         let v = plan.vision.clone().unwrap();
         assert_eq!((v.tower, v.patch_size, v.merge_size, v.out_hidden, v.image_token_id), (VISION_TOWER, 20, 2, 4608, 200_054));
         assert_eq!(plan.unbuilt_vision(), Some(VISION_TOWER));
-        // every family-specific component is named as missing, in order; the built `moe` is not
-        assert_eq!(plan.missing_components(), REQUIRED[1..].to_vec());
+        // every family-specific component not built yet is named as missing, in order; the built ones are not
+        let built = ["moe", "inkling2_attn_prologue", "inkling2_window_sink_attention"];
+        assert_eq!(plan.missing_components(), REQUIRED.iter().copied().filter(|c| !built.contains(c)).collect::<Vec<_>>());
         // the plan's memory model is rank 0 of four
         let p = plan.memory_profile(&MemoryOptions::serving_defaults()).unwrap();
         assert_eq!((p.family(), p.kv_bytes_per_token()), ("inkling2", 8 << 10));
@@ -175,10 +180,7 @@ mod tests {
             Err(e) => e.to_string(),
             Ok(_) => panic!("built an engine with components missing"),
         };
-        assert!(
-            e.contains("Inkling 2 engine") && e.contains("inkling2_window_sink_attention") && e.contains("dspark_inkling2"),
-            "{e}"
-        );
+        assert!(e.contains("Inkling 2 engine") && e.contains("inkling2_attn_res_mix") && e.contains("dspark_inkling2"), "{e}");
         let (_, plan) = Registry::global().probe(&dir).unwrap();
         let e = Inkling2Family.run_follower(plan, &BuildCtx { options: &o }).unwrap_err().to_string();
         assert!(e.contains("follower") && e.contains("inkling2_tp4"), "{e}");
