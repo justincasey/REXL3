@@ -95,6 +95,7 @@ pub fn plan_rank(fam: &FamilyPlan, cfg: &Inkling2Config, o: &ServeOptions, topo:
     let (cuda_free, _) = gb_cuda::rt::mem_info()?;
     let host = MemInfo::read();
     let free = hostmem::planning_free(cuda_free as u64, host.as_ref()).saturating_sub(weight_bytes + tower);
+    eprintln!("{}", hostmem::memory_view_line(cuda_free as u64, host.as_ref(), o.floor_bytes));
     let cap = |slots: usize| o.kv_tokens.map_or(max_context as u64 * slots as u64, |t| t as u64);
     let reserve = |slots: usize| -> Result<u64, ModelError> {
         vision
@@ -135,6 +136,17 @@ pub fn plan_rank(fam: &FamilyPlan, cfg: &Inkling2Config, o: &ServeOptions, topo:
         )));
     }
     if o.prefix_cache == PrefixCacheOption::On && !p.cache.enabled() {
+        eprintln!(
+            "rexl3 event=inkling2_plan_refused kv_tokens={} kv_gib={:.2} free_after_gib={:.2} weights_gib={:.2} tower_gib={:.2} \
+             reserve_gib={:.2} spare_gib={:.3}",
+            p.kv_tokens,
+            gib(p.kv_blocks as u64 * p.block_bytes),
+            gib(free),
+            gib(weight_bytes),
+            gib(tower),
+            gib(p.engine_reserve_bytes),
+            gib(p.spare_bytes)
+        );
         return Err(ModelError::Config(format!(
             "inkling2: --prefix-cache on, and the plan leaves {:.2} GiB beside the KV pool: not enough for a cache (a snapshot slot is \
              {:.0} MiB); lower --max-model-len or --slots, lower the floor (REXL3_MEMORY_FLOOR_GIB) or start with --prefix-cache auto|off",
