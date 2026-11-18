@@ -1,0 +1,226 @@
+// gb-nvcc: --fmad=false
+// Inkling 2's plain BF16 linears with bf16 activations (the port spec §2 "Dense linears", the numerics notes U3): y [m, n] = x [m, k] @ w [n, k]^T,
+// x and w bf16, fp32 accumulate on the bf16 tensor cores (mma.m16n8k16 .bf16, exact products), one output rounding. REXL3's
+// gb_bf16_linear takes fp16 x and converts w to fp16; Inkling's activations (the unnormalised residual, logits) exceed fp16's range,
+// so this is the bf16-input variant. Used for q/k/v/r/gate/sink/wo, the router logits (fp32 out) and the unembed (fp32 out with the
+// final softcap and the vocabulary mask fused).
+//
+// ONE ARITHMETIC AT EVERY ROW COUNT. K is cut into S segments (S a function of k alone: seg_count). Per output element:
+//   seg_s = the mma chain over the segment's 32-wide k chunks in increasing k, from 0 (two m16n8k16 a chunk, see frag order);
+//   y     = seg_0, then y += seg_1, ..., y += seg_{S-1} (fp32 adds in segment order).
+// Two kernels compute that: the narrow one (m <= 64: decode, verify windows) runs one warp a segment and adds the warps' partials in
+// segment order; the wide one (prefill) runs every segment in turn in one warp from shared-memory tiles. A row of D of an mma depends on
+// that row of A and the B columns only (the REXL3 row-invariance contract), so a row's bits do not depend on the row count, its
+// neighbours, its position in the tile or which kernel ran: prefill rows == decode rows (tested).
+//
+// Fragment order of a 32-wide k chunk. Lane (g = lane / 4, t = lane % 4) loads one uint4 (8 bf16, k = kc + 8t .. kc + 8t + 7) of A row
+// g, of A row g + 8 and of each B row g of its n8 tiles. Chunk step 0 feeds words .x/.y (k + 0..3), step 1 words .z/.w (k + 4..7): the
+// mma's k slots (2t, 2t+1, 2t+8, 2t+9) hold the same actual k in A and in B, so the chunk is the dot product over its 32 k.
+
+#include <stdint.h>
+
+#include "common.cuh"
+
+namespace {
+
+typedef uint32_t u32;
+
+constexpr int KC = 32;          // k a chunk
+constexpr int NT_NARROW = 2;    // n8 tiles a warp, narrow kernel (16 columns a block)
+constexpr int BM = 128;         // wide kernel: rows a block (8 warps x 16)
+constexpr int NT_WIDE = 8;      // wide kernel: n8 tiles a warp (64 columns a block)
+constexpr int WARPS_WIDE = 8;
+
+enum Out : int { OUT_BF16 = 0, OUT_F32 = 1, OUT_F32_OF_BF16 = 2, OUT_F32_SOFTCAP = 3 };
+
+__device__ __forceinline__ void mma_bf16(float (&d)[4], u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// One 32-wide chunk: xa / xb the A words of rows g / g + 8, wb the B words of row g of the n8 tile.
+__device__ __forceinline__ void chunk_mma(float (&d)[4], const uint4& xa, const uint4& xb, const uint4& wb) {
+    mma_bf16(d, xa.x, xb.x, xa.y, xb.y, wb.x, wb.y);
+    mma_bf16(d, xa.z, xb.z, xa.w, xb.w, wb.z, wb.w);
+}
+
+__device__ __forceinline__ uint4 ld_row(const __nv_bfloat16* base, size_t ld, int row, int rows, int k) {
+    return row < rows ? __ldg(reinterpret_cast<const uint4*>(base + (size_t)row * ld + k)) : make_uint4(0u, 0u, 0u, 0u);
+}
+
+struct Epi {
+    void* y;
+    int ldy, m, n, mode;
+    float cap;       // OUT_F32_SOFTCAP: cap * tanh(z / cap)
+    int col_base;    // global index of column 0 (vocabulary shard offset)
+    int valid;       // OUT_F32_SOFTCAP: global columns >= valid are -inf
+};
+
+__device__ __forceinline__ void store2(const Epi& e, int row, int col, float v0, float v1) {
+    if (row >= e.m || col >= e.n) return;
+    const bool two = col + 1 < e.n;
+    switch (e.mode) {
+        case OUT_BF16: {
+            __nv_bfloat16* y = static_cast<__nv_bfloat16*>(e.y) + (size_t)row * e.ldy + col;
+            y[0] = __float2bfloat16_rn(v0);
+            if (two) y[1] = __float2bfloat16_rn(v1);
+            break;
+        }
+        case OUT_F32: {
+            float* y = static_cast<float*>(e.y) + (size_t)row * e.ldy + col;
+            y[0] = v0;
+            if (two) y[1] = v1;
+            break;
+        }
+        case OUT_F32_OF_BF16: {
+            float* y = static_cast<float*>(e.y) + (size_t)row * e.ldy + col;
+            y[0] = __bfloat162float(__float2bfloat16_rn(v0));
+            if (two) y[1] = __bfloat162float(__float2bfloat16_rn(v1));
+            break;
+        }
+        default: {
+            float* y = static_cast<float*>(e.y) + (size_t)row * e.ldy + col;
+            const float ninf = __int_as_float(0xff800000);
+            y[0] = e.col_base + col < e.valid ? e.cap * tanhf(v0 / e.cap) : ninf;
+            if (two) y[1] = e.col_base + col + 1 < e.valid ? e.cap * tanhf(v1 / e.cap) : ninf;
+            break;
+        }
+    }
+}
+
+// Narrow: block (n group of NT_NARROW n8 tiles, m16 tile), warp w = segment w. Partials summed in segment order by the finishing threads.
+__global__ void __launch_bounds__(256) lin_narrow_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* __restrict__ w,
+                                                         int k, int seg, Epi e) {
+    __shared__ float part[8][NT_NARROW][32][4];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int m0 = blockIdx.y * 16, n0 = blockIdx.x * NT_NARROW * 8;
+    const int S = blockDim.x >> 5;
+    float acc[NT_NARROW][4];
+#pragma unroll
+    for (int i = 0; i < NT_NARROW; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+    const int k0 = warp * seg, k1 = k0 + seg;
+#pragma unroll 2
+    for (int kc = k0; kc < k1; kc += KC) {
+        const int kk = kc + 8 * t;
+        const uint4 xa = ld_row(x, ldx, m0 + g, e.m, kk), xb = ld_row(x, ldx, m0 + g + 8, e.m, kk);
+        uint4 wb[NT_NARROW];
+#pragma unroll
+        for (int i = 0; i < NT_NARROW; ++i) wb[i] = ld_row(w, k, n0 + i * 8 + g, e.n, kk);
+#pragma unroll
+        for (int i = 0; i < NT_NARROW; ++i) chunk_mma(acc[i], xa, xb, wb[i]);
+    }
+#pragma unroll
+    for (int i = 0; i < NT_NARROW; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) part[warp][i][lane][j] = acc[i][j];
+    __syncthreads();
+    // finish: thread -> (tile i, lane l, row half h); the fragment's (row, column pair) of that slot
+    for (int idx = threadIdx.x; idx < NT_NARROW * 32 * 2; idx += blockDim.x) {
+        const int h = idx & 1, l = (idx >> 1) & 31, i = idx >> 6;
+        float v0 = part[0][i][l][2 * h], v1 = part[0][i][l][2 * h + 1];
+        for (int s = 1; s < S; ++s) {
+            v0 += part[s][i][l][2 * h];
+            v1 += part[s][i][l][2 * h + 1];
+        }
+        store2(e, m0 + (l >> 2) + 8 * h, n0 + i * 8 + 2 * (l & 3), v0, v1);
+    }
+}
+
+// Wide: block (64 columns, 128 rows), 8 warps, warp w = rows 16w..16w+15 of the block, all 8 n8 tiles. Each 32-wide chunk of A (128 rows)
+// and B (64 rows) is staged in shared memory (the next chunk's global loads are in flight while this one is consumed).
+__global__ void __launch_bounds__(256) lin_wide_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* __restrict__ w,
+                                                       int k, int seg, Epi e) {
+    __shared__ __align__(16) uint4 sa[BM * 4];
+    __shared__ __align__(16) uint4 sb[NT_WIDE * 8 * 4];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * NT_WIDE * 8;
+    const int tid = threadIdx.x;
+    // the staging map: A uint4 tid and tid + 256 (row = idx / 4, chunk word = idx % 4), B uint4 tid
+    const int ar0 = tid >> 2, ar1 = (tid + 256) >> 2, ac = tid & 3;
+    float tot[NT_WIDE][4], acc[NT_WIDE][4];
+    const int S = k / seg;
+    uint4 pa0, pa1, pb;
+    auto fetch = [&](int kc) {
+        pa0 = ld_row(x, ldx, m0 + ar0, e.m, kc + 8 * ac);
+        pa1 = ld_row(x, ldx, m0 + ar1, e.m, kc + 8 * ac);
+        pb = ld_row(w, k, n0 + ar0, e.n, kc + 8 * ac);
+    };
+    fetch(0);
+    for (int s = 0; s < S; ++s) {
+#pragma unroll
+        for (int i = 0; i < NT_WIDE; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+        const int k0 = s * seg, k1 = k0 + seg;
+        for (int kc = k0; kc < k1; kc += KC) {
+            __syncthreads();                      // the previous chunk's reads are done
+            sa[tid] = pa0;
+            sa[tid + 256] = pa1;
+            sb[tid] = pb;
+            __syncthreads();
+            if (kc + KC < k) fetch(kc + KC);
+            const int r = warp * 16 + g;
+            const uint4 xa = sa[r * 4 + t], xb = sa[(r + 8) * 4 + t];
+#pragma unroll
+            for (int i = 0; i < NT_WIDE; ++i) chunk_mma(acc[i], xa, xb, sb[(i * 8 + g) * 4 + t]);
+        }
+        if (s == 0) {
+#pragma unroll
+            for (int i = 0; i < NT_WIDE; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) tot[i][j] = acc[i][j];
+        } else {
+#pragma unroll
+            for (int i = 0; i < NT_WIDE; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) tot[i][j] += acc[i][j];
+        }
+    }
+    const int r = m0 + warp * 16 + g;
+#pragma unroll
+    for (int i = 0; i < NT_WIDE; ++i) {
+        const int col = n0 + i * 8 + 2 * t;
+        store2(e, r, col, tot[i][0], tot[i][1]);
+        store2(e, r + 8, col, tot[i][2], tot[i][3]);
+    }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------
+// C ABI
+
+// Segments of a K (the shape's alone, never the row count's): the most of 8 / 4 / 2 that divides K into whole 32-wide chunks of at least
+// 512, else 1. K must be a positive multiple of 32.
+GB_EXPORT int gb_inkling2_lin_segments(int k) {
+    if (k <= 0 || k % KC) return 0;
+    for (int s = 8; s >= 2; s /= 2)
+        if (k % (KC * s) == 0 && k / s >= 512) return s;
+    return 1;
+}
+
+// y = x @ w^T. x bf16 [m, ldx] (k used), w bf16 [n, k] row-major, y [m, ldy] per mode: 0 bf16, 1 f32, 2 f32 holding the bf16-rounded
+// value (a TP partial ready for the fp32 rank-order sum), 3 f32 = cap * tanh(z / cap), -inf where col_base + col >= valid (the unembed
+// tail). k % 32 == 0, ldx % 8 == 0, ldx >= k, ldy >= n, x and w 16-byte aligned. wide < 0: the default (wide from 65 rows); 0 / 1 force
+// the narrow / wide kernel (tests: both give the same bits).
+GB_EXPORT int gb_inkling2_lin(const void* x, int ldx, const void* w, void* y, int ldy, int m, int k, int n, int mode, float cap,
+                              int col_base, int valid, int wide, void* stream) {
+    const int S = gb_inkling2_lin_segments(k);
+    if (m < 0 || n <= 0 || S == 0 || ldx < k || ldx % 8 || ldy < n || mode < 0 || mode > 3 || (mode == 3 && !(cap > 0.f)) || !x || !w ||
+        !y || ((uintptr_t)x & 15) || ((uintptr_t)w & 15))
+        return (int)cudaErrorInvalidValue;
+    if (m == 0) return 0;
+    const Epi e{y, ldy, m, n, mode, cap, col_base, valid};
+    const int seg = k / S;
+    cudaStream_t st = gb_stream(stream);
+    const bool use_wide = wide < 0 ? m > 64 : wide != 0;
+    if (!use_wide) {
+        const dim3 grid((unsigned)((n + NT_NARROW * 8 - 1) / (NT_NARROW * 8)), (unsigned)((m + 15) / 16));
+        lin_narrow_kernel<<<grid, 32 * S, 0, st>>>(static_cast<const __nv_bfloat16*>(x), ldx, static_cast<const __nv_bfloat16*>(w), k, seg,
+                                                   e);
+    } else {
+        const dim3 grid((unsigned)((n + NT_WIDE * 8 - 1) / (NT_WIDE * 8)), (unsigned)((m + BM - 1) / BM));
+        lin_wide_kernel<<<grid, 32 * WARPS_WIDE, 0, st>>>(static_cast<const __nv_bfloat16*>(x), ldx, static_cast<const __nv_bfloat16*>(w),
+                                                          k, seg, e);
+    }
+    return GB_CHECK_LAUNCH();
+}

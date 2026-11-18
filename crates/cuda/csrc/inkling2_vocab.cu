@@ -1,0 +1,160 @@
+// gb-nvcc: --fmad=false
+// Inkling 2's vocabulary-parallel top-k / argmax (the numerics notes U14, the port spec §3.15). Each rank holds a 50,256-column shard of the fp32
+// soft-capped logits (gb_inkling2_lin mode 3: padding columns >= 200,058 are already -inf). The order is total: a value is better when it
+// is larger, equal values go to the LOWER global index, and NaN counts as -inf. Greedy is k = 1.
+//
+//   local:  the shard's best k (value, global index) a row, in that order, written as f32 pairs into this rank's block of an exchange
+//           buffer [ranks, rows, k, 2] (the index as an f32, exact below 2^24); the other ranks' blocks get -0.0 (fill), so the buffer
+//           summed over the ranks in fp32 (the family's one-shot all-reduce) is the gather, bit for bit (x + -0.0 == x)
+//   merge:  the global best k from the gathered buffer: a k-way merge of the ranks' sorted lists under the same order
+//
+// Equal to the first-max argmax over the whole unpadded vocabulary for k = 1, on any shard split (tested).
+
+#include <stdint.h>
+
+#include "common.cuh"
+
+namespace {
+
+constexpr int kThreads = 1024;
+constexpr int kMaxK = 64;
+constexpr int kMaxRanks = 16;
+
+__device__ __forceinline__ bool better(float av, int ai, float bv, int bi) { return av > bv || (av == bv && ai < bi); }
+
+__device__ __forceinline__ float clean(float v) { return v != v ? __int_as_float(0xff800000) : v; }
+
+// Block (row): k rounds; round r finds the best element strictly after the previous pick in the total order.
+__global__ void __launch_bounds__(kThreads) local_kernel(const float* __restrict__ logits, int ld, int n, int base, int valid, int k,
+                                                         int rank, int ranks, int rows, float* __restrict__ exch) {
+    __shared__ float sv[kThreads / 32];
+    __shared__ int si[kThreads / 32];
+    const int row = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float ninf = __int_as_float(0xff800000);
+    const float* l = logits + (size_t)row * ld;
+    float pv = __int_as_float(0x7f800000);   // previous pick: +inf, index -1 (everything is after it)
+    int pi = -1;
+    float* outp = exch + (((size_t)rank * rows + row) * k) * 2;
+    for (int r = 0; r < k; ++r) {
+        float bv = ninf;
+        int bi = 0x7fffffff;
+        for (int c = threadIdx.x; c < n; c += kThreads) {
+            const int g = base + c;
+            if (g >= valid) break;
+            const float v = clean(l[c]);
+            if (better(pv, pi, v, g) && better(v, g, bv, bi)) {
+                bv = v;
+                bi = g;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            sv[warp] = bv;
+            si[warp] = bi;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            bv = sv[lane];
+            bi = si[lane];
+#pragma unroll
+            for (int o = 16; o >= 1; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (better(ov, oi, bv, bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                sv[0] = bv;
+                si[0] = bi;
+            }
+        }
+        __syncthreads();
+        // no candidate left keeps the sentinel (-inf, INT_MAX): nothing is after it, so the later rounds find none either
+        pv = sv[0];
+        pi = si[0];
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            // fewer than k candidates: a -inf entry with index -1 (merged after every real one)
+            const bool none = pi == 0x7fffffff;
+            outp[2 * r] = none ? ninf : pv;
+            outp[2 * r + 1] = none ? -1.0f : (float)pi;
+        }
+    }
+}
+
+__global__ void fill_kernel(float* __restrict__ exch, int rank, int ranks, size_t per_rank) {
+    const float nz = __int_as_float(0x80000000);
+    const size_t total = (size_t)ranks * per_rank;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x)
+        if (i / per_rank != (size_t)rank) exch[i] = nz;
+}
+
+// One thread a row: merge the ranks' sorted lists.
+__global__ void merge_kernel(const float* __restrict__ exch, int ranks, int rows, int k, float* __restrict__ vals, int* __restrict__ idx) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    int at[kMaxRanks];
+    for (int r = 0; r < ranks; ++r) at[r] = 0;
+    for (int j = 0; j < k; ++j) {
+        int br = -1;
+        float bv = 0.f;
+        int bi = -1;
+        for (int r = 0; r < ranks; ++r) {
+            if (at[r] >= k) continue;
+            const float* p = exch + (((size_t)r * rows + row) * k + at[r]) * 2;
+            const float v = clean(p[0]);
+            const int i = p[1] < 0.f ? 0x7fffffff : (int)p[1];
+            if (br < 0 || better(v, i, bv, bi)) {
+                br = r;
+                bv = v;
+                bi = i;
+            }
+        }
+        at[br] += 1;
+        vals[(size_t)row * k + j] = bi == 0x7fffffff ? __int_as_float(0xff800000) : bv;
+        idx[(size_t)row * k + j] = bi == 0x7fffffff ? -1 : bi;
+    }
+}
+
+}  // namespace
+
+// This rank's best k a row of logits [rows, ld] f32 (n shard columns, column c = global index base + c, global indices >= valid ignored)
+// into exch [ranks, rows, k, 2] f32 at block `rank` (value, index as f32; -inf / -1 past the candidates); fill != 0 also writes -0.0
+// into every other rank's block (the disjoint-support gather by fp32 sum). k <= 64, ranks <= 16.
+GB_EXPORT int gb_inkling2_vocab_topk_local(const void* logits, int ld, int n, int base, int valid, int k, int rank, int ranks, int rows,
+                                           int fill, void* exch, void* stream) {
+    if (rows < 0 || n <= 0 || ld < n || base < 0 || k < 1 || k > kMaxK || ranks < 1 || ranks > kMaxRanks || rank < 0 || rank >= ranks ||
+        !logits || !exch)
+        return (int)cudaErrorInvalidValue;
+    if (rows == 0) return 0;
+    cudaStream_t st = gb_stream(stream);
+    if (fill && ranks > 1) {
+        const size_t per = (size_t)rows * k * 2;
+        fill_kernel<<<(unsigned)((ranks * per + 255) / 256 < 1024 ? (ranks * per + 255) / 256 : 1024), 256, 0, st>>>(
+            static_cast<float*>(exch), rank, ranks, per);
+        if (cudaGetLastError() != cudaSuccess) return (int)cudaErrorLaunchFailure;
+    }
+    local_kernel<<<(unsigned)rows, kThreads, 0, st>>>(static_cast<const float*>(logits), ld, n, base, valid, k, rank, ranks, rows,
+                                                      static_cast<float*>(exch));
+    return GB_CHECK_LAUNCH();
+}
+
+// vals [rows, k] f32 and idx [rows, k] i32 (global token ids, best first; -1 / -inf past the candidates) from the gathered exch
+// [ranks, rows, k, 2].
+GB_EXPORT int gb_inkling2_vocab_topk_merge(const void* exch, int ranks, int rows, int k, void* vals, void* idx, void* stream) {
+    if (rows < 0 || k < 1 || k > kMaxK || ranks < 1 || ranks > kMaxRanks || !exch || !vals || !idx) return (int)cudaErrorInvalidValue;
+    if (rows == 0) return 0;
+    merge_kernel<<<(unsigned)((rows + 127) / 128), 128, 0, gb_stream(stream)>>>(static_cast<const float*>(exch), ranks, rows, k,
+                                                                               static_cast<float*>(vals), static_cast<int*>(idx));
+    return GB_CHECK_LAUNCH();
+}
