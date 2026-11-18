@@ -143,7 +143,7 @@ impl FamilyCall for I2Call {
     fn encode(&self, e: &mut Enc) {
         match self {
             I2Call::Propose { reqs } => {
-                e.u32(reqs.len() as u32);
+                e.u64(reqs.len() as u64);
                 for &(s, a) in reqs {
                     e.u32(s);
                     e.u32(a);
@@ -152,7 +152,7 @@ impl FamilyCall for I2Call {
             I2Call::PrefillImage { batch, want, splices } => {
                 lockstep::enc_batch(e, batch);
                 e.opt_u32(*want);
-                e.u32(splices.len() as u32);
+                e.u64(splices.len() as u64);
                 for s in splices {
                     e.u32(s.dst);
                     e.u32(s.n);
@@ -633,5 +633,53 @@ pub fn follow(plan: crate::family::FamilyPlan, ctx: &crate::family::BuildCtx<'_>
             Ok(())
         }
         FollowerExit::LeaderLost(why) => Err(ModelError::StateLost(format!("rank 0 was lost: {why}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gb_engine::RowRequest;
+
+    fn round_trip(c: I2Call) {
+        let mut e = Enc::new();
+        c.encode(&mut e);
+        let mut d = Dec::new(&e.0);
+        let back = I2Call::decode(c.kind(), &mut d).unwrap().expect("a kind of this family");
+        d.done("the call").unwrap();
+        assert_eq!(back, c);
+        assert!(c.kind() >= 32 && !lockstep::CORE_KINDS.contains(&c.kind()), "{}", c.name());
+    }
+
+    #[test]
+    fn every_family_call_round_trips_the_wire() {
+        let batch = RowBatch::from_requests(&[RowRequest { slot: 2, tokens: vec![5, 200_054, 200_054, 7], first_position: 40 }]);
+        round_trip(I2Call::Propose { reqs: vec![(0, 11), (3, 200_000)] });
+        round_trip(I2Call::Propose { reqs: vec![] });
+        for want in [None, Some(3)] {
+            round_trip(I2Call::PrefillImage {
+                batch: batch.clone(),
+                want,
+                splices: vec![SpliceWire { dst: 1, n: 2, data: vec![7; 2 * OUT_HIDDEN * 2] }],
+            });
+        }
+        round_trip(I2Call::EnableSnapshots { slots: 16 });
+        round_trip(I2Call::Snapshot { slot: 1, len: 70_001 });
+        round_trip(I2Call::Restore { slot: 3, snap: 1, len: 513, pages: vec![9, 4, 77] });
+        round_trip(I2Call::Release { snap: 1, pages: vec![9, 4, 77] });
+        // a kind that is not the family's is not decoded
+        assert_eq!(I2Call::decode(31, &mut Dec::new(&[])).unwrap(), None);
+    }
+
+    #[test]
+    fn a_splice_comes_back_as_the_rows_rank_0_sent() {
+        let rows: Vec<u16> = (0..2 * OUT_HIDDEN).map(|i| i as u16).collect();
+        let feats = Arc::new(Inkling2ImageFeatures::from_rows(rows.clone(), (1, 2), 9).unwrap());
+        let s = Inkling2Splice { feats, src: 0, dst: 5, n: 2 };
+        let w = SpliceWire::of(&s);
+        let back = w.splice().unwrap();
+        assert_eq!((back.dst, back.n, back.rows()), (5, 2, rows.as_slice()));
+        let bad = SpliceWire { data: vec![0; 3], ..w };
+        assert!(bad.splice().is_err());
     }
 }
