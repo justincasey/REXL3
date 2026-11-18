@@ -191,9 +191,39 @@ fn snap_digest(len: usize, pages: &[u32], gens: &[u32], book: Option<SlotBook>) 
 /// recipe reads).
 pub const DUMP_ENV: &str = "REXL3_INKLING2_DUMP";
 
+/// With the dump on, `REXL3_INKLING2_DUMP_OPS=1` also writes rank 0's per-layer sub-op outputs of every prefill chunk, for the
+/// recipe's teacher-forced oracle comparison (the oracle's scripts): the attention core of rank 0's 12 heads, the attention
+/// output after `attn_sconv`, the MoE input, the router logits and the all-reduced MoE output.
+pub const DUMP_OPS_ENV: &str = "REXL3_INKLING2_DUMP_OPS";
+
 struct Dump {
     dir: PathBuf,
     chunk: usize,
+    ops: bool,
+}
+
+/// Rank 0's per-layer sub-op outputs of one prefill chunk (`[layers, rows, width]` each, little-endian bytes).
+#[derive(Default)]
+struct OpsDump {
+    /// bf16 `[rows, 1536]`: the attention core output of rank 0's query heads 0..12 (before `wo`).
+    core: Vec<u8>,
+    /// bf16 `[rows, hidden]`: `a = attn_sconv(allreduce(wo partials))`.
+    attn: Vec<u8>,
+    /// bf16 `[rows, hidden]`: the MoE input (mix + `mlp_norm`).
+    mlp_in: Vec<u8>,
+    /// f32 `[rows, experts]`: the router logits.
+    router_logits: Vec<u8>,
+    /// f32 `[rows, hidden]`: the all-reduced MoE output (the rank-order sum of the bf16 rank partials), before `mlp_sconv`.
+    moe: Vec<u8>,
+}
+
+/// Appends the first `bytes` of a device buffer to `into` (after the stream's work).
+fn grab_raw(st: &Stream, buf: &DevBuf, bytes: usize, into: &mut Vec<u8>) -> Result<(), ModelError> {
+    st.sync()?;
+    let at = into.len();
+    into.resize(at + bytes, 0);
+    buf.download_range(0, &mut into[at..])?;
+    Ok(())
 }
 
 /// The step's buffers ([`memory::step_items`], allocated by name and size).
@@ -456,12 +486,15 @@ impl Inkling2Rank {
                 rows * h * 4
             )));
         }
-        let dump = std::env::var_os(DUMP_ENV).map(|d| Dump { dir: PathBuf::from(d).join(format!("rank{}", tp.rank)), chunk: 0 });
+        let ops = std::env::var(DUMP_OPS_ENV).is_ok_and(|v| !v.is_empty() && v != "0");
+        let dump =
+            std::env::var_os(DUMP_ENV).map(|d| Dump { dir: PathBuf::from(d).join(format!("rank{}", tp.rank)), chunk: 0, ops });
         if let Some(dp) = &dump {
             std::fs::create_dir_all(&dp.dir).map_err(|e| ModelError::Config(format!("{DUMP_ENV}: {}: {e}", dp.dir.display())))?;
             eprintln!(
-                "rexl3 level=warn event=inkling2_dump dir={} (every prefill chunk is written out: oracle runs only)",
-                dp.dir.display()
+                "rexl3 level=warn event=inkling2_dump dir={} ops={} (every prefill chunk is written out: oracle runs only)",
+                dp.dir.display(),
+                dp.ops
             );
         }
         gb_cuda::rt::device_sync()?;
@@ -773,6 +806,8 @@ impl Inkling2Rank {
         let tap_ld = TAP_ROW * 2;
         let mut dump_hidden: Option<Vec<u16>> = self.dump.as_ref().filter(|_| !window && self.tp.rank == 0).map(|_| Vec::new());
         let mut dump_router: Option<(Vec<i32>, Vec<f32>)> = dump_hidden.as_ref().map(|_| (Vec::new(), Vec::new()));
+        let mut dump_ops: Option<OpsDump> =
+            dump_hidden.as_ref().filter(|_| self.dump.as_ref().is_some_and(|d| d.ops)).map(|_| OpsDump::default());
         let grab = |buf: &DevBuf, into: &mut Vec<u16>| -> Result<(), ModelError> {
             st.sync()?;
             let mut v = vec![0u16; n * h];
@@ -853,6 +888,9 @@ impl Inkling2Rank {
                 }
                 attn::attention(&proj, &self.rows, &kv, &mut self.ascr, None, &mut b.ao, qc, st)?;
             }
+            if let Some(o) = dump_ops.as_mut() {
+                grab_raw(st, &b.ao, n * qc * 2, &mut o.core)?;
+            }
             if let Some(r) = self.local_of[l] {
                 attn::ring_write(&self.rows, &self.ascr, &mut self.rings[r], st)?;
             }
@@ -875,6 +913,9 @@ impl Inkling2Rank {
             if !window {
                 conv::commit(&b.part, ConvIn::F32, h, &b.cdesc, &mut self.attn_state[l], nseg, h, st)?;
             }
+            if let Some(o) = dump_ops.as_mut() {
+                grab_raw(st, &b.aconv, n * h * 2, &mut o.attn)?;
+            }
             if first {
                 blk.push(p);
             }
@@ -886,6 +927,10 @@ impl Inkling2Rank {
                 mix(&srcs, addend, &lw.mlp_query, &[&lw.mlp_norm], &mut [&mut b.xm], n, h, h, h, st)?;
             }
             lw.router.route(&b.xm, n, &mut b.rlogits, &mut b.pick, &mut b.wts, None, st)?;
+            if let Some(o) = dump_ops.as_mut() {
+                grab_raw(st, &b.xm, n * h * 2, &mut o.mlp_in)?;
+                grab_raw(st, &b.rlogits, n * c.experts * 4, &mut o.router_logits)?;
+            }
             if let Some((idx, wt)) = dump_router.as_mut() {
                 st.sync()?;
                 let k = c.experts_per_tok;
@@ -922,6 +967,9 @@ impl Inkling2Rank {
                 )?;
             }
             self.comm.sum(&mut b.part, n * h, st)?;
+            if let Some(o) = dump_ops.as_mut() {
+                grab_raw(st, &b.part, n * h * 4, &mut o.moe)?;
+            }
             let pn = (0..b.res.len()).find(|i| *i != p && !blk.contains(i)).expect("a free residual buffer");
             {
                 let (pv, pout) = pair(&mut b.res, p, pn);
@@ -946,7 +994,7 @@ impl Inkling2Rank {
         if let (Some(hid), Some((idx, wt))) = (dump_hidden, dump_router) {
             let mut fin = Vec::new();
             grab(&b.xq, &mut fin)?;
-            self.write_rank0_dump(n, &hid, &fin, &idx, &wt)?;
+            self.write_rank0_dump(n, &hid, &fin, &idx, &wt, dump_ops.as_ref())?;
         }
         Ok(())
     }
@@ -1245,8 +1293,17 @@ impl Inkling2Rank {
         d.dir.join(format!("chunk{:05}.{ext}", d.chunk))
     }
 
-    /// Rank 0's per-layer partial blocks, the final norm output and the router picks of the chunk just run.
-    fn write_rank0_dump(&self, n: usize, hidden: &[u16], fin: &[u16], idx: &[i32], wt: &[f32]) -> Result<(), ModelError> {
+    /// Rank 0's per-layer partial blocks, the final norm output and the router picks of the chunk just run, and the sub-op outputs
+    /// when [`DUMP_OPS_ENV`] asked for them (device bytes as they are: little-endian on the Sparks).
+    fn write_rank0_dump(
+        &self,
+        n: usize,
+        hidden: &[u16],
+        fin: &[u16],
+        idx: &[i32],
+        wt: &[f32],
+        ops: Option<&OpsDump>,
+    ) -> Result<(), ModelError> {
         let le16 = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let io = |e: std::io::Error| ModelError::Config(format!("{DUMP_ENV}: {e}"));
         debug_assert_eq!(hidden.len(), (self.cfg.layers + 1) * n * self.cfg.hidden);
@@ -1256,6 +1313,19 @@ impl Inkling2Rank {
             .map_err(io)?;
         std::fs::write(self.dump_path("router_w.f32"), wt.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
             .map_err(io)?;
+        if let Some(o) = ops {
+            let (l, h) = (self.cfg.layers, self.cfg.hidden);
+            debug_assert_eq!(o.moe.len(), l * n * h * 4);
+            for (ext, bytes) in [
+                ("attn_core.bf16", &o.core),
+                ("attn.bf16", &o.attn),
+                ("mlp_in.bf16", &o.mlp_in),
+                ("router_logits.f32", &o.router_logits),
+                ("moe.f32", &o.moe),
+            ] {
+                std::fs::write(self.dump_path(ext), bytes).map_err(io)?;
+            }
+        }
         Ok(())
     }
 
