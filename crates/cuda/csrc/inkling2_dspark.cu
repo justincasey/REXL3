@@ -22,11 +22,21 @@
 //   markov_logits bias = bf16(dot + fold_b) (8 a lane in order, shfl_xor tree); x = bf16(base + bias);
 //                logit = bf16(float(30 * tanh(x / 30))) in double; -inf past the valid vocabulary
 //   fold         fold_W = bf16(float(U . W_out)), fold_b = bf16(float(U . b_out)): double, k ascending
+//
+// Layer 2's page plane (the global layer's context K/V at the target's page ids) is bf16 `[page][256][kvrow]`, or int8 (`plane8`):
+// a page is int8 values `[256][kvrow]` (K heads then V heads, the bf16 row's order), then one signed exponent byte per (position,
+// K|V head) `[256][2 nkv]` (K heads, then V heads): 256 x (kvrow + 2 nkv) bytes. The quantiser is nemotron_kv8.cuh's (the target's
+// int8 KV): over the head's 128 values of the bf16 K/V the bf16 plane would hold, e = kv8::exponent_i8(amax) (the smallest e with
+// amax / 2^e <= 127, clamped to [-24, 8]), q = kv8::quant_i8 (rint at 2^-e, nearest even, saturated to +-127). A position's bytes are
+// a function of its own row (per-position scale: chunking and rewrites give the same bytes). The attention dequantises in the tile
+// load as k = fp32(q) * 2^e (exact in fp32, and in bf16) and the rest is the bf16 path's arithmetic. The rings and the block's own
+// keys stay bf16.
 
 #include <math.h>
 #include <stdint.h>
 
 #include "common.cuh"
+#include "nemotron_kv8.cuh"
 
 namespace {
 
@@ -227,18 +237,40 @@ __device__ __forceinline__ long long kv_row_offset(bool local, int slot, int pos
     return ((long long)page * TILE + pos % TILE) * kvrow;
 }
 
+// int8 plane: bytes of a page, and the byte offset of a position's values / of its exponents.
+__device__ __forceinline__ long long page8_bytes(int nkv) { return (long long)TILE * (2 * nkv * D + 2 * nkv); }
+__device__ __forceinline__ long long page8_row(int page, int t, int nkv) { return page * page8_bytes(nkv) + (long long)t * 2 * nkv * D; }
+__device__ __forceinline__ long long page8_exp(int page, int t, int nkv) {
+    return page * page8_bytes(nkv) + (long long)TILE * 2 * nkv * D + (long long)t * 2 * nkv;
+}
+
 // Context K/V of committed rows: grid (rows, 2 nkv), 128 threads. kvr [rows][2 nkv*128] = ctx . [Wk_ctx; Wv_ctx]^T. K heads: norm with
-// k_norm_ctx + RoPE at the row's position; V heads as they are. Written to the local ring (`local`) or the page of the position.
+// k_norm_ctx + RoPE at the row's position; V heads as they are. Written to the local ring (`local`) or the page of the position (bf16,
+// or int8 when `plane8`: the head's bf16 values quantised at their power-of-two exponent).
 __global__ void __launch_bounds__(D) ctx_kv_kernel(const bf16* __restrict__ kvr, int nkv, const int* __restrict__ row_slot,
                                                    const int* __restrict__ row_pos, const bf16* __restrict__ k_norm, int local,
-                                                   bf16* __restrict__ dst, int ring_rows, const int* __restrict__ table, int max_blocks) {
+                                                   bf16* __restrict__ dst, int ring_rows, const int* __restrict__ table, int max_blocks,
+                                                   int plane8) {
     __shared__ double sh[D / 32 + 1];
     __shared__ float xs[D];
+    __shared__ float mx[D / 32];
     const int row = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
     const int kvrow = 2 * nkv * D;
     const bf16 x = kvr[(size_t)row * kvrow + (size_t)head * D + d];
     const int slot = row_slot[row], pos = row_pos[row];
     const bf16 y = head < nkv ? head_norm_rope(bf(x), bf(k_norm[d]), pos, sh, xs) : x;
+    if (!local && plane8) {
+        const float yf = bf(y);
+        const float m = warp_max_f(fabsf(yf));
+        if ((d & 31) == 0) mx[d >> 5] = m;
+        __syncthreads();
+        const int e = kv8::exponent_i8(fmaxf(fmaxf(mx[0], mx[1]), fmaxf(mx[2], mx[3])));
+        const int page = table[(size_t)slot * max_blocks + pos / TILE], t = pos % TILE;
+        uint8_t* p8 = reinterpret_cast<uint8_t*>(dst);
+        p8[page8_row(page, t, nkv) + (long long)head * D + d] = kv8::quant_i8(yf, e);
+        if (d == 0) p8[page8_exp(page, t, nkv) + head] = (uint8_t)(int8_t)e;
+        return;
+    }
     dst[kv_row_offset(local != 0, slot, pos, ring_rows, table, max_blocks, kvrow) + (size_t)head * D + d] = y;
 }
 
@@ -251,10 +283,11 @@ struct AttnArgs {
     const int* req_p;
     const bf16* ring;   // local: [slots][ring_rows][kvrow]
     int ring_rows;
-    const bf16* plane;  // global: [pages][256][kvrow]
+    const void* plane;  // global: bf16 [pages][256][kvrow], or the int8 page (plane8)
     const int* table;   // [slots][max_blocks]
     int max_blocks;
     int local;
+    int plane8;
     int nkv;
     int max_parts;
     float* part_ml;     // [B][max_parts][nq][8][2]
@@ -274,7 +307,7 @@ __device__ __forceinline__ void ctx_span(bool local, int p, int& lo, int& t0, in
     groups = (tiles + GROUP - 1) / GROUP;
 }
 
-constexpr int ATT_SMEM = (QV * D + QV * TILE + 3 * QV) * 4 + TILE * 8;
+constexpr int ATT_SMEM = (QV * D + QV * TILE + 3 * QV) * 4 + TILE * 8 + TILE * 8;
 
 // grid (max_parts, nkv, B), 256 threads. Partial `part` < groups: ctx tiles t0 + 16 part ..; part == groups: the block's 8 keys.
 __global__ void __launch_bounds__(ATT_THREADS) attn_part_kernel(AttnArgs a) {
@@ -284,7 +317,9 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_part_kernel(AttnArgs a) {
     float* sm = S + QV * TILE;                     // [48]
     float* sl = sm + QV;
     float* sc = sl + QV;
-    long long* koff = reinterpret_cast<long long*>(sc + QV);   // [256]
+    long long* koff = reinterpret_cast<long long*>(sc + QV);   // [256]: element offsets (bf16) or byte offsets (int8 plane)
+    float* ksc = reinterpret_cast<float*>(koff + TILE);       // [256]: int8 plane: the key's K / V scale 2^e
+    float* vsc = ksc + TILE;
     const int part = blockIdx.x, g = blockIdx.y, b = blockIdx.z, tid = threadIdx.x;
     const int p = a.req_p[b], slot = a.req_slot[b];
     const bool local = a.local != 0;
@@ -306,7 +341,9 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_part_kernel(AttnArgs a) {
 #pragma unroll
     for (int i = 0; i < PV_Q; ++i) acc[i] = 0.f;
     const bool blk = part == groups;
-    const bf16* base = blk ? a.kv_blk : (local ? a.ring : a.plane);
+    const bool q8 = !blk && !local && a.plane8 != 0;
+    const bf16* base = blk ? a.kv_blk : (local ? a.ring : static_cast<const bf16*>(a.plane));
+    const uint8_t* base8 = static_cast<const uint8_t*>(a.plane);
     const int tiles = blk ? 1 : min(GROUP, (p - 1) / TILE - t0 - part * GROUP + 1);
     const int kofs = g * D, vofs = (a.nkv + g) * D;
     __syncthreads();
@@ -321,22 +358,40 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_part_kernel(AttnArgs a) {
             nk = min(p, (t + 1) * TILE) - kstart;
         }
         if (tid < nk) {
-            koff[tid] = blk ? (long long)(b * BLK + tid) * kvrow
-                            : kv_row_offset(local, slot, kstart + tid, a.ring_rows, a.table, a.max_blocks, kvrow);
+            if (q8) {
+                const int key = kstart + tid;
+                const int page = a.table[(size_t)slot * a.max_blocks + key / TILE], t = key % TILE;
+                koff[tid] = page8_row(page, t, a.nkv);
+                const uint8_t* ex = base8 + page8_exp(page, t, a.nkv);
+                ksc[tid] = kv8::pow2((int)(int8_t)ex[g]);
+                vsc[tid] = kv8::pow2((int)(int8_t)ex[a.nkv + g]);
+            } else {
+                koff[tid] = blk ? (long long)(b * BLK + tid) * kvrow
+                                : kv_row_offset(local, slot, kstart + tid, a.ring_rows, a.table, a.max_blocks, kvrow);
+            }
         }
         __syncthreads();
         // scores: thread = key
         if (tid < nk) {
-            const bf16* kr = base + koff[tid] + kofs;
             float s[QV];
 #pragma unroll
             for (int q = 0; q < QV; ++q) s[q] = 0.f;
             for (int d8 = 0; d8 < D; d8 += 8) {
-                const uint4 u = *reinterpret_cast<const uint4*>(kr + d8);
-                const bf16* kb = reinterpret_cast<const bf16*>(&u);
+                float kf8[8];
+                if (q8) {
+                    const uint2 u = *reinterpret_cast<const uint2*>(base8 + koff[tid] + kofs + d8);
+                    const int8_t* kb = reinterpret_cast<const int8_t*>(&u);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) kf8[e] = __fmul_rn((float)kb[e], ksc[tid]);
+                } else {
+                    const uint4 u = *reinterpret_cast<const uint4*>(base + koff[tid] + kofs + d8);
+                    const bf16* kb = reinterpret_cast<const bf16*>(&u);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) kf8[e] = bf(kb[e]);
+                }
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    const float kf = bf(kb[e]);
+                    const float kf = kf8[e];
 #pragma unroll
                     for (int q = 0; q < QV; ++q) s[q] = __fmaf_rn(qs[q * D + d8 + e], kf, s[q]);
                 }
@@ -375,7 +430,7 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_part_kernel(AttnArgs a) {
 #pragma unroll
         for (int i = 0; i < PV_Q; ++i) acc[i] = __fmul_rn(acc[i], sc[half * PV_Q + i]);
         for (int j = 0; j < nk; ++j) {
-            const float v = bf(base[koff[j] + vofs + d]);
+            const float v = q8 ? __fmul_rn((float)(int8_t)base8[koff[j] + vofs + d], vsc[j]) : bf(base[koff[j] + vofs + d]);
 #pragma unroll
             for (int i = 0; i < PV_Q; ++i) acc[i] = __fmaf_rn(S[(half * PV_Q + i) * TILE + j], v, acc[i]);
         }
@@ -577,14 +632,14 @@ GB_EXPORT int gb_i2d_block_prep(const void* qkv, int ldq, int nq, int nkv, const
 }
 
 GB_EXPORT int gb_i2d_ctx_kv(const void* kvr, int nkv, int rows, const int* row_slot, const int* row_pos, const void* k_norm, int local,
-                            void* dst, int ring_rows, const int* table, int max_blocks, void* stream) {
+                            void* dst, int ring_rows, const int* table, int max_blocks, int plane8, void* stream) {
     if (rows < 0 || nkv < 1 || !kvr || !row_slot || !row_pos || !k_norm || !dst || (local && ring_rows < WINDOW) ||
         (!local && (!table || max_blocks < 1)))
         I2D_BAD();
     if (rows == 0) return 0;
     ctx_kv_kernel<<<dim3((unsigned)rows, (unsigned)(2 * nkv)), D, 0, gb_stream(stream)>>>(
         static_cast<const bf16*>(kvr), nkv, row_slot, row_pos, static_cast<const bf16*>(k_norm), local, static_cast<bf16*>(dst), ring_rows,
-        table, max_blocks);
+        table, max_blocks, plane8);
     return GB_CHECK_LAUNCH();
 }
 
@@ -598,8 +653,8 @@ GB_EXPORT int gb_i2d_attn_parts(int local, int p) {
 }
 
 GB_EXPORT int gb_i2d_attention(const void* q_hat, const void* kv_blk, const int* req_slot, const int* req_p, int reqs, const void* ring,
-                               int ring_rows, const void* plane, const int* table, int max_blocks, int local, int nkv, int max_parts,
-                               void* part_ml, void* part_o, void* out, void* stream) {
+                               int ring_rows, const void* plane, int plane8, const int* table, int max_blocks, int local, int nkv,
+                               int max_parts, void* part_ml, void* part_o, void* out, void* stream) {
     if (reqs < 0 || nkv < 1 || max_parts < 1 || !q_hat || !kv_blk || !req_slot || !req_p || !part_ml || !part_o || !out ||
         (local && (!ring || ring_rows < WINDOW + BLK)) || (!local && (!plane || !table || max_blocks < 1)))
         I2D_BAD();
@@ -611,7 +666,7 @@ GB_EXPORT int gb_i2d_attention(const void* q_hat, const void* kv_blk, const int*
         attr = true;
     }
     AttnArgs a{static_cast<const bf16*>(q_hat), static_cast<const bf16*>(kv_blk), req_slot, req_p, static_cast<const bf16*>(ring),
-               ring_rows, static_cast<const bf16*>(plane), table, max_blocks, local, nkv, max_parts, static_cast<float*>(part_ml),
+               ring_rows, plane, table, max_blocks, local, plane8, nkv, max_parts, static_cast<float*>(part_ml),
                static_cast<float*>(part_o), static_cast<bf16*>(out)};
     cudaStream_t st = gb_stream(stream);
     attn_part_kernel<<<dim3((unsigned)max_parts, (unsigned)nkv, (unsigned)reqs), ATT_THREADS, ATT_SMEM, st>>>(a);

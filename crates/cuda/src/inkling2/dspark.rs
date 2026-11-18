@@ -26,8 +26,25 @@
 //! * per slot: 4 rings (local layers) of [`RING_ROWS`] positions `x kv_row` bf16 (`kv_row` = K then V of the rank's KV heads,
 //!   position `t` at row `t mod 1032`), and `f_rnn` bf16 `[4608]`: [`DraftKv::slot_bytes`];
 //! * per page of the target's paged KV (256 tokens): layer 2's K/V, [`DraftKv::page_bytes`], at the page ids of the target's
-//!   [`BlockTable`] (the drafter's plane rides on the target's page pool);
+//!   [`BlockTable`] (the drafter's plane rides on the target's page pool). [`PlaneFmt`]: bf16 `[256][kv_row]` (1 KiB a token at
+//!   TP4), or int8 `[256][kv_row]` values then `[256][2 nkv]` signed exponents (K heads, then V heads; 516 B a token at TP4): the
+//!   target's int8 KV quantiser (`nemotron_kv8.cuh`: per (position, KV head, K|V) the smallest power of two `2^e` with
+//!   `amax / 2^e <= 127`, `e` in [-24, 8], values `rint(x / 2^e)` nearest-even saturated to ±127) applied to the bf16 values the bf16
+//!   plane would hold, and dequantised exactly (`q * 2^e`) in the attention's tile load. A position's bytes depend on its row alone,
+//!   so both formats keep every invariance (row, chunk, rank, rewrite); the rings and the block's own K/V are bf16 in both;
 //! * the block's own K/V stay in scratch, never in the cache, so a proposal changes no state: rejecting drafts needs no undo.
+//!
+//! Memory: [`planned_bytes`] is exactly what [`Drafter::new`] allocates ([`Drafter::bytes`]): `slots x` [`DraftKv::slot_bytes`]
+//! `+ pages x` [`DraftKv::page_bytes`] `+` [`scratch_fixed_bytes`] `+ max_reqs x` [`scratch_bytes_per_req`]; the weights are
+//! [`DraftWeights::bytes`].
+//!
+//! # Prefix snapshot
+//!
+//! A slot's drafter state outside the plane is its 4 rings, `f_rnn` and its [`SlotBook`]: [`Drafter::save_slot`] copies the rings
+//! (in ring order 0, 1, 3, 4) and `f_rnn` into the engine's buffer ([`Drafter::slot_snapshot_bytes`]) and returns the book;
+//! [`Drafter::load_slot`] puts them back into any slot. Layer 2 lives in the target's pages, so a restored prefix brings its pages
+//! with the target's; the engine's copy-on-write of a partial last page copies the drafter's part with [`Drafter::copy_plane_page`].
+//! A loaded slot proposes the bits the saved one did.
 //!
 //! # Integration contract (the engine's spec loop)
 //!
@@ -71,11 +88,11 @@ mod ffi {
             q_norm: *const c_void, k_norm: *const c_void, q_hat: *mut c_void, kv: *mut c_void, stream: *mut c_void) -> i32;
         pub fn gb_i2d_ctx_kv(kvr: *const c_void, nkv: i32, rows: i32, row_slot: *const c_void, row_pos: *const c_void,
             k_norm: *const c_void, local: i32, dst: *mut c_void, ring_rows: i32, table: *const c_void, max_blocks: i32,
-            stream: *mut c_void) -> i32;
+            plane8: i32, stream: *mut c_void) -> i32;
         pub fn gb_i2d_attn_parts(local: i32, p: i32) -> i32;
         pub fn gb_i2d_attention(q_hat: *const c_void, kv_blk: *const c_void, req_slot: *const c_void, req_p: *const c_void,
-            reqs: i32, ring: *const c_void, ring_rows: i32, plane: *const c_void, table: *const c_void, max_blocks: i32,
-            local: i32, nkv: i32, max_parts: i32, part_ml: *mut c_void, part_o: *mut c_void, out: *mut c_void,
+            reqs: i32, ring: *const c_void, ring_rows: i32, plane: *const c_void, plane8: i32, table: *const c_void,
+            max_blocks: i32, local: i32, nkv: i32, max_parts: i32, part_ml: *mut c_void, part_o: *mut c_void, out: *mut c_void,
             stream: *mut c_void) -> i32;
         pub fn gb_i2d_silu_mul(gu: *const c_void, rows: i32, n: i32, out: *mut c_void, stream: *mut c_void) -> i32;
         pub fn gb_i2d_markov_concat(hd: *const c_void, frnn: *const c_void, req_slot: *const c_void, reqs: i32,
@@ -489,6 +506,36 @@ impl DraftWeights {
         st.sync()?;
         Ok(w)
     }
+
+    /// Device bytes the uploaded weights hold (the folded `fold_w` / `fold_b` and `alpha` included; upload's temporaries are freed).
+    pub fn bytes(&self) -> u64 {
+        let layers: usize = self
+            .layers
+            .iter()
+            .map(|l| {
+                [&l.input_norm, &l.post_norm, &l.q_norm, &l.k_norm, &l.k_norm_ctx, &l.w_qkv, &l.w_kvctx, &l.w_o, &l.w_gu, &l.w_d]
+                    .iter()
+                    .map(|b| b.bytes())
+                    .sum::<usize>()
+            })
+            .sum();
+        let rest: usize = [
+            &self.mask_embed,
+            &self.norm,
+            &self.mix_norms,
+            &self.alpha,
+            &self.w_rnn_lo,
+            &self.w_rnn_hi,
+            &self.rnn_bias,
+            &self.markov_w1,
+            &self.fold_w,
+            &self.fold_b,
+        ]
+        .iter()
+        .map(|b| b.bytes())
+        .sum();
+        (layers + rest) as u64
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------- state
@@ -535,46 +582,78 @@ impl SlotBook {
     }
 }
 
+/// The element format of layer 2's page plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaneFmt {
+    /// bf16 `[256][kv_row]` a page.
+    #[default]
+    Bf16,
+    /// int8 `[256][kv_row]` then one signed power-of-two exponent a (position, K|V head) `[256][2 nkv]` (K heads, then V heads): the
+    /// target's int8 KV quantiser (`nemotron_kv8.cuh`) over the bf16 values; a value is `q * 2^e`.
+    Int8,
+}
+
 /// One rank's drafter state: the local layers' rings and `f_rnn` per slot, layer 2's page plane.
 pub struct DraftKv {
     /// `[slots][RING_ROWS][kv_row]` bf16 for draft layers 0, 1, 3, 4.
     rings: Vec<DevBuf>,
-    /// `[pages][256][kv_row]` bf16: layer 2 at the target's page ids.
+    /// `pages` pages of [`DraftKv::page_bytes`]: layer 2 at the target's page ids.
     plane: DevBuf,
     /// `[slots][4608]` bf16.
     frnn: DevBuf,
+    fmt: PlaneFmt,
     slots: usize,
     pages: usize,
     kv_row: usize,
+    nkv: usize,
     book: Vec<SlotBook>,
 }
 
 impl DraftKv {
-    pub fn new(geo: Geometry, slots: usize, pages: usize) -> Result<Self, DraftError> {
+    pub fn new(geo: Geometry, slots: usize, pages: usize, plane: PlaneFmt) -> Result<Self, DraftError> {
         if slots == 0 || pages == 0 {
             return refused("a drafter state of no slots or no pages");
         }
         let kv_row = geo.kv_row();
-        let rings = (0..LOCAL.len()).map(|_| DevBuf::zeroed(slots * RING_ROWS * kv_row * 2)).collect::<Result<Vec<_>, _>>()?;
+        let rings = (0..LOCAL.len()).map(|_| DevBuf::zeroed(Self::ring_bytes(geo) * slots)).collect::<Result<Vec<_>, _>>()?;
         Ok(DraftKv {
             rings,
-            plane: DevBuf::zeroed(pages * PAGE_TOKENS * kv_row * 2)?,
+            plane: DevBuf::zeroed(pages * Self::page_bytes(geo, plane) as usize)?,
             frnn: DevBuf::zeroed(slots * H * 2)?,
+            fmt: plane,
             slots,
             pages,
             kv_row,
+            nkv: geo.nkv(),
             book: vec![SlotBook::default(); slots],
         })
     }
 
+    /// One slot's ring of one local layer.
+    fn ring_bytes(geo: Geometry) -> usize {
+        RING_ROWS * geo.kv_row() * 2
+    }
+
     /// Fixed bytes a slot holds (the rings and `f_rnn`).
     pub fn slot_bytes(geo: Geometry) -> u64 {
-        (LOCAL.len() * RING_ROWS * geo.kv_row() * 2 + H * 2) as u64
+        (LOCAL.len() * Self::ring_bytes(geo) + H * 2) as u64
     }
 
     /// Bytes a page of the target's pool adds (layer 2's 256 positions).
-    pub fn page_bytes(geo: Geometry) -> u64 {
-        (PAGE_TOKENS * geo.kv_row() * 2) as u64
+    pub fn page_bytes(geo: Geometry, plane: PlaneFmt) -> u64 {
+        (match plane {
+            PlaneFmt::Bf16 => PAGE_TOKENS * geo.kv_row() * 2,
+            PlaneFmt::Int8 => PAGE_TOKENS * (geo.kv_row() + 2 * geo.nkv()),
+        }) as u64
+    }
+
+    /// Device bytes allocated.
+    pub fn bytes(&self) -> u64 {
+        (self.rings.iter().map(|r| r.bytes()).sum::<usize>() + self.plane.bytes() + self.frnn.bytes()) as u64
+    }
+
+    pub fn plane_fmt(&self) -> PlaneFmt {
+        self.fmt
     }
 
     pub fn slots(&self) -> usize {
@@ -594,7 +673,8 @@ impl DraftKv {
         self.book[slot] = SlotBook::default();
     }
 
-    /// The bf16 K/V cached for `slot` at `pos` on draft layer `layer` (`kv_row` elements: K heads then V heads; tests).
+    /// The K/V cached for `slot` at `pos` on draft layer `layer` as bf16 (`kv_row` elements: K heads then V heads; an int8 plane's
+    /// values dequantised, which bf16 holds exactly; tests).
     pub fn read_position(
         &self,
         layer: usize,
@@ -604,15 +684,28 @@ impl DraftKv {
         st: &Stream,
     ) -> Result<Vec<u16>, DraftError> {
         st.sync()?;
-        let row = self.kv_row * 2;
         let mut out = vec![0u16; self.kv_row];
-        let off = if layer == GLOBAL_LAYER {
-            (table[pos / PAGE_TOKENS] as usize * PAGE_TOKENS + pos % PAGE_TOKENS) * row
+        if layer == GLOBAL_LAYER {
+            let page = table[pos / PAGE_TOKENS] as usize;
+            let t = pos % PAGE_TOKENS;
+            match self.fmt {
+                PlaneFmt::Bf16 => self.plane.download_range((page * PAGE_TOKENS + t) * self.kv_row * 2, &mut out)?,
+                PlaneFmt::Int8 => {
+                    let pb = PAGE_TOKENS * (self.kv_row + 2 * self.nkv);
+                    let mut q = vec![0i8; self.kv_row];
+                    self.plane.download_range(page * pb + t * self.kv_row, &mut q)?;
+                    let mut e = vec![0i8; 2 * self.nkv];
+                    self.plane.download_range(page * pb + PAGE_TOKENS * self.kv_row + t * 2 * self.nkv, &mut e)?;
+                    for (c, o) in out.iter_mut().enumerate() {
+                        let v = q[c] as f32 * 2f32.powi(e[c / HEAD_DIM] as i32);
+                        *o = (v.to_bits() >> 16) as u16; // exact: 7 significant bits
+                    }
+                }
+            }
         } else {
-            (slot * RING_ROWS + pos % RING_ROWS) * row
-        };
-        let buf = if layer == GLOBAL_LAYER { &self.plane } else { &self.rings[LOCAL.iter().position(|&l| l == layer).unwrap()] };
-        buf.download_range(off, &mut out)?;
+            let ring = &self.rings[LOCAL.iter().position(|&l| l == layer).unwrap()];
+            ring.download_range((slot * RING_ROWS + pos % RING_ROWS) * self.kv_row * 2, &mut out)?;
+        }
         Ok(out)
     }
 
@@ -712,11 +805,53 @@ pub struct DrafterOptions {
     pub max_reqs: usize,
     /// The largest committed length a proposal reads (sizes the attention partials).
     pub max_context: usize,
+    /// Layer 2's plane format.
+    pub plane: PlaneFmt,
+}
+
+/// Scratch bytes independent of `max_reqs`: the commit's mixes, its K/V rows and row lists.
+pub fn scratch_fixed_bytes(geo: Geometry) -> u64 {
+    (LAYERS * COMMIT_CHUNK * H * 2 + COMMIT_CHUNK * geo.kv_row() * 2 + 3 * COMMIT_CHUNK * 4) as u64
+}
+
+/// Scratch bytes a proposal slot of `max_reqs` adds (partials sized for `max_context`).
+pub fn scratch_bytes_per_req(geo: Geometry, max_context: usize) -> u64 {
+    let (nq, kv_row, inter, n) = (geo.nq(), geo.kv_row(), geo.inter(), geo.shard().n);
+    let mp = attn_parts(false, max_context).max(2);
+    let rows = BLOCK;
+    let b = rows * H * 2 * 2 // h, x
+        + rows * (nq + 2 * geo.nkv()) * HEAD_DIM * 2 // qkv
+        + 2 * rows * nq * HEAD_DIM * 2 // q_hat, attn
+        + rows * kv_row * 2 // kv_blk
+        + rows * H * 4 // sum
+        + rows * 3 * inter * 2 // gu, act
+        + mp * nq * BLOCK * (2 + HEAD_DIM) * 4 // part_ml, part_o
+        + rows * n * 2 // base
+        + n * 4 // logits
+        + vocab::exch_bytes(geo.ranks, 1, 1) // exch
+        + 2 * 4 // vals, ids
+        + DRAFTS * 2 * H * 2 // concat
+        + DRAFTS * RNN_OUT * 4 // ctx_raw
+        + 2 * MARKOV_RANK * 2 // state, latent
+        + 2 * BLOCK * 4 // drafts, picked
+        + 4 * 4; // req_slot, req_p, seg_last, seg_slot
+    b as u64
+}
+
+/// Device bytes [`Drafter::new`] allocates for `o` (the state and the scratch; not the weights):
+/// `slots * slot_bytes + pages * page_bytes + scratch_fixed_bytes + max_reqs * scratch_bytes_per_req`.
+pub fn planned_bytes(geo: Geometry, o: &DrafterOptions) -> u64 {
+    o.slots as u64 * DraftKv::slot_bytes(geo)
+        + o.pages as u64 * DraftKv::page_bytes(geo, o.plane)
+        + scratch_fixed_bytes(geo)
+        + o.max_reqs as u64 * scratch_bytes_per_req(geo, o.max_context)
 }
 
 struct Scratch {
     max_reqs: usize,
     max_parts: usize,
+    /// device bytes allocated, counted at allocation
+    bytes: u64,
     h: DevBuf,
     x: DevBuf,
     qkv: DevBuf,
@@ -747,6 +882,7 @@ struct Scratch {
     row_src: DevBuf,
     row_slot: DevBuf,
     row_pos: DevBuf,
+    /// `[max_reqs]`: a commit's f_rnn rows go `max_reqs` segments a launch
     seg_last: DevBuf,
     seg_slot: DevBuf,
 }
@@ -757,43 +893,52 @@ impl Scratch {
         let rows = r * BLOCK;
         let (nq, kv_row, inter, n) = (geo.nq(), geo.kv_row(), geo.inter(), geo.shard().n);
         let max_parts = attn_parts(false, o.max_context).max(2);
-        let ctx_block = Arc::new(Block::alloc(LAYERS * COMMIT_CHUNK * H * 2)?);
+        let mut total = 0u64;
+        let mut al = |bytes: usize| {
+            total += bytes as u64;
+            DevBuf::alloc(bytes)
+        };
+        let ctx_bytes = LAYERS * COMMIT_CHUNK * H * 2;
+        let ctx_block = Arc::new(Block::alloc(ctx_bytes)?);
         let ctx = (0..LAYERS).map(|l| DevBuf::view(&ctx_block, l * COMMIT_CHUNK * H * 2, COMMIT_CHUNK * H * 2)).collect();
-        Ok(Scratch {
+        let mut s = Scratch {
             max_reqs: r,
             max_parts,
-            h: DevBuf::alloc(rows * H * 2)?,
-            x: DevBuf::alloc(rows * H * 2)?,
-            qkv: DevBuf::alloc(rows * (nq + 2 * geo.nkv()) * HEAD_DIM * 2)?,
-            q_hat: DevBuf::alloc(rows * nq * HEAD_DIM * 2)?,
-            kv_blk: DevBuf::alloc(rows * kv_row * 2)?,
-            attn: DevBuf::alloc(rows * nq * HEAD_DIM * 2)?,
-            sum: DevBuf::alloc(rows * H * 4)?,
-            gu: DevBuf::alloc(rows * 2 * inter * 2)?,
-            act: DevBuf::alloc(rows * inter * 2)?,
-            part_ml: DevBuf::alloc(r * max_parts * nq * BLOCK * 2 * 4)?,
-            part_o: DevBuf::alloc(r * max_parts * nq * BLOCK * HEAD_DIM * 4)?,
-            base: DevBuf::alloc(rows * n * 2)?,
-            logits: DevBuf::alloc(r * n * 4)?,
-            exch: DevBuf::alloc(vocab::exch_bytes(geo.ranks, r, 1))?,
-            vals: DevBuf::alloc(r * 4)?,
-            ids: DevBuf::alloc(r * 4)?,
-            concat: DevBuf::alloc(r * DRAFTS * 2 * H * 2)?,
-            ctx_raw: DevBuf::alloc(r * DRAFTS * RNN_OUT * 4)?,
-            state: DevBuf::alloc(r * MARKOV_RANK * 2)?,
-            latent: DevBuf::alloc(r * MARKOV_RANK * 2)?,
-            drafts: DevBuf::alloc(r * BLOCK * 4)?,
-            picked: DevBuf::alloc(r * BLOCK * 4)?,
-            req_slot: DevBuf::alloc(r * 4)?,
-            req_p: DevBuf::alloc(r * 4)?,
+            bytes: 0,
+            h: al(rows * H * 2)?,
+            x: al(rows * H * 2)?,
+            qkv: al(rows * (nq + 2 * geo.nkv()) * HEAD_DIM * 2)?,
+            q_hat: al(rows * nq * HEAD_DIM * 2)?,
+            kv_blk: al(rows * kv_row * 2)?,
+            attn: al(rows * nq * HEAD_DIM * 2)?,
+            sum: al(rows * H * 4)?,
+            gu: al(rows * 2 * inter * 2)?,
+            act: al(rows * inter * 2)?,
+            part_ml: al(r * max_parts * nq * BLOCK * 2 * 4)?,
+            part_o: al(r * max_parts * nq * BLOCK * HEAD_DIM * 4)?,
+            base: al(rows * n * 2)?,
+            logits: al(r * n * 4)?,
+            exch: al(vocab::exch_bytes(geo.ranks, r, 1))?,
+            vals: al(r * 4)?,
+            ids: al(r * 4)?,
+            concat: al(r * DRAFTS * 2 * H * 2)?,
+            ctx_raw: al(r * DRAFTS * RNN_OUT * 4)?,
+            state: al(r * MARKOV_RANK * 2)?,
+            latent: al(r * MARKOV_RANK * 2)?,
+            drafts: al(r * BLOCK * 4)?,
+            picked: al(r * BLOCK * 4)?,
+            req_slot: al(r * 4)?,
+            req_p: al(r * 4)?,
             ctx,
-            kvr: DevBuf::alloc(COMMIT_CHUNK * kv_row * 2)?,
-            row_src: DevBuf::alloc(COMMIT_CHUNK * 4)?,
-            row_slot: DevBuf::alloc(COMMIT_CHUNK * 4)?,
-            row_pos: DevBuf::alloc(COMMIT_CHUNK * 4)?,
-            seg_last: DevBuf::alloc(o.slots * 4)?,
-            seg_slot: DevBuf::alloc(o.slots * 4)?,
-        })
+            kvr: al(COMMIT_CHUNK * kv_row * 2)?,
+            row_src: al(COMMIT_CHUNK * 4)?,
+            row_slot: al(COMMIT_CHUNK * 4)?,
+            row_pos: al(COMMIT_CHUNK * 4)?,
+            seg_last: al(r * 4)?,
+            seg_slot: al(r * 4)?,
+        };
+        s.bytes = total + ctx_block.bytes() as u64;
+        Ok(s)
     }
 }
 
@@ -813,7 +958,7 @@ impl Drafter {
         }
         let geo = w.geo;
         Ok(Drafter {
-            kv: DraftKv::new(geo, opts.slots, opts.pages)?,
+            kv: DraftKv::new(geo, opts.slots, opts.pages, opts.plane)?,
             s: Scratch::new(geo, &opts)?,
             w,
             opts,
@@ -833,6 +978,75 @@ impl Drafter {
     /// A new sequence in `slot`.
     pub fn reset_slot(&mut self, slot: usize) {
         self.kv.reset_slot(slot);
+    }
+
+    /// Device bytes this drafter allocated (state and scratch, counted at allocation; not the weights): [`planned_bytes`].
+    pub fn bytes(&self) -> u64 {
+        self.kv.bytes() + self.s.bytes
+    }
+
+    /// Bytes of one slot's snapshot: the 4 local rings `[RING_ROWS][kv_row]` bf16 in ring order, then `f_rnn` `[4608]` bf16.
+    pub fn slot_snapshot_bytes(geo: Geometry) -> usize {
+        DraftKv::slot_bytes(geo) as usize
+    }
+
+    /// Copies `slot`'s rings and `f_rnn` into `dst` at `dst_off` ([`Drafter::slot_snapshot_bytes`] bytes; stream-ordered on `st`,
+    /// device to device) and returns its book. Layer 2's plane is not copied: it lives in the target's pages.
+    pub fn save_slot(&self, slot: usize, dst: &mut DevBuf, dst_off: usize, st: &Stream) -> Result<SlotBook, DraftError> {
+        let geo = self.w.geo;
+        self.check_snapshot(slot, dst.bytes(), dst_off)?;
+        let rb = DraftKv::ring_bytes(geo);
+        for (i, ring) in self.kv.rings.iter().enumerate() {
+            dst.copy_range_from(dst_off + i * rb, ring, slot * rb, rb, st)?;
+        }
+        dst.copy_range_from(dst_off + LOCAL.len() * rb, &self.kv.frnn, slot * H * 2, H * 2, st)?;
+        Ok(self.kv.book[slot])
+    }
+
+    /// The inverse of [`Drafter::save_slot`]: `slot`'s rings and `f_rnn` from `src` at `src_off`, and its book set to `book`.
+    pub fn load_slot(
+        &mut self,
+        slot: usize,
+        src: &DevBuf,
+        src_off: usize,
+        book: SlotBook,
+        st: &Stream,
+    ) -> Result<(), DraftError> {
+        let geo = self.w.geo;
+        self.check_snapshot(slot, src.bytes(), src_off)?;
+        let rb = DraftKv::ring_bytes(geo);
+        for (i, ring) in self.kv.rings.iter_mut().enumerate() {
+            ring.copy_range_from(slot * rb, src, src_off + i * rb, rb, st)?;
+        }
+        self.kv.frnn.copy_range_from(slot * H * 2, src, src_off + LOCAL.len() * rb, H * 2, st)?;
+        self.kv.book[slot] = book;
+        Ok(())
+    }
+
+    fn check_snapshot(&self, slot: usize, buf: usize, off: usize) -> Result<(), DraftError> {
+        if slot >= self.kv.slots {
+            return refused(format!("snapshot of slot {slot} of {}", self.kv.slots));
+        }
+        let need = Self::slot_snapshot_bytes(self.w.geo);
+        if off + need > buf {
+            return refused(format!("snapshot of {need} bytes at {off} past a buffer of {buf}"));
+        }
+        Ok(())
+    }
+
+    /// Copies page `src_page` of layer 2's plane to `dst_page` (the engine's copy-on-write of a prefix's partial last page;
+    /// stream-ordered on `st`).
+    pub fn copy_plane_page(&mut self, src_page: u32, dst_page: u32, st: &Stream) -> Result<(), DraftError> {
+        let (s, d) = (src_page as usize, dst_page as usize);
+        if s >= self.kv.pages || d >= self.kv.pages {
+            return refused(format!("plane page copy {s} -> {d} of {} pages", self.kv.pages));
+        }
+        if s == d {
+            return Ok(());
+        }
+        let pb = DraftKv::page_bytes(self.w.geo, self.kv.fmt) as usize;
+        self.kv.plane.copy_within(d * pb, s * pb, pb, st)?;
+        Ok(())
     }
 
     /// Commits rows: for each segment, the context K/V of every draft layer at `pos0 .. pos0 + rows` and the slot's `f_rnn` from
@@ -925,31 +1139,35 @@ impl Drafter {
                         ring_rows,
                         table.buf.ptr(),
                         table.max_blocks as i32,
+                        (self.kv.fmt == PlaneFmt::Int8) as i32,
                         st.raw(),
                     ))?;
                 }
             }
         }
-        let last: Vec<i32> = segs.iter().map(|g| (g.tap_row0 + g.rows - 1) as i32).collect();
-        let slot: Vec<i32> = segs.iter().map(|g| g.slot as i32).collect();
-        self.stage.upload(&mut self.s.seg_last, &last, st)?;
-        self.stage.upload(&mut self.s.seg_slot, &slot, st)?;
-        unsafe {
-            check(ffi::gb_i2d_mix_norm(
-                taps.ptr(),
-                tap_ld as i64,
-                self.s.seg_last.ptr(),
-                segs.len() as i32,
-                self.w.alpha.ptr(),
-                self.w.mix_norms.ptr(),
-                LAYERS as i32,
-                1,
-                self.kv.frnn.ptr(),
-                H as i64,
-                0,
-                self.s.seg_slot.ptr(),
-                st.raw(),
-            ))?;
+        // f_rnn of each segment's last row, max_reqs segments a launch
+        for part in segs.chunks(self.s.max_reqs) {
+            let last: Vec<i32> = part.iter().map(|g| (g.tap_row0 + g.rows - 1) as i32).collect();
+            let slot: Vec<i32> = part.iter().map(|g| g.slot as i32).collect();
+            self.stage.upload(&mut self.s.seg_last, &last, st)?;
+            self.stage.upload(&mut self.s.seg_slot, &slot, st)?;
+            unsafe {
+                check(ffi::gb_i2d_mix_norm(
+                    taps.ptr(),
+                    tap_ld as i64,
+                    self.s.seg_last.ptr(),
+                    part.len() as i32,
+                    self.w.alpha.ptr(),
+                    self.w.mix_norms.ptr(),
+                    LAYERS as i32,
+                    1,
+                    self.kv.frnn.ptr(),
+                    H as i64,
+                    0,
+                    self.s.seg_slot.ptr(),
+                    st.raw(),
+                ))?;
+            }
         }
         for g in segs {
             self.kv.book[g.slot].committed(g.pos0, g.rows);
@@ -1097,6 +1315,7 @@ impl Drafter {
                     ring.map_or(core::ptr::null_mut(), |i| kv.rings[i].ptr()),
                     RING_ROWS as i32,
                     kv.plane.ptr(),
+                    (kv.fmt == PlaneFmt::Int8) as i32,
                     table.buf.ptr(),
                     table.max_blocks as i32,
                     ring.is_some() as i32,
@@ -1276,7 +1495,31 @@ mod tests {
         // families/inkling2/memory.rs: 4 rings of 1,032 positions x 1 KiB at TP4, and 1 KiB a token for layer 2
         let g = Geometry::new(0, 4).unwrap();
         assert_eq!(DraftKv::slot_bytes(g), 4 * 1032 * 1024 + 4608 * 2);
-        assert_eq!(DraftKv::page_bytes(g), 256 * 1024);
+        assert_eq!(DraftKv::page_bytes(g, PlaneFmt::Bf16), 256 * 1024);
+        // int8: 512 value bytes + 4 exponents a token
+        assert_eq!(DraftKv::page_bytes(g, PlaneFmt::Int8), 256 * 516);
+        assert_eq!(Drafter::slot_snapshot_bytes(g) as u64, DraftKv::slot_bytes(g));
+    }
+
+    #[test]
+    fn the_plan_is_slots_pages_fixed_and_per_request() {
+        let g = Geometry::new(1, 4).unwrap();
+        assert_eq!(scratch_fixed_bytes(g), 5 * 512 * 4608 * 2 + 512 * 512 * 2 + 3 * 512 * 4);
+        // 1M context: 257 partials of 12 heads x 8 rows x (2 + 128) f32
+        assert_eq!(scratch_bytes_per_req(g, 1 << 20), 14_592_440);
+        assert_eq!(scratch_bytes_per_req(g, 1 << 20) - scratch_bytes_per_req(g, 1), (257 - 2) * 12 * 8 * 130 * 4);
+        for plane in [PlaneFmt::Bf16, PlaneFmt::Int8] {
+            let o = DrafterOptions { slots: 4, pages: 16_400, max_reqs: 4, max_context: 1 << 20, plane };
+            assert_eq!(
+                planned_bytes(g, &o),
+                4 * DraftKv::slot_bytes(g)
+                    + 16_400 * DraftKv::page_bytes(g, plane)
+                    + scratch_fixed_bytes(g)
+                    + 4 * scratch_bytes_per_req(g, 1 << 20)
+            );
+        }
+        let o = DrafterOptions { slots: 4, pages: 16_400, max_reqs: 4, max_context: 1 << 20, plane: PlaneFmt::Int8 };
+        assert_eq!(planned_bytes(g, &o), 4 * 4_236_288 + 16_400 * 132_096 + 24_123_392 + 4 * 14_592_440);
     }
 
     #[test]

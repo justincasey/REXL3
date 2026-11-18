@@ -2,3 +2,7 @@ rank 0 lengths [1, 64, 1024, 1300] drafts bfb95bc7149a1919 hd 98fe95e18cf0bc24 m
 rank 1 lengths [1, 64, 1024, 1300] drafts bfb95bc7149a1919 hd 98fe95e18cf0bc24 markov f04d54499d031232 logits 7984c16155d2209a kv@1299 b03afacd409fe2a9
 rank 2 lengths [1, 64, 1024, 1300] drafts bfb95bc7149a1919 hd 98fe95e18cf0bc24 markov f04d54499d031232 logits 1fe922ab09d85bad kv@1299 5c5d3ace87dcb96b
 rank 3 lengths [1, 64, 1024, 1300] drafts bfb95bc7149a1919 hd 98fe95e18cf0bc24 markov f04d54499d031232 logits d7044afeb4812052 kv@1299 85cc79191bea1f2b
+int8 rank 0 lengths [1, 64, 1024, 1300] drafts 456d708899b0a9bd hd b341c1e1e6e89f4e markov 16eceaac1174d963 logits c67aeff093f8fbcd kv@1299 828e8cc505dfa6a9
+int8 rank 1 lengths [1, 64, 1024, 1300] drafts 456d708899b0a9bd hd b341c1e1e6e89f4e markov 16eceaac1174d963 logits 050933399e71ccb2 kv@1299 0352dab3f404444e
+int8 rank 2 lengths [1, 64, 1024, 1300] drafts 456d708899b0a9bd hd b341c1e1e6e89f4e markov 16eceaac1174d963 logits 4fc484bba2438384 kv@1299 1127b7f5c82c8100
+int8 rank 3 lengths [1, 64, 1024, 1300] drafts 456d708899b0a9bd hd b341c1e1e6e89f4e markov 16eceaac1174d963 logits 2e9060da7dedf76e kv@1299 bb07d18e47f7231c
