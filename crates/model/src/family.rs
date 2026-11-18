@@ -199,6 +199,9 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // whole == serial decode with neighbours, verify windows with rejected rows == serial replay, partial == fold mode, graph == eager.
     "inkling2_attn_prologue",
     "inkling2_window_sink_attention",
+    // Inkling 2 vision tower + 2x2 merge projector (`gb_cuda::inkling2::vision`, `families::inkling2::vision`; gates `crates/model/tests/
+    // inkling2_vision.rs`): per-token cos vs HF fp32 min >= 0.9954 / mean >= 0.99966 on the fixtures, batch == solo bits; preprocessing exact
+    "vision_inkling2",
     // Inkling 2 Small's four-rank group (`families::inkling2::{model, tp}`): the forward of one rank over the kernels above, the
     // lockstep runtime with the one-shot rank-order collective, the boot gate (split pack identity, int8 KV).
     "inkling2_tp4",
