@@ -163,8 +163,11 @@ mod tests {
         let v = plan.vision.clone().unwrap();
         assert_eq!((v.tower, v.patch_size, v.merge_size, v.out_hidden, v.image_token_id), (VISION_TOWER, 20, 2, 4608, 200_054));
         assert_eq!(plan.unbuilt_vision(), Some(VISION_TOWER));
-        // every family-specific component is named as missing, in order; the built `moe` is not
-        assert_eq!(plan.missing_components(), REQUIRED[1..].to_vec());
+        // the components not yet built are named as missing, in order; the built ones (`moe` and the non-attention kernels) are not
+        assert_eq!(
+            plan.missing_components(),
+            vec!["inkling2_attn_prologue", "inkling2_window_sink_attention", "inkling2_tp4", "dspark_inkling2"]
+        );
         // the plan's memory model is rank 0 of four
         let p = plan.memory_profile(&MemoryOptions::serving_defaults()).unwrap();
         assert_eq!((p.family(), p.kv_bytes_per_token()), ("inkling2", 8 << 10));
