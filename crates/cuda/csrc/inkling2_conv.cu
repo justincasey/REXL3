@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "common.cuh"
+#include "pdl.cuh"
 
 namespace {
 
@@ -71,6 +72,8 @@ struct ConvArgs {
 };
 
 __global__ void __launch_bounds__(kThreads) conv_kernel(ConvArgs a) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     const int t = blockIdx.x;
     const int c = (blockIdx.y * kThreads + threadIdx.x) * 8;
     if (c >= a.C) return;
@@ -131,6 +134,8 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(ConvArgs a) {
 // Block (slot entry, channel block): state[slot] = the last 3 rows of (state[slot] ++ src rows row0 .. row0 + n - 1).
 __global__ void __launch_bounds__(kThreads) commit_kernel(const void* src, int src_f32, int ld, const int4* __restrict__ desc,
                                                           __nv_bfloat16* state, int C) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     const int c = (blockIdx.y * kThreads + threadIdx.x) * 8;
     if (c >= C) return;
     const int4 d = desc[blockIdx.x];
@@ -168,7 +173,7 @@ GB_EXPORT int gb_inkling2_conv(const void* x, int x_f32, int ldx, const void* de
                      static_cast<const __nv_bfloat16*>(res_a), static_cast<__nv_bfloat16*>(p_out), ldr, static_cast<__nv_bfloat16*>(rec),
                      rec_rows, C};
     const dim3 grid((unsigned)T, (unsigned)((C / 8 + kThreads - 1) / kThreads));
-    conv_kernel<<<grid, kThreads, 0, gb_stream(stream)>>>(a);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), conv_kernel, grid, dim3(kThreads), 0, gb_stream(stream), a);
     return GB_CHECK_LAUNCH();
 }
 
@@ -179,7 +184,7 @@ GB_EXPORT int gb_inkling2_conv_commit(const void* src, int src_f32, int ld, cons
     if (n < 0 || C <= 0 || C % 8 || ld < C || ld % 8 || !src || !desc || !state) return (int)cudaErrorInvalidValue;
     if (n == 0) return 0;
     const dim3 grid((unsigned)n, (unsigned)((C / 8 + kThreads - 1) / kThreads));
-    commit_kernel<<<grid, kThreads, 0, gb_stream(stream)>>>(src, src_f32, ld, static_cast<const int4*>(desc),
-                                                            static_cast<__nv_bfloat16*>(state), C);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), commit_kernel, grid, dim3(kThreads), 0, gb_stream(stream), src, src_f32, ld,
+                        static_cast<const int4*>(desc), static_cast<__nv_bfloat16*>(state), C);
     return GB_CHECK_LAUNCH();
 }

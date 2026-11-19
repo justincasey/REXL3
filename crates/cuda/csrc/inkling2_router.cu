@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "common.cuh"
+#include "pdl.cuh"
 
 namespace {
 
@@ -25,6 +26,8 @@ __device__ __forceinline__ bool better(float av, int ai, float bv, int bi) { ret
 __global__ void __launch_bounds__(128) select_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ pick,
                                                      float* __restrict__ wts, float* __restrict__ sel_out, int rows, int E, int K,
                                                      float scale) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (row >= rows) return;
@@ -103,8 +106,8 @@ GB_EXPORT int gb_inkling2_router_select(const void* logits, const void* bias, vo
     if (rows < 0 || E < 1 || E > kMaxE || k < 1 || k > kMaxK || k > E || !logits || !bias || !pick || !wts) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     const int warps = 4;
-    select_kernel<<<(unsigned)((rows + warps - 1) / warps), 32 * warps, 0, gb_stream(stream)>>>(
-        static_cast<const float*>(logits), static_cast<const float*>(bias), static_cast<int*>(pick), static_cast<float*>(wts),
-        static_cast<float*>(sel), rows, E, k, scale);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), select_kernel, dim3((unsigned)((rows + warps - 1) / warps)), dim3(32 * warps), 0,
+                        gb_stream(stream), static_cast<const float*>(logits), static_cast<const float*>(bias), static_cast<int*>(pick),
+                        static_cast<float*>(wts), static_cast<float*>(sel), rows, E, k, scale);
     return GB_CHECK_LAUNCH();
 }

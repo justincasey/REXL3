@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "pdl.cuh"
 
 // The local half of the one-shot collective of the tensor-parallel Nemotron engine (docs/NEMOTRON_TP.md, "one-shot collective"): every
 // rank has received the other ranks' buffers into staging slots and sums the R operands of one range in FIXED RANK ORDER,
@@ -33,6 +34,8 @@ __device__ __forceinline__ float add_rn_keep_denormals(float a, float b) {
 }
 
 __global__ void tp_sum_slots_vec_k(SlotPtrs s, int n_slots, float4* out, size_t n4) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t)gridDim.x * blockDim.x) {
         float4 acc = static_cast<const float4*>(s.p[0])[i];
         for (int r = 1; r < n_slots; ++r) {
@@ -47,6 +50,8 @@ __global__ void tp_sum_slots_vec_k(SlotPtrs s, int n_slots, float4* out, size_t 
 }
 
 __global__ void tp_sum_slots_k(SlotPtrs s, int n_slots, float* out, size_t n) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
         float acc = static_cast<const float*>(s.p[0])[i];
         for (int r = 1; r < n_slots; ++r) acc = add_rn_keep_denormals(acc, static_cast<const float*>(s.p[r])[i]);
@@ -76,8 +81,10 @@ GB_EXPORT int gb_tp_sum_slots_f32(const void* const* srcs, int n_srcs, void* out
     size_t blocks = (units + 255) / 256;
     if (blocks > 1u << 16) blocks = 1u << 16;
     if (vec)
-        tp_sum_slots_vec_k<<<(unsigned)blocks, 256, 0, gb_stream(stream)>>>(s, n_srcs, static_cast<float4*>(out), units);
+        gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), tp_sum_slots_vec_k, dim3((unsigned)blocks), dim3(256), 0, gb_stream(stream), s, n_srcs,
+                            static_cast<float4*>(out), units);
     else
-        tp_sum_slots_k<<<(unsigned)blocks, 256, 0, gb_stream(stream)>>>(s, n_srcs, static_cast<float*>(out), units);
+        gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), tp_sum_slots_k, dim3((unsigned)blocks), dim3(256), 0, gb_stream(stream), s, n_srcs,
+                            static_cast<float*>(out), units);
     return GB_CHECK_LAUNCH();
 }
