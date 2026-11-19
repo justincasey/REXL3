@@ -991,11 +991,12 @@ fn bench_inkling2_ops() {
                 time_us(&st, if m > 64 { 5 } else { 50 }, || linear(&x, k, &w, &mut y, n, m, k, n, LinOut::F32, &st).unwrap());
             line += &format!(" m={m} {us:.1} us ({:.0} GB/s)", (n * k * 2) as f64 / us / 1e3);
             if m >= 2048 {
-                // the first wide kernel beside the default (the staged one where k allows): same bits, the two timings and TFLOP/s
-                let v1 =
-                    time_us(&st, 5, || linear_with(&x, k, &w, &mut y, n, m, k, n, LinOut::F32, LinKernel::WideV1, &st).unwrap());
+                // the staged 128 x 64 kernel, the 128 x 128 kernel and the first one (same bits): microseconds and TFLOP/s
                 let tf = |us: f64| 2.0 * (m * n * k) as f64 / us / 1e6;
-                line += &format!(" | first wide kernel {v1:.1} us, {:.1} vs {:.1} TFLOP/s", tf(v1), tf(us));
+                for (name, kern) in [("first", LinKernel::WideV1), ("128x64", LinKernel::Wide)] {
+                    let v = time_us(&st, 5, || linear_with(&x, k, &w, &mut y, n, m, k, n, LinOut::F32, kern, &st).unwrap());
+                    line += &format!(" | {name} {v:.1} us {:.1} TF", tf(v));
+                }
             }
         }
         println!("{line}");
@@ -1283,5 +1284,56 @@ fn bench_markov_walk() {
             h(&latent, reqs * rank * 2),
             h(&logits, reqs * n * 4)
         );
+    }
+}
+
+/// The wide linear kernels on the shapes of the model (per rank), at the row counts of a prefill lane and chunk: the first kernel and the staged 128 x 64
+/// one interleaved, five rounds of ten launches each, the best round's mean in microseconds and TFLOP/s. The dense bf16 peak measured on this part is
+/// 93 with cuBLAS and about 107 for register-only `mma.sync` bf16 with fp32 accumulate; the staged kernel reaches 47-60 on these shapes.
+#[test]
+#[ignore]
+fn bench_wide_kernels() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut r = Rng(6);
+    let t = EventTimer::new(2).unwrap();
+    let x = up_bf16(&rand_bf16(&mut r, 4096 * HIDDEN, 1.0));
+    let mut out = DevBuf::zeroed(4096 * 4608 * 4).unwrap();
+    for (name, n, k) in [
+        ("w_q 3328x4608", 3328usize, 4608usize),
+        ("q 1536x4608", 1536, 4608),
+        ("w_o 4608x1536", 4608, 1536),
+        ("router 384x4608", 384, 4608),
+        ("256x4608", 256, 4608),
+    ] {
+        let w = up_bf16(&rand_bf16(&mut r, n * k, 0.02));
+        for m in [1024usize, 2048, 4096] {
+            let kernels = [("first", LinKernel::WideV1), ("128x64", LinKernel::Wide)];
+            let mut best = [f64::MAX; 2];
+            for round in 0..6 {
+                for (ki, (_, kern)) in kernels.iter().enumerate() {
+                    linear_with(&x, k, &w, &mut out, n, m, k, n, LinOut::F32, *kern, &st).unwrap();
+                    t.record(0, &st).unwrap();
+                    for _ in 0..10 {
+                        linear_with(&x, k, &w, &mut out, n, m, k, n, LinOut::F32, *kern, &st).unwrap();
+                    }
+                    t.record(1, &st).unwrap();
+                    st.sync().unwrap();
+                    if round > 0 {
+                        best[ki] = best[ki].min(t.ms(0, 1).unwrap() as f64 * 100.0);
+                    }
+                }
+            }
+            let tf = |us: f64| 2.0 * (m * n * k) as f64 / us / 1e6;
+            println!(
+                "wide {name:16} m={m:4}: first {:7.1} us {:4.1} TF | 128x64 {:7.1} us {:4.1} TF | 128x128 {:7.1} us {:4.1} TF",
+                best[0],
+                tf(best[0]),
+                best[1],
+                tf(best[1]),
+                best[2],
+                tf(best[2])
+            );
+        }
     }
 }
