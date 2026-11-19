@@ -32,6 +32,8 @@ constexpr long THIN_BELOW_WARPS = 4096;  // the narrow grid's warps (blocks x se
 constexpr int BM = 128;         // wide kernel: rows a block (8 warps x 16)
 constexpr int NT_WIDE = 8;      // wide kernel: n8 tiles a warp (64 columns a block)
 constexpr int WARPS_WIDE = 8;
+constexpr int GM = 8;           // wide kernels: row blocks that walk the weight columns together (L2 reuse of both operands), see wide_block
+constexpr int KG = 64;          // wide2 kernel: k a stage (two 32-wide chunks), double buffered in shared memory
 
 enum Out : int { OUT_BF16 = 0, OUT_F32 = 1, OUT_F32_OF_BF16 = 2, OUT_F32_SOFTCAP = 3 };
 
@@ -131,6 +133,21 @@ __global__ void __launch_bounds__(256) lin_narrow_kernel(const __nv_bfloat16* __
     }
 }
 
+// The wide kernels' block (bx, by) from the launch order (x fastest): GM row blocks share a stretch of weight columns before the next stretch, so the
+// operands a wave of resident blocks reads (GM row tiles of x, GM-th of the columns of w) stay in L2; with n in the thousands the plain order read the
+// whole weight matrix once per row block (3,328 columns x 4,608: 30 MB of w a row block, past L2). Which block computes which tile changes no bit.
+// Measured on the GB10, 2,048 rows x 3,328 x 4,608: 1,649 us in the plain order, 1,174 / 1,184 / 1,117 us with groups of 4 / 8 / 16 row blocks (the shapes
+// whose weights fit in L2 do not move).
+__device__ __forceinline__ void wide_block(int& bx, int& by) {
+    const int pid = blockIdx.y * gridDim.x + blockIdx.x;
+    const int per_group = GM * gridDim.x;
+    const int first = (pid / per_group) * GM;
+    const int rows_here = min(GM, (int)gridDim.y - first);
+    const int local = pid % per_group;
+    by = first + local % rows_here;
+    bx = local / rows_here;
+}
+
 // Wide: block (64 columns, 128 rows), 8 warps, warp w = rows 16w..16w+15 of the block, all 8 n8 tiles. Each 32-wide chunk of A (128 rows)
 // and B (64 rows) is staged in shared memory (the next chunk's global loads are in flight while this one is consumed).
 __global__ void __launch_bounds__(256) lin_wide_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* __restrict__ w,
@@ -138,7 +155,9 @@ __global__ void __launch_bounds__(256) lin_wide_kernel(const __nv_bfloat16* __re
     __shared__ __align__(16) uint4 sa[BM * 4];
     __shared__ __align__(16) uint4 sb[NT_WIDE * 8 * 4];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * NT_WIDE * 8;
+    int bx, by;
+    wide_block(bx, by);
+    const int m0 = by * BM, n0 = bx * NT_WIDE * 8;
     const int tid = threadIdx.x;
     // the staging map: A uint4 tid and tid + 256 (row = idx / 4, chunk word = idx % 4), B uint4 tid
     const int ar0 = tid >> 2, ar1 = (tid + 256) >> 2, ac = tid & 3;
@@ -188,6 +207,89 @@ __global__ void __launch_bounds__(256) lin_wide_kernel(const __nv_bfloat16* __re
     }
 }
 
+// Wide2: the same arithmetic as the wide kernel (every output's chain of m16n8k16 steps is the same, in the same order: chunks in increasing k, a
+// chunk's two steps in order, a segment's chain from 0, the segments added in order), with the loads reorganised: KG = 64 k a stage (two 32-wide
+// chunks), two stages in shared memory filled by cp.async (rows past m or n zero-filled by the copy), ONE barrier a stage instead of two a chunk,
+// and the next stage's copies in flight while this one is consumed. Needs k % KG == 0 and seg % KG == 0 (the segment boundary falls between stages).
+// Shared layout of a stage: plane c (the stage's chunk c) of A [BM rows][4 words] and of B [64 rows][4 words], the wide kernel's layout, so a lane's
+// fragment loads stay conflict free.
+__device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
+    const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    const int sz = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src), "r"(sz));
+}
+
+__global__ void __launch_bounds__(256, 2) lin_wide2_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* __restrict__ w,
+                                                           int k, int seg, Epi e) {
+    __shared__ __align__(16) uint4 sa[2][2][BM * 4];                 // [stage][chunk plane][row * 4 + word]
+    __shared__ __align__(16) uint4 sb[2][2][NT_WIDE * 8 * 4];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    int bx, by;
+    wide_block(bx, by);
+    const int m0 = by * BM, n0 = bx * NT_WIDE * 8;
+    const int tid = threadIdx.x;
+    float tot[NT_WIDE][4], acc[NT_WIDE][4];
+#pragma unroll
+    for (int i = 0; i < NT_WIDE; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+    const int G = k / KG, gps = seg / KG;
+    // each thread copies, a stage, A rows rr and rr + 64 and B row rr, both chunk planes, word q of each: base pointers once, a scalar offset a stage
+    const int rr = tid >> 2, q = tid & 3;
+    const bool ok_a0 = m0 + rr < e.m, ok_a1 = m0 + rr + 64 < e.m, ok_b = n0 + rr < e.n;
+    const __nv_bfloat16* const pa0 = x + (size_t)(ok_a0 ? m0 + rr : 0) * ldx + 8 * q;
+    const __nv_bfloat16* const pa1 = x + (size_t)(ok_a1 ? m0 + rr + 64 : 0) * ldx + 8 * q;
+    const __nv_bfloat16* const pb = w + (size_t)(ok_b ? n0 + rr : 0) * k + 8 * q;
+    auto issue = [&](int gi, int buf) {
+        const int kk = gi * KG;
+        cp_async16(&sa[buf][0][rr * 4 + q], pa0 + kk, ok_a0);
+        cp_async16(&sa[buf][1][rr * 4 + q], pa0 + kk + 32, ok_a0);
+        cp_async16(&sa[buf][0][(rr + 64) * 4 + q], pa1 + kk, ok_a1);
+        cp_async16(&sa[buf][1][(rr + 64) * 4 + q], pa1 + kk + 32, ok_a1);
+        cp_async16(&sb[buf][0][rr * 4 + q], pb + kk, ok_b);
+        cp_async16(&sb[buf][1][rr * 4 + q], pb + kk + 32, ok_b);
+    };
+    issue(0, 0);
+    asm volatile("cp.async.commit_group;\n" ::);
+    for (int gi = 0; gi < G; ++gi) {
+        const int buf = gi & 1;
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();                                             // stage gi is in shared memory, and every warp is done with stage gi - 1
+        if (gi + 1 < G) issue(gi + 1, buf ^ 1);
+        asm volatile("cp.async.commit_group;\n" ::);
+        const int r = warp * 16 + g;
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const uint4 xa = sa[buf][c][r * 4 + t], xb = sa[buf][c][(r + 8) * 4 + t];
+#pragma unroll
+            for (int i = 0; i < NT_WIDE; ++i) {
+                chunk_mma(acc[i], xa, xb, sb[buf][c][(i * 8 + g) * 4 + t]);
+                asm volatile("" ::: "memory");                       // the next tile's fragment is loaded after this one's MMAs, not hoisted ahead of them: the 128-register budget
+            }
+        }
+        if ((gi + 1) % gps == 0) {                                   // a segment is done: add it to the total, in segment order
+            if (gi + 1 == gps) {
+#pragma unroll
+                for (int i = 0; i < NT_WIDE; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) tot[i][j] = acc[i][j];
+            } else {
+#pragma unroll
+                for (int i = 0; i < NT_WIDE; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) tot[i][j] += acc[i][j];
+            }
+#pragma unroll
+            for (int i = 0; i < NT_WIDE; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+        }
+    }
+    const int r = m0 + warp * 16 + g;
+#pragma unroll
+    for (int i = 0; i < NT_WIDE; ++i) {
+        const int col = n0 + i * 8 + 2 * t;
+        store2(e, r, col, tot[i][0], tot[i][1]);
+        store2(e, r + 8, col, tot[i][2], tot[i][3]);
+    }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -212,8 +314,8 @@ static void launch_narrow(const void* x, int ldx, const void* w, int k, int seg,
 // y = x @ w^T. x bf16 [m, ldx] (k used), w bf16 [n, k] row-major, y [m, ldy] per mode: 0 bf16, 1 f32, 2 f32 holding the bf16-rounded
 // value (a TP partial ready for the fp32 rank-order sum), 3 f32 = cap * tanh(z / cap), -inf where col_base + col >= valid (the unembed
 // tail). k % 32 == 0, ldx % 8 == 0, ldx >= k, ldy >= n, x and w 16-byte aligned. wide < 0: the default (wide from 65 rows; the narrow kernel's thin
-// tiles when its grid would run under THIN_BELOW_WARPS warps); 0 / 1 / 2 force the narrow / wide / thin narrow kernel (tests: all give
-// the same bits).
+// tiles when its grid would run under THIN_BELOW_WARPS warps); 0 / 1 / 2 / 3 force the narrow / wide / thin narrow / the first wide kernel
+// (tests: all give the same bits; the wide one is lin_wide2_kernel when k and the segment are multiples of KG, else the first).
 GB_EXPORT int gb_inkling2_lin(const void* x, int ldx, const void* w, void* y, int ldy, int m, int k, int n, int mode, float cap,
                               int col_base, int valid, int wide, void* stream) {
     const int S = gb_inkling2_lin_segments(k);
@@ -224,7 +326,7 @@ GB_EXPORT int gb_inkling2_lin(const void* x, int ldx, const void* w, void* y, in
     const Epi e{y, ldy, m, n, mode, cap, col_base, valid};
     const int seg = k / S;
     cudaStream_t st = gb_stream(stream);
-    const bool use_wide = wide < 0 ? m > 64 : wide == 1;
+    const bool use_wide = wide < 0 ? m > 64 : (wide == 1 || wide == 3);
     if (!use_wide) {
         const long warps = (long)((n + NT_NARROW * 8 - 1) / (NT_NARROW * 8)) * ((m + 15) / 16) * S;
         const bool thin = wide == 2 || (wide < 0 && warps < THIN_BELOW_WARPS);
@@ -234,8 +336,12 @@ GB_EXPORT int gb_inkling2_lin(const void* x, int ldx, const void* w, void* y, in
             launch_narrow<NT_NARROW>(x, ldx, w, k, seg, S, m, n, e, st);
     } else {
         const dim3 grid((unsigned)((n + NT_WIDE * 8 - 1) / (NT_WIDE * 8)), (unsigned)((m + BM - 1) / BM));
-        lin_wide_kernel<<<grid, 32 * WARPS_WIDE, 0, st>>>(static_cast<const __nv_bfloat16*>(x), ldx, static_cast<const __nv_bfloat16*>(w),
-                                                          k, seg, e);
+        if (wide != 3 && k % KG == 0 && seg % KG == 0)
+            lin_wide2_kernel<<<grid, 32 * WARPS_WIDE, 0, st>>>(static_cast<const __nv_bfloat16*>(x), ldx,
+                                                               static_cast<const __nv_bfloat16*>(w), k, seg, e);
+        else
+            lin_wide_kernel<<<grid, 32 * WARPS_WIDE, 0, st>>>(static_cast<const __nv_bfloat16*>(x), ldx,
+                                                              static_cast<const __nv_bfloat16*>(w), k, seg, e);
     }
     return GB_CHECK_LAUNCH();
 }

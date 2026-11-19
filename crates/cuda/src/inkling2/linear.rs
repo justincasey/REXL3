@@ -65,6 +65,8 @@ pub enum LinKernel {
     Wide,
     /// The narrow kernel with 8-column blocks.
     NarrowThin,
+    /// The first wide kernel (the default one is the staged `lin_wide2_kernel` where k and its segments are multiples of 64).
+    WideV1,
 }
 
 /// The K segments of a `k` (the summation order's only parameter): 8, 4, 2 or 1; 0 for a `k` the kernels do not take.
@@ -129,6 +131,7 @@ pub fn linear_with(
         LinKernel::Narrow => 0,
         LinKernel::Wide => 1,
         LinKernel::NarrowThin => 2,
+        LinKernel::WideV1 => 3,
     };
     unsafe {
         check(ffi::gb_inkling2_lin(
