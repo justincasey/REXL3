@@ -563,7 +563,6 @@ fn bench_real_moe_layer() {
         let mut r = Rng(90);
         let x = up_bf16(&mlp_in(&mut r, layer, 4096));
         let mut s = Scratch::new(&d, 4096);
-        s.pf.use_parallel_plan(true); // as the engine's model does (model.rs)
         let t = EventTimer::new(2).unwrap();
         let mut line = format!("layer {layer} rank {} (96 experts, {:.2} GB):", rank(), ex.expert_bytes as f64 * 96.0 / 1e9);
         for rows in [1usize, 4, 8, 79, 225, 2048, 4096] {
@@ -589,76 +588,10 @@ fn bench_real_moe_layer() {
             let picks: Vec<i32> = dl(&pb, rows * TOPK, &st);
             let mut mine: Vec<i32> = picks.iter().copied().filter(|&e| e as usize % 4 == rank()).collect();
             let n_pairs = mine.len();
-            // work items of the plan (1-, 2-, 3-4-tile classes): each streams its expert's weights (gate, up and down: 15.9 MB) once
-            let mut counts = std::collections::BTreeMap::new();
-            for &e in &mine {
-                *counts.entry(e).or_insert(0usize) += 1;
-            }
-            let (mut na, mut nb, mut nc, mut ec) = (0usize, 0usize, 0usize, 0usize);
-            for &c in counts.values() {
-                let tiles = c.div_ceil(16);
-                na += (tiles & 3 == 1) as usize;
-                nb += (tiles & 3 == 2) as usize;
-                nc += (tiles >> 2) + (tiles & 3 == 3) as usize;
-                ec += ((tiles >> 2) + (tiles & 3 == 3) as usize > 0) as usize;
-            }
             mine.sort_unstable();
             mine.dedup();
-            line += &format!(
-                " | {rows} rows: {tot:.3} ms, best {best:.3} ({n_pairs} pairs, {} experts, items A/B/C {na}/{nb}/{nc} ({ec} experts in C) = {:.1}x the experts' weights)",
-                mine.len(),
-                (na + nb + nc) as f64 / mine.len().max(1) as f64
-            );
+            line += &format!(" | {rows} rows: {tot:.3} ms, best {best:.3} ({n_pairs} pairs, {} experts)", mine.len());
         }
         println!("{line}");
     }
-}
-
-/// Do the work items of one expert share its weights through L2? Every row of the call picks the rank's expert 4 (and seven experts of other ranks), so
-/// the rank's one expert gets `rows` pairs: rows / 64 full 4-tile groups, one item each. If the items re-read the expert's 15.9 MB each from DRAM the time
-/// grows by about 70 us a group (48 us gate/up and 24 us down on the real layer); if the second and later items hit L2 it grows by much less.
-#[test]
-#[ignore]
-fn bench_moe_duplicate_groups() {
-    gpu!();
-    if pk::pack().is_none() {
-        eprintln!("REXL3_INKLING2_DIR unset: not run");
-        return;
-    }
-    let st = Stream::new().unwrap();
-    let d = dims();
-    let flush = DevBuf::zeroed(256 << 20).unwrap();
-    let mut flush_out = DevBuf::zeroed(16).unwrap();
-    let (ex, _, _) = real_layer(47);
-    let mut r = Rng(5);
-    let x = up_bf16(&mlp_in(&mut r, 47, 4096));
-    let mut s = Scratch::new(&d, 4096);
-    s.pf.use_parallel_plan(true);
-    let t = EventTimer::new(2).unwrap();
-    let others = [1i32, 2, 3, 5, 6, 7, 9];
-    let mut line = String::from("one expert, rows = pairs (groups of 64):");
-    let mut prev = 0f64;
-    for rows in [64usize, 128, 256, 512, 1024, 2048, 4096] {
-        let mut pick = Vec::with_capacity(rows * TOPK);
-        for _ in 0..rows {
-            pick.push(4i32);
-            pick.extend_from_slice(&others);
-        }
-        let pb = up(&pick);
-        let wb = up(&vec![1.0f32 / TOPK as f32; rows * TOPK]);
-        let mut o = DevBuf::zeroed(rows * d.hidden * 4).unwrap();
-        let mut best = f64::MAX;
-        for it in 0..11 {
-            gb_cuda::moe::read_probe(&flush, 256 << 20, &mut flush_out, &st).unwrap();
-            t.record(0, &st).unwrap();
-            ex.run_prefill_softcap_partial(&x, rows, &pb, &wb, ACT, &mut s.pf, &mut s.os, &mut o, &st).unwrap();
-            t.record(1, &st).unwrap();
-            if it > 0 {
-                best = best.min(t.ms(0, 1).unwrap() as f64 * 1000.0);
-            }
-        }
-        line += &format!(" | {rows} rows ({} groups) {best:.0} us (+{:.0})", rows / 64, best - prev);
-        prev = best;
-    }
-    println!("{line}");
 }

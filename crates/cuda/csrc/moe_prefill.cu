@@ -229,7 +229,7 @@ __global__ void __launch_bounds__(kPlanThreads) plan_prefix_kernel(const int* __
     const int t0 = block_excl_scan(tiles, &total_tiles, ws);
     if (tid < E) toff[tid] = t0;
     const int full = tiles >> 2, rem = tiles & 3;
-    const int cC = full + (rem != 0), cB = 0, cA = 0;     // LAB: every group in the third list, an expert's groups adjacent
+    const int cC = full + (rem == 3), cB = rem == 2, cA = rem == 1;
     int nA, nB, nC;
     const int oA = block_excl_scan(cA, &nA, ws);
     const int oB = block_excl_scan(cB, &nB, ws);
@@ -296,7 +296,9 @@ __global__ void __launch_bounds__(kPlanThreads) plan_items_kernel(const int* __r
     for (int gi = 0; gi < full; ++gi)
         items[2 * cap + oC + gi] = make_int4(tid, t0 + 4 * gi, 4, min(64, c - 64 * gi));
     const int vr = c - 64 * full;
-    if (rem) items[2 * cap + oC + full] = make_int4(tid, t0 + 4 * full, rem, vr);   // LAB
+    if (rem == 1) items[oA] = make_int4(tid, t0 + 4 * full, 1, vr);
+    if (rem == 2) items[cap + oB] = make_int4(tid, t0 + 4 * full, 2, vr);
+    if (rem == 3) items[2 * cap + oC + full] = make_int4(tid, t0 + 4 * full, 3, vr);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
