@@ -37,6 +37,7 @@
 
 #include "common.cuh"
 #include "nemotron_kv8.cuh"
+#include "pdl.cuh"
 
 namespace {
 
@@ -496,59 +497,139 @@ __global__ void markov_concat_kernel(const bf16* __restrict__ hd, const bf16* __
 }
 
 // grid B, 256 threads: step `step` (1..7) of the recurrence. prev = drafts[b][step - 1].
+// raw[o] = fp32(dot + fp32(ctx + bias)) for the 768 outputs o, the dot of [state | w1(prev)] (512 values) with the row `o` of wlo: a lane's 16
+// consecutive products in one fmaf chain from 0, then the lanes' sums by the shfl_xor tree. Each warp owns the rows o = warp mod 8; a lane's 16 inputs
+// stay in registers (they do not depend on o) and the rows go through in batches of 8 whose 128-bit weight loads are all issued first: the step
+// is a chain of loads, not arithmetic. The order of every sum is the kernel's original one.
 __global__ void __launch_bounds__(256) markov_step_kernel(int step, const int* __restrict__ drafts, bf16* __restrict__ state,
                                                           const bf16* __restrict__ w1, const bf16* __restrict__ wlo,
                                                           const float* __restrict__ ctx_raw, const bf16* __restrict__ brnn,
                                                           bf16* __restrict__ latent) {
-    __shared__ float inp[RNN_LO];
+    gbp_pdl::pdl_wait();  // PDL: the drafts and the state are the predecessors' outputs
+    gbp_pdl::pdl_trigger();
     __shared__ float raw[RNN_OUT];
     const int b = blockIdx.x, tid = threadIdx.x;
     const int prev = drafts[b * BLK + step - 1];
-    inp[tid] = bf(state[(size_t)b * RANK + tid]);
-    inp[RANK + tid] = bf(w1[(size_t)prev * RANK + tid]);
-    __syncthreads();
     const int w = tid >> 5, lane = tid & 31;
-    const float* ctx = ctx_raw + ((size_t)b * (BLK - 1) + step - 1) * RNN_OUT;
-    for (int o = w; o < RNN_OUT; o += 8) {
-        const bf16* wr = wlo + (size_t)o * RNN_LO + lane * 16;
-        float part = 0.f;
+    // the lane's inputs: state[16 lane ..] for lanes 0..15, w1[prev][16 (lane - 16) ..] for lanes 16..31
+    const bf16* src = lane < 16 ? state + (size_t)b * RANK + lane * 16 : w1 + (size_t)prev * RANK + (lane - 16) * 16;
+    float x[16];
+    {
+        const uint4 a = __ldg(reinterpret_cast<const uint4*>(src)), c = __ldg(reinterpret_cast<const uint4*>(src + 8));
+        const bf16* pa = reinterpret_cast<const bf16*>(&a);
+        const bf16* pc = reinterpret_cast<const bf16*>(&c);
 #pragma unroll
-        for (int k = 0; k < 16; ++k) part = __fmaf_rn(inp[lane * 16 + k], bf(wr[k]), part);
-        part = warp_sum_f(part);
-        if (lane == 0) raw[o] = __fadd_rn(part, __fadd_rn(ctx[o], bf(brnn[o])));
+        for (int k = 0; k < 8; ++k) {
+            x[k] = bf(pa[k]);
+            x[8 + k] = bf(pc[k]);
+        }
+    }
+    const float* ctx = ctx_raw + ((size_t)b * (BLK - 1) + step - 1) * RNN_OUT;
+#pragma unroll 1
+    for (int j0 = 0; j0 < RNN_OUT / 8; j0 += 8) {
+        uint4 u[8][2];
+        float add[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int o = w + 8 * (j0 + r);
+            const bf16* wr = wlo + (size_t)o * RNN_LO + lane * 16;
+            u[r][0] = __ldg(reinterpret_cast<const uint4*>(wr));
+            u[r][1] = __ldg(reinterpret_cast<const uint4*>(wr + 8));
+            add[r] = __fadd_rn(ctx[o], bf(brnn[o]));
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const bf16* p0 = reinterpret_cast<const bf16*>(&u[r][0]);
+            const bf16* p1 = reinterpret_cast<const bf16*>(&u[r][1]);
+            float part = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) part = __fmaf_rn(x[k], bf(p0[k]), part);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) part = __fmaf_rn(x[8 + k], bf(p1[k]), part);
+            part = warp_sum_f(part);
+            if (lane == 0) raw[w + 8 * (j0 + r)] = __fadd_rn(part, add[r]);
+        }
     }
     __syncthreads();
+    const float st_in = bf(state[(size_t)b * RANK + tid]);
     const float g = rbf(raw[tid]);
     const float gate = rbf((float)(1.0 / (1.0 + exp(-(double)g))));
     const float cand = rbf((float)tanh((double)rbf(raw[RANK + tid])));
     const float out = rbf(raw[2 * RANK + tid]);
-    const float keep = rbf(__fmul_rn(gate, inp[tid]));
+    const float keep = rbf(__fmul_rn(gate, st_in));
     const float upd = rbf(__fmul_rn(rbf(__fsub_rn(1.f, gate)), cand));
     state[(size_t)b * RANK + tid] = tobf(__fadd_rn(keep, upd));
     latent[(size_t)b * RANK + tid] = tobf_d(tanh((double)out));
 }
 
-// grid (ceil(n / 8), B), 256 threads (a warp a vocabulary row): logits [b][v] (f32 holding bf16 values).
-__global__ void __launch_bounds__(256) markov_logits_kernel(int step, const bf16* __restrict__ latent, const bf16* __restrict__ fold_w,
-                                                            const bf16* __restrict__ fold_b, const bf16* __restrict__ base, int n,
-                                                            int col_base, int valid, float* __restrict__ logits) {
-    __shared__ float lat[RANK];
-    const int b = blockIdx.y, tid = threadIdx.x;
-    lat[tid] = bf(latent[(size_t)b * RANK + tid]);
-    __syncthreads();
-    const int v = blockIdx.x * 8 + (tid >> 5), lane = tid & 31;
-    if (v >= n) return;
-    const uint4 u = *reinterpret_cast<const uint4*>(fold_w + (size_t)v * RANK + lane * 8);
-    const bf16* wb = reinterpret_cast<const bf16*>(&u);
-    float part = 0.f;
+// grid (ceil(n / 256), ceil(B / 4)), 256 threads: logits [b][v] (f32 holding bf16 values) of up to 4 requests. A warp owns 32 consecutive vocabulary
+// rows: row by row one 128-bit weight load a lane (8 of the 256 products), the lane's 8 products in one fmaf chain from 0, the lanes' sums by the
+// shfl_xor tree (every lane ends with the same bits), and the row's sum is kept by lane (row mod 32); then ALL 32 lanes run the epilogue (the
+// double-precision tanh) on their own row. A loaded row serves every request of the block. The order of every sum is the kernel's original one.
+constexpr int ML_WARPS = 8;
+constexpr int ML_ROWS_WARP = 32;
+constexpr int ML_ROWS = ML_WARPS * ML_ROWS_WARP;
+constexpr int ML_REQS = 4;
+__global__ void __launch_bounds__(ML_WARPS * 32) markov_logits_kernel(int step, const bf16* __restrict__ latent, const bf16* __restrict__ fold_w,
+                                                                      const bf16* __restrict__ fold_b, const bf16* __restrict__ base, int n,
+                                                                      int col_base, int valid, int reqs, float* __restrict__ logits) {
+    gbp_pdl::pdl_wait();  // PDL: the latent is the predecessor's output
+    gbp_pdl::pdl_trigger();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int b0 = blockIdx.y * ML_REQS;
+    const int nb = min(ML_REQS, reqs - b0);
+    const int v0 = blockIdx.x * ML_ROWS + warp * ML_ROWS_WARP;
+    if (v0 >= n) return;  // warp-uniform
+    float lat[ML_REQS][8];
 #pragma unroll
-    for (int k = 0; k < 8; ++k) part = __fmaf_rn(lat[lane * 8 + k], bf(wb[k]), part);
-    part = warp_sum_f(part);
-    if (lane) return;
-    const float bias = rbf(__fadd_rn(part, bf(fold_b[v])));
-    const float x = rbf(__fadd_rn(bf(base[((size_t)b * BLK + step) * n + v]), bias));
-    const float lg = rbf((float)(30.0 * tanh((double)x / 30.0)));
-    logits[(size_t)b * n + v] = col_base + v >= valid ? __int_as_float(0xff800000) : lg;
+    for (int bi = 0; bi < ML_REQS; ++bi) {
+        if (bi < nb) {
+            const uint4 u = __ldg(reinterpret_cast<const uint4*>(latent + (size_t)(b0 + bi) * RANK + lane * 8));
+            const bf16* p = reinterpret_cast<const bf16*>(&u);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) lat[bi][k] = bf(p[k]);
+        } else {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) lat[bi][k] = 0.f;
+        }
+    }
+    float mine[ML_REQS] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int j0 = 0; j0 < ML_ROWS_WARP; j0 += 8) {
+        uint4 u[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int v = v0 + j0 + r;
+            u[r] = v < n ? __ldg(reinterpret_cast<const uint4*>(fold_w + (size_t)v * RANK + lane * 8)) : make_uint4(0u, 0u, 0u, 0u);
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const bf16* wb = reinterpret_cast<const bf16*>(&u[r]);
+#pragma unroll
+            for (int bi = 0; bi < ML_REQS; ++bi) {
+                if (bi < nb) {  // warp-uniform
+                    float part = 0.f;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) part = __fmaf_rn(lat[bi][k], bf(wb[k]), part);
+                    part = warp_sum_f(part);
+                    mine[bi] = lane == j0 + r ? part : mine[bi];
+                }
+            }
+        }
+    }
+    const int v = v0 + lane;
+    if (v < n) {
+        const float fb = bf(fold_b[v]);
+#pragma unroll
+        for (int bi = 0; bi < ML_REQS; ++bi) {
+            if (bi < nb) {
+                const float bias = rbf(__fadd_rn(mine[bi], fb));
+                const float x = rbf(__fadd_rn(bf(base[((size_t)(b0 + bi) * BLK + step) * n + v]), bias));
+                logits[(size_t)(b0 + bi) * n + v] =
+                    col_base + v >= valid ? __int_as_float(0xff800000) : rbf((float)(30.0 * tanh((double)x / 30.0)));
+            }
+        }
+    }
 }
 
 // fold_w [n][256] = bf16(U . W_out), fold_b [n] = bf16(U . b_out), in double. grid ceil(n / 32), 256 threads.
@@ -697,9 +778,9 @@ GB_EXPORT int gb_i2d_markov_step(int step, const int* drafts, int reqs, void* st
                                  const void* brnn, void* latent, void* stream) {
     if (step < 1 || step >= BLK || reqs < 0 || !drafts || !state || !w1 || !wlo || !ctx_raw || !brnn || !latent) I2D_BAD();
     if (reqs == 0) return 0;
-    markov_step_kernel<<<(unsigned)reqs, 256, 0, gb_stream(stream)>>>(step, drafts, static_cast<bf16*>(state), static_cast<const bf16*>(w1),
-                                                                      static_cast<const bf16*>(wlo), ctx_raw, static_cast<const bf16*>(brnn),
-                                                                      static_cast<bf16*>(latent));
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), markov_step_kernel, dim3((unsigned)reqs), dim3(256), 0, gb_stream(stream), step, drafts,
+                        static_cast<bf16*>(state), static_cast<const bf16*>(w1), static_cast<const bf16*>(wlo), ctx_raw,
+                        static_cast<const bf16*>(brnn), static_cast<bf16*>(latent));
     return GB_CHECK_LAUNCH();
 }
 
@@ -707,9 +788,9 @@ GB_EXPORT int gb_i2d_markov_logits(int step, const void* latent, int reqs, const
                                    int col_base, int valid, float* logits, void* stream) {
     if (step < 1 || step >= BLK || reqs < 0 || n < 1 || !latent || !fold_w || !fold_b || !base || !logits) I2D_BAD();
     if (reqs == 0) return 0;
-    markov_logits_kernel<<<dim3((unsigned)((n + 7) / 8), (unsigned)reqs), 256, 0, gb_stream(stream)>>>(
-        step, static_cast<const bf16*>(latent), static_cast<const bf16*>(fold_w), static_cast<const bf16*>(fold_b),
-        static_cast<const bf16*>(base), n, col_base, valid, logits);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), markov_logits_kernel, dim3((unsigned)((n + ML_ROWS - 1) / ML_ROWS), (unsigned)((reqs + ML_REQS - 1) / ML_REQS)),
+                        dim3(ML_WARPS * 32), 0, gb_stream(stream), step, static_cast<const bf16*>(latent), static_cast<const bf16*>(fold_w),
+                        static_cast<const bf16*>(fold_b), static_cast<const bf16*>(base), n, col_base, valid, reqs, logits);
     return GB_CHECK_LAUNCH();
 }
 
