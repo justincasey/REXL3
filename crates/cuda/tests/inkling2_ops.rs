@@ -185,7 +185,16 @@ fn linear_rows_are_invariant_across_row_counts_and_kernels() {
     let mut r = Rng(12);
     // k: 4,608 (8 segments of 576), 1,536 (2 of 768), 2,304 (4 of 576): the staged wide kernel's shapes; 1,568 (one segment of 1,568, not a
     // multiple of 64): the first wide kernel's
-    for (m, k, n) in [(200usize, 4608usize, 200usize), (150, 1536, 100), (140, 2304, 70), (130, 1568, 90)] {
+    // m = 1,157 is 10 row blocks: a full group of 8 and a tail of 2 in the wide kernels' block order (`wide_block`), against the narrow kernels, which
+    // have no such order; the others are a single partial group
+    for (m, k, n) in [
+        (200usize, 4608usize, 200usize),
+        (150, 1536, 100),
+        (140, 2304, 70),
+        (130, 1568, 90),
+        (1157, 4608, 200),
+        (1157, 1536, 130),
+    ] {
         let x = rand_bf16(&mut r, m * k, 2.0);
         let w = rand_bf16(&mut r, n * k, 0.03);
         let (xd, wd) = (up_bf16(&x), up_bf16(&w));
