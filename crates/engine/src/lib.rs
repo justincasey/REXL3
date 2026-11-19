@@ -874,10 +874,6 @@ pub struct Engine<B: Backend> {
     learn: bool,
     /// The margin table of each sampling mode when not learning (built once: it never changes).
     frozen_margin: [MarginTable; 2],
-    /// Per-round decay of a stream's acceptance curve and the pseudo-trials of class prior behind each of its positions
-    /// (`with_curve_estimator`).
-    curve_decay: f64,
-    curve_prior_weight: f64,
     round_cost: RoundCost,
     make_drafter: Box<dyn Fn() -> Box<dyn Drafter>>,
     active: Vec<Seq>,
@@ -958,8 +954,6 @@ impl<B: Backend> Engine<B> {
             policy: BudgetPolicy::Legacy,
             learn: false,
             frozen_margin: Mode::ALL.map(|_| MarginTable::measured(MARGIN_PRIOR_WEIGHT)),
-            curve_decay: 0.9,
-            curve_prior_weight: PRIOR_WEIGHT,
             round_cost,
             make_drafter,
             active: Vec::new(),
@@ -998,17 +992,6 @@ impl<B: Backend> Engine<B> {
     pub fn with_budget(mut self, policy: BudgetPolicy, cost: RoundCost) -> Self {
         self.policy = policy;
         self.round_cost = cost;
-        self
-    }
-
-    /// How a stream's measured acceptance by draft position is estimated for the `Curve`, `Plan`, `Margin` and `Scored` policies:
-    /// `decay` multiplies every count on each round (the default 0.9 remembers about ten rounds, so a deep position that is rarely
-    /// reached keeps almost none of its own evidence), `prior_weight` is the pseudo-trials of the class prior behind each position
-    /// (the default 4). Only the number of drafts a stream is offered changes, never a byte of a reply.
-    pub fn with_curve_estimator(mut self, decay: f64, prior_weight: f64) -> Self {
-        assert!(decay > 0.0 && decay <= 1.0 && prior_weight > 0.0, "decay in (0, 1] and a positive prior weight");
-        self.curve_decay = decay;
-        self.curve_prior_weight = prior_weight;
         self
     }
 
@@ -1617,7 +1600,7 @@ impl<B: Backend> Engine<B> {
             prompt_len: p.req.prompt.len(),
             req: p.req,
             stats: AcceptStats::new(0.5, 4.0, 0.9),
-            curve: AcceptCurve::new(self.curve_decay),
+            curve: AcceptCurve::new(0.9),
             cal: Calibration::new(0.9),
             drafter,
             draft: req_draft,
@@ -1998,10 +1981,9 @@ impl<B: Backend> Engine<B> {
         // How many drafts to ask of the drafter for each stream. `Plan` decides this now, from measured acceptance and the cost of
         // the draft itself, so a short plan saves draft work; the others ask for everything and trim after the draft has run.
         let priors = if self.policy == BudgetPolicy::Legacy { None } else { Some(self.priors()) };
-        let prior_weight = self.curve_prior_weight;
         let curve_demands = |s: &Seq, drafts: usize| -> Demand {
             let prior = &priors.as_ref().expect("a measured policy has priors")[s.mode as usize];
-            Demand::from_conditional(&s.curve.curve(prior, prior_weight), drafts).with_kv_tokens(s.tokens.len() as u64)
+            Demand::from_conditional(&s.curve.curve(prior, PRIOR_WEIGHT), drafts).with_kv_tokens(s.tokens.len() as u64)
         };
         let ask_max: Vec<usize> = if self.policy.plans_before_the_draft() {
             let demands: Vec<Demand> = self.active.iter().zip(&maxes).map(|(s, &m)| curve_demands(s, m)).collect();
@@ -2343,7 +2325,7 @@ impl<B: Backend> Engine<B> {
                 Cand { tree, model, probs, copied, from_lattice: true }
             } else {
                 let k = p.tokens.len().min(maxes[i]);
-                let demand = Demand::from_conditional(&s.curve.curve(&priors[s.mode as usize], self.curve_prior_weight), k);
+                let demand = Demand::from_conditional(&s.curve.curve(&priors[s.mode as usize], PRIOR_WEIGHT), k);
                 let model: Vec<f64> = (1..=k).map(|j| demand.marginal(j)).collect();
                 Cand {
                     tree: DraftTree::chain(&p.tokens[..k]),
