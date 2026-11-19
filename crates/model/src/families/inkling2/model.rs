@@ -583,7 +583,7 @@ impl Inkling2Rank {
             b,
             rows: rows_plan,
             rows_b: rows_plan_b,
-            cs: Stream::new_nonblocking_high_priority()?,
+            cs: Stream::new_nonblocking()?,
             ev_c: Event::new()?,
             ev_m: [Event::new()?, Event::new()?],
             ascr,
