@@ -203,6 +203,15 @@ pub fn item_cap(pairs: usize, experts: usize) -> usize {
     (pairs + 15 * e) / 16 / 4 + e + 1
 }
 
+/// The most work items each class (1 tile, 2 tiles, 3-4 tiles of one expert) can hold for `pairs` picks over `experts` experts: the blocks a class's
+/// launch needs along its items (the lists keep the scratch's `cap` stride, which is priced for the widest chunk). An expert is one item of class A or B
+/// at most, so those hold `min(experts, pairs)`; class C holds the `item_cap` bound (its full 4-tile groups plus a 3-tile remainder an expert). A pick
+/// outside `0..experts` (another rank's) belongs to no expert and counts toward none.
+pub fn class_grid(pairs: usize, experts: usize) -> [usize; 3] {
+    let ab = experts.min(pairs).max(1);
+    [ab, ab, item_cap(pairs, experts).max(1)]
+}
+
 /// Rows of the sorted order at most: every expert's pairs padded to whole 16-row tiles.
 pub fn padded_rows(pairs: usize, experts: usize) -> usize {
     (pairs + 15 * experts.min(pairs)).div_ceil(16) * 16
