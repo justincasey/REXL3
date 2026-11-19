@@ -1161,3 +1161,127 @@ fn bench_l2_pieces() {
         println!("first {mb:2} MB loaded: the linear cold {cold:6.1} us, after the load {warm:6.1} us; the load {touch:6.1} us");
     }
 }
+
+use core::ffi::c_void;
+
+extern "C" {
+    fn gb_i2d_markov_step(
+        step: i32,
+        drafts: *const i32,
+        reqs: i32,
+        state: *mut c_void,
+        w1: *const c_void,
+        wlo: *const c_void,
+        ctx_raw: *const f32,
+        brnn: *const c_void,
+        latent: *mut c_void,
+        stream: *mut c_void,
+    ) -> i32;
+    fn gb_i2d_markov_logits(
+        step: i32,
+        latent: *const c_void,
+        reqs: i32,
+        fold_w: *const c_void,
+        fold_b: *const c_void,
+        base: *const c_void,
+        n: i32,
+        col_base: i32,
+        valid: i32,
+        logits: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
+}
+
+/// The DSpark drafter's Markov walk kernels on synthetic data (the shapes of one rank: 50,256 vocabulary columns, rank 256, 768 recurrence outputs),
+/// 7 steps for `reqs` requests: microseconds of each kernel (L2 as the walk leaves it) and the FNV hashes of the state, latent and logits after the
+/// walk, which any rewrite of the kernels must reproduce.
+#[test]
+#[ignore]
+fn bench_markov_walk() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let (n, rank, vocab, out) = (50_256usize, 256usize, 200_058usize, 768usize);
+    let mut r = Rng(31);
+    let bits16 = |v: &[f64]| -> Vec<u16> { bits(v) };
+    let t = EventTimer::new(2).unwrap();
+    for reqs in [1usize, 4] {
+        let w1 = up_bf16(&rand_bf16(&mut r, vocab * rank, 0.5));
+        let wlo = up_bf16(&rand_bf16(&mut r, out * 2 * rank, 0.05));
+        let brnn = up_bf16(&rand_bf16(&mut r, out, 0.1));
+        let fold_w = up_bf16(&rand_bf16(&mut r, n * rank, 0.1));
+        let fold_b = up_bf16(&rand_bf16(&mut r, n, 0.1));
+        let base = up_bf16(&rand_bf16(&mut r, reqs * 8 * n, 2.0));
+        let ctx: Vec<f32> = (0..reqs * 7 * out).map(|i| ((i * 2654435761usize) % 1000) as f32 / 500.0 - 1.0).collect();
+        let ctx = up(&ctx);
+        let drafts_h: Vec<i32> = (0..reqs * 8).map(|i| ((i * 40503 + 17) % vocab) as i32).collect();
+        let drafts = up(&drafts_h);
+        let _ = bits16;
+        let mut state = DevBuf::zeroed(reqs * rank * 2).unwrap();
+        let mut latent = DevBuf::zeroed(reqs * rank * 2).unwrap();
+        let mut logits = DevBuf::zeroed(reqs * n * 4).unwrap();
+        let (mut us_step, mut us_logits) = (0f64, 0f64);
+        let iters = 20;
+        for it in 0..iters + 1 {
+            state.memset_range_async(0, reqs * rank * 2, 0, &st).unwrap();
+            let (mut a, mut b) = (0f64, 0f64);
+            for step in 1..8 {
+                t.record(0, &st).unwrap();
+                unsafe {
+                    assert_eq!(
+                        gb_i2d_markov_step(
+                            step,
+                            drafts.ptr() as *const i32,
+                            reqs as i32,
+                            state.ptr(),
+                            w1.ptr(),
+                            wlo.ptr(),
+                            ctx.ptr() as *const f32,
+                            brnn.ptr(),
+                            latent.ptr(),
+                            st.raw()
+                        ),
+                        0
+                    );
+                }
+                t.record(1, &st).unwrap();
+                a += t.ms(0, 1).unwrap() as f64 * 1000.0;
+                t.record(0, &st).unwrap();
+                unsafe {
+                    assert_eq!(
+                        gb_i2d_markov_logits(
+                            step,
+                            latent.ptr(),
+                            reqs as i32,
+                            fold_w.ptr(),
+                            fold_b.ptr(),
+                            base.ptr(),
+                            n as i32,
+                            150_000,
+                            200_000,
+                            logits.ptr() as *mut f32,
+                            st.raw()
+                        ),
+                        0
+                    );
+                }
+                t.record(1, &st).unwrap();
+                b += t.ms(0, 1).unwrap() as f64 * 1000.0;
+            }
+            if it > 0 {
+                us_step += a / 7.0 / iters as f64;
+                us_logits += b / 7.0 / iters as f64;
+            }
+        }
+        st.sync().unwrap();
+        let h = |buf: &DevBuf, bytes: usize| -> u64 {
+            let v: Vec<u8> = dl_raw::<u8>(buf, bytes, &st);
+            v.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+        };
+        println!(
+            "markov walk reqs={reqs}: step {us_step:.1} us, logits {us_logits:.1} us (a step each, mean of 7) | state {:016x} latent {:016x} logits {:016x}",
+            h(&state, reqs * rank * 2),
+            h(&latent, reqs * rank * 2),
+            h(&logits, reqs * n * 4)
+        );
+    }
+}
