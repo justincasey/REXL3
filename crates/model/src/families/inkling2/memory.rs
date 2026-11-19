@@ -209,6 +209,8 @@ pub fn step_items(cfg: &Inkling2Config, tp: Tp, opts: &MemoryOptions) -> Result<
         ("attn_out", rows * q_cols * BF16),
         ("attn_scratch", attn::Scratch::bytes_for(rows as usize, partial_cap(opts)) as u64),
         ("attn_rows", rows * 8 + attn::Rows::plan_bytes(rows as usize) as u64),
+        // the second lane's row plan (a prefill chunk run as two lanes, `Inkling2Rank::forward_lanes`)
+        ("attn_rows_lane", rows * 8 + attn::Rows::plan_bytes(rows as usize) as u64),
         ("prefill_kv_record", p * kv * BF16),
         ("partial", rows * h * F32),
         ("conv_out", rows * h * BF16),

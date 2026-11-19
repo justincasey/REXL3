@@ -49,8 +49,8 @@ use gb_cuda::moe_owned::OwnScratch;
 use gb_cuda::moe_prefill::PrefillScratch;
 use gb_cuda::nccl::NcclComm;
 use gb_cuda::nemotron_attn::NemoKv;
-use gb_cuda::rt::HostStage;
-use gb_cuda::{glue, CudaError, DevBuf, Stream};
+use gb_cuda::rt::{Event, HostStage};
+use gb_cuda::{glue, graph, CudaError, DevBuf, Stream};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -297,6 +297,13 @@ pub struct Inkling2Rank {
     table_dirty: bool,
     b: Bufs,
     rows: Rows,
+    /// The row plan of a two-lane prefill chunk's second lane (`rows` is the first's).
+    rows_b: Rows,
+    /// The comm stream of a two-lane prefill chunk, and the events between it and `st`: `ev_c` hands a lane's partial to it, `ev_m[lane]`
+    /// hands the sum back.
+    cs: Stream,
+    ev_c: Event,
+    ev_m: [Event; 2],
     ascr: attn::Scratch,
     moe_dec: MoeScratch,
     moe_pf: PrefillScratch,
@@ -316,9 +323,10 @@ pub struct Inkling2Rank {
     pub buffer_bytes: u64,
 }
 
+/// A zeroed buffer, as a view of a block of its own so that a lane's rows can be carved out of it (`DevBuf::subview`).
 fn alloc(bytes: u64, total: &mut u64) -> Result<DevBuf, CudaError> {
     *total += bytes;
-    DevBuf::zeroed(bytes as usize)
+    DevBuf::zeroed_view(bytes as usize)
 }
 
 /// `(&v[i], &mut v[j])` for `i != j`.
@@ -331,6 +339,43 @@ fn pair(v: &mut [DevBuf], i: usize, j: usize) -> (&DevBuf, &mut DevBuf) {
         let (a, b) = v.split_at_mut(i);
         (&b[0], &mut a[j])
     }
+}
+
+/// Rows from which a prefill chunk runs as two lanes (below it the chunk is one lane, as a window is).
+const LANE_MIN_ROWS: usize = 1024;
+
+/// Rows of the first of a chunk's two lanes: half of them, up to the 16-row tile.
+fn lane_split(rows: usize) -> usize {
+    rows.div_ceil(2).div_ceil(16) * 16
+}
+
+/// One lane of a prefill chunk run in two (`forward_lanes`): a contiguous run of the chunk's rows as views of the step buffers
+/// (`row0` the first row of the chunk it holds), and the residual bookkeeping of its own walk through the layers.
+struct Lane {
+    row0: usize,
+    n: usize,
+    /// 0: the rows plan `rows`, 1: `rows_b`; also the lane's `ev_m` event and its commit descriptor.
+    which: usize,
+    ids: DevBuf,
+    res: Vec<DevBuf>,
+    xq: DevBuf,
+    xk: DevBuf,
+    xv: DevBuf,
+    xm: DevBuf,
+    qb: DevBuf,
+    kb: DevBuf,
+    vb: DevBuf,
+    ao: DevBuf,
+    part: DevBuf,
+    aconv: DevBuf,
+    desc: DevBuf,
+    cdesc: DevBuf,
+    rlogits: DevBuf,
+    pick: DevBuf,
+    wts: DevBuf,
+    /// The completed blocks and the running partial block, as in `forward`.
+    blk: Vec<usize>,
+    p: usize,
 }
 
 impl Inkling2Rank {
@@ -429,6 +474,8 @@ impl Inkling2Rank {
             tids: alloc(wr * MAX_CANDIDATES as u64 * 4, &mut total)?,
         };
         let rows_plan = Rows::with_capacity(rows)?;
+        total += (rows * 8 + Rows::plan_bytes(rows)) as u64;
+        let rows_plan_b = Rows::with_capacity(rows)?;
         total += (rows * 8 + Rows::plan_bytes(rows)) as u64;
         let cap = memory::partial_cap(&mo);
         let ascr = attn::Scratch::new(rows, cap)?;
@@ -535,6 +582,10 @@ impl Inkling2Rank {
             table_dirty: false,
             b,
             rows: rows_plan,
+            rows_b: rows_plan_b,
+            cs: Stream::new_nonblocking()?,
+            ev_c: Event::new()?,
+            ev_m: [Event::new()?, Event::new()?],
             ascr,
             moe_dec,
             moe_pf,
@@ -767,8 +818,8 @@ impl Inkling2Rank {
         }
     }
 
-    /// Prepares a step: pages, the row plan, the token ids and the conv descriptors.
-    fn prepare(&mut self, b: &RowBatch, segs: &[(usize, usize, usize, usize)], window: bool) -> Result<(), ModelError> {
+    /// Gives every segment's slot the pages its rows reach, and uploads the block table when a page was added.
+    fn ensure_pages(&mut self, segs: &[(usize, usize, usize, usize)]) -> Result<(), ModelError> {
         for &(slot, _, n, first) in segs {
             let before = self.tables.blocks_of(slot).len();
             self.tables.ensure(slot, first + n).map_err(|e| match e {
@@ -781,7 +832,12 @@ impl Inkling2Rank {
             })?;
             self.table_dirty |= self.tables.blocks_of(slot).len() != before;
         }
-        self.upload_table()?;
+        self.upload_table()
+    }
+
+    /// Prepares a step: pages, the row plan, the token ids and the conv descriptors.
+    fn prepare(&mut self, b: &RowBatch, segs: &[(usize, usize, usize, usize)], window: bool) -> Result<(), ModelError> {
+        self.ensure_pages(segs)?;
         self.stage.upload(&mut self.b.ids, &b.ids, &self.st)?;
         self.rows.upload_on(&b.row_slot, &b.positions, &self.st)?;
         let mut desc = Vec::with_capacity(b.rows);
@@ -1012,6 +1068,264 @@ impl Inkling2Rank {
         Ok(())
     }
 
+    // ---- a prefill chunk in two lanes
+    //
+    // A wide chunk of one prompt is run as two consecutive row lanes (rows `0..na` and `na..n`: two chunks, which the arithmetic does not
+    // tell from one: the rows' bits do not depend on the chunk's width) whose layers are interleaved on the compute stream, so that one
+    // lane's all-reduces (on the comm stream, over views of its rows of `b.part`) run while the other lane computes:
+    //
+    // ```text
+    // layer l:  A.pre   -> ar1(A) .. B.pre -> ar1(B) .. A.mid -> ar2(A) .. B.mid -> ar2(B) .. A.post(l) A.pre(l+1) ..
+    //           (ar1 = after W_o, ar2 = after the MoE; pre = through W_o, mid = attn_sconv .. MoE, post = mlp_sconv)
+    // ```
+    //
+    // Compute ops of the two lanes never overlap each other (one stream: the MoE and attention scratch is shared), and the lane B
+    // op of layer `l` runs after the lane A op of layer `l`, so the K/V, rings and conv states B reads are A's of the same layer. Every
+    // rank issues the four collectives of a layer in this order: the comm stream runs them one at a time, on the one staging.
+
+    /// Whether a prefill chunk runs as two lanes: one prompt's rows without images, no oracle dump, wide enough to split.
+    fn lanes_apply(&self, b: &RowBatch, segs: &[(usize, usize, usize, usize)], splices: &[Inkling2Splice]) -> bool {
+        splices.is_empty() && self.dump.is_none() && segs.len() == 1 && b.rows >= LANE_MIN_ROWS
+    }
+
+    /// `prepare` of a chunk run as two lanes: pages and ids as a whole, the row plans, descriptors and commit descriptors per lane
+    /// (a lane's rows numbered from 0 within it, as its own chunk's are).
+    fn prepare_lanes(&mut self, b: &RowBatch, seg: &(usize, usize, usize, usize), na: usize) -> Result<(), ModelError> {
+        let &(slot, _, n, first) = seg;
+        self.ensure_pages(&[*seg])?;
+        self.stage.upload(&mut self.b.ids, &b.ids, &self.st)?;
+        self.rows.upload_on(&b.row_slot[..na], &b.positions[..na], &self.st)?;
+        self.rows_b.upload_on(&b.row_slot[na..], &b.positions[na..], &self.st)?;
+        debug_assert_eq!(b.positions[na] as usize, first + na);
+        let nb = n - na;
+        let mut desc = Vec::with_capacity(n);
+        desc.extend((0..na).map(|j| RowDesc { slot: slot as i32, j: j as i32 }));
+        desc.extend((0..nb).map(|j| RowDesc { slot: slot as i32, j: j as i32 }));
+        self.stage.upload(&mut self.b.desc, &desc, &self.st)?;
+        let cds = [
+            CommitDesc { slot: slot as i32, row0: 0, accepted: na as i32, _pad: 0 },
+            CommitDesc { slot: slot as i32, row0: 0, accepted: nb as i32, _pad: 0 },
+        ];
+        self.stage.upload(&mut self.b.cdesc, &cds, &self.st)?;
+        Ok(())
+    }
+
+    /// Lane `which` (0: rows `0..na`, 1: the rest) of the step buffers: views of its rows.
+    fn lane(&self, which: usize, row0: usize, n: usize) -> Lane {
+        let c = &self.cfg;
+        let (h, b) = (c.hidden, &self.b);
+        let q_cols = c.heads / self.tp.ranks * c.head_dim;
+        let rows_of = |buf: &DevBuf, per_row: usize| buf.subview(row0 * per_row, n * per_row);
+        Lane {
+            row0,
+            n,
+            which,
+            ids: rows_of(&b.ids, 4),
+            res: b.res.iter().map(|x| rows_of(x, h * 2)).collect(),
+            xq: rows_of(&b.xq, h * 2),
+            xk: rows_of(&b.xk, h * 2),
+            xv: rows_of(&b.xv, h * 2),
+            xm: rows_of(&b.xm, h * 2),
+            qb: rows_of(&b.qb, QB_LD * 2),
+            kb: rows_of(&b.kb, KB_LD * 2),
+            vb: rows_of(&b.vb, KB_LD * 2),
+            ao: rows_of(&b.ao, q_cols * 2),
+            part: rows_of(&b.part, h * 4),
+            aconv: rows_of(&b.aconv, h * 2),
+            desc: rows_of(&b.desc, 8),
+            cdesc: b.cdesc.subview(which * 16, 16),
+            rlogits: rows_of(&b.rlogits, c.experts * 4),
+            pick: rows_of(&b.pick, c.experts_per_tok * 4),
+            wts: rows_of(&b.wts, c.experts_per_tok * 4),
+            blk: Vec::with_capacity(c.layers / c.attn_res.block),
+            p: 0,
+        }
+    }
+
+    /// The forward of a chunk of `n` rows as two lanes of `na` and `n - na` rows (see above): the final norm output lands in `b.xq`
+    /// `[n, hidden]` as in [`Inkling2Rank::forward`], every row's 8 drafter features in its taps.
+    fn forward_lanes(&mut self, n: usize, na: usize) -> Result<(), ModelError> {
+        let (layers, h, vocab_n, eps) = (self.cfg.layers, self.cfg.hidden, self.cfg.vocab, self.cfg.rms_norm_eps);
+        let mut lanes = [self.lane(0, 0, na), self.lane(1, na, n - na)];
+        // SAFETY: every pointer is a live device buffer (a view of the step buffers) of the lane's rows
+        unsafe {
+            for ln in &lanes {
+                glue::embed(self.w.embed.ptr(), ln.ids.ptr(), ln.res[0].ptr(), ln.n, h, vocab_n, &self.st)?;
+                glue::rmsnorm(ln.res[0].ptr(), self.w.embed_norm_f32.ptr(), ln.res[0].ptr(), ln.n, h, eps, &self.st)?;
+            }
+        }
+        for l in 0..layers {
+            for k in 0..2 {
+                if l > 0 {
+                    self.lane_post(&mut lanes[k], l - 1)?;
+                }
+                self.lane_pre(&mut lanes[k], l)?;
+                self.lane_reduce(&mut lanes[k])?;
+            }
+            for k in 0..2 {
+                self.lane_mid(&mut lanes[k], l)?;
+                self.lane_reduce(&mut lanes[k])?;
+            }
+        }
+        for ln in lanes.iter_mut() {
+            self.lane_post(ln, layers - 1)?;
+        }
+        // the final mix and norm, per lane into its rows of `b.xq`
+        let (st, w) = (&self.st, &self.w);
+        for ln in lanes.iter_mut() {
+            let srcs: Vec<&DevBuf> = ln.blk.iter().map(|&i| &ln.res[i]).chain([&ln.res[ln.p]]).collect();
+            mix(&srcs, None, &w.output_query, &[&w.norm], &mut [&mut ln.xq], ln.n, h, h, h, st)?;
+            if let Some(d) = self.draft.as_mut() {
+                let dst = (dspark::TAPS - 1) * h * 2 + ln.row0 * TAP_ROW * 2;
+                d.taps.copy_2d_from(dst, TAP_ROW * 2, &ln.xq, 0, h * 2, h * 2, ln.n, st)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The lane's all-reduce of `part`, on the comm stream once the compute stream's work on it is queued; the compute stream waits for
+    /// `ev_m[lane]` before it reads the result.
+    fn lane_reduce(&mut self, ln: &mut Lane) -> Result<(), ModelError> {
+        self.ev_c.record(&self.st)?;
+        graph::wait(&self.cs, &self.ev_c)?;
+        self.comm.sum(&mut ln.part, ln.n * self.cfg.hidden, &self.cs)?;
+        self.ev_m[ln.which].record(&self.cs)?;
+        Ok(())
+    }
+
+    /// Layer `l` of a lane through the attention output projection (its rank partial lands in `part`).
+    fn lane_pre(&mut self, ln: &mut Lane, l: usize) -> Result<(), ModelError> {
+        let c = &self.cfg;
+        let (h, n, st, w) = (c.hidden, ln.n, &self.st, &self.w);
+        let lw = &w.layers[l];
+        let rows = if ln.which == 0 { &self.rows } else { &self.rows_b };
+        // the drafter's feature: the partial block entering this layer, as stored
+        if let Some(d) = self.draft.as_mut() {
+            if let Some(k) = d.tap_of[l] {
+                d.taps.copy_2d_from(k * h * 2 + ln.row0 * TAP_ROW * 2, TAP_ROW * 2, &ln.res[ln.p], 0, h * 2, h * 2, n, st)?;
+            }
+        }
+        // the attention input(s)
+        if l == 0 {
+            let g = lw.attn_norm_f32.as_ref().expect("layer 0 keeps its attn_norm as f32");
+            // SAFETY: as in `forward_lanes`
+            unsafe { glue::rmsnorm(ln.res[ln.p].ptr(), g.ptr(), ln.xq.ptr(), n, h, c.rms_norm_eps, st)? };
+        } else {
+            let srcs: Vec<&DevBuf> = ln.blk.iter().map(|&i| &ln.res[i]).chain([&ln.res[ln.p]]).collect();
+            let gam: Vec<&DevBuf> = lw.attn_gammas.iter().collect();
+            let q = lw.attn_query.as_ref().expect("a query in front of every layer but the first");
+            if lw.global {
+                mix(&srcs, None, q, &gam, &mut [&mut ln.xq, &mut ln.xk, &mut ln.xv], n, h, h, h, st)?;
+            } else {
+                mix(&srcs, None, q, &gam, &mut [&mut ln.xq], n, h, h, h, st)?;
+            }
+        }
+        let (xk, xv) = if lw.global { (&ln.xk, &ln.xv) } else { (&ln.xq, &ln.xq) };
+        linear(&ln.xq, h, &lw.w_q, &mut ln.qb, QB_LD, n, h, QB_COLS, LinOut::Bf16, st)?;
+        linear(xk, h, &lw.w_k, &mut ln.kb, KB_LD, n, h, lw.kv_cols, LinOut::Bf16, st)?;
+        linear(xv, h, &lw.w_v, &mut ln.vb, KB_LD, n, h, lw.kv_cols, LinOut::Bf16, st)?;
+        let qc = attn::Q_ROW;
+        let proj = Proj {
+            q: Mat::new(&ln.qb, 0, QB_LD),
+            gate: Mat::new(&ln.qb, qc, QB_LD),
+            r: Mat::new(&ln.qb, 2 * qc, QB_LD),
+            sink: Mat::new(&ln.qb, 2 * qc + attn::N_Q_HEADS * attn::D_REL, QB_LD),
+            k: Mat::new(&ln.kb, 0, KB_LD),
+            v: Mat::new(&ln.vb, 0, KB_LD),
+            dyn_k: lw.global.then(|| Mat::new(&ln.kb, attn::KV_ROW / 2, KB_LD)),
+            dyn_v: lw.global.then(|| Mat::new(&ln.vb, attn::KV_ROW / 2, KB_LD)),
+        };
+        let kind = if lw.global { LayerKind::Global } else { LayerKind::Local };
+        let aw = LayerWeights {
+            kind,
+            q_scale: &lw.q_scale,
+            r_scale: &lw.r_scale,
+            rel_proj: &lw.rel_proj,
+            k_conv: &lw.k_conv,
+            v_conv: &lw.v_conv,
+        };
+        {
+            let kv = match (self.global_of[l], self.local_of[l]) {
+                (Some(g), _) => Kv::Global(&self.kv[g], &self.table),
+                (_, Some(r)) => Kv::Local(&self.rings[r]),
+                _ => unreachable!("every layer is local or global"),
+            };
+            attn::prologue(&aw, &proj, rows, &self.kv_conv[l], &kv, &mut self.ascr, &mut self.b.rec_pf, st)?;
+            attn::conv_commit(rows, &self.b.rec_pf, None, &mut self.kv_conv[l], st)?;
+            attn::attention(&proj, rows, &kv, &mut self.ascr, None, &mut ln.ao, qc, st)?;
+        }
+        if let Some(r) = self.local_of[l] {
+            attn::ring_write(rows, &self.ascr, &mut self.rings[r], st)?;
+        }
+        // the output projection's rank partial: the all-reduce is the comm stream's
+        linear(&ln.ao, qc, &lw.w_o, &mut ln.part, h, n, qc, h, LinOut::F32OfBf16, st)?;
+        Ok(())
+    }
+
+    /// Layer `l` of a lane from the attention output's all-reduce through the MoE (its rank partial lands in `part`).
+    fn lane_mid(&mut self, ln: &mut Lane, l: usize) -> Result<(), ModelError> {
+        graph::wait(&self.st, &self.ev_m[ln.which])?;
+        let c = &self.cfg;
+        let (h, n, st, w) = (c.hidden, ln.n, &self.st, &self.w);
+        let lw = &w.layers[l];
+        let first = l % c.attn_res.block == 0;
+        // the attention output conv
+        lw.attn_sconv.forward(
+            &ln.part,
+            ConvIn::F32,
+            h,
+            &ln.desc,
+            &self.attn_state[l],
+            Some((&mut ln.aconv, h)),
+            None,
+            None,
+            n,
+            st,
+        )?;
+        conv::commit(&ln.part, ConvIn::F32, h, &ln.cdesc, &mut self.attn_state[l], 1, h, st)?;
+        if first {
+            ln.blk.push(ln.p);
+        }
+        // the MoE input
+        {
+            let last = if first { &ln.aconv } else { &ln.res[ln.p] };
+            let srcs: Vec<&DevBuf> = ln.blk.iter().map(|&i| &ln.res[i]).chain([last]).collect();
+            let addend = (!first).then_some(&ln.aconv);
+            mix(&srcs, addend, &lw.mlp_query, &[&lw.mlp_norm], &mut [&mut ln.xm], n, h, h, h, st)?;
+        }
+        lw.router.route(&ln.xm, n, &mut ln.rlogits, &mut ln.pick, &mut ln.wts, None, st)?;
+        lw.experts.run_prefill_softcap_partial(
+            &ln.xm,
+            n,
+            &ln.pick,
+            &ln.wts,
+            SoftcapAct::INKLING2,
+            &mut self.moe_pf,
+            &mut self.own,
+            &mut ln.part,
+            st,
+        )?;
+        Ok(())
+    }
+
+    /// Layer `l` of a lane from the MoE output's all-reduce through the MoE output conv with its fused residual (the next partial block).
+    fn lane_post(&mut self, ln: &mut Lane, l: usize) -> Result<(), ModelError> {
+        graph::wait(&self.st, &self.ev_m[ln.which])?;
+        let c = &self.cfg;
+        let (h, n, st) = (c.hidden, ln.n, &self.st);
+        let lw = &self.w.layers[l];
+        let first = l % c.attn_res.block == 0;
+        let pn = (0..ln.res.len()).find(|i| *i != ln.p && !ln.blk.contains(i)).expect("a free residual buffer");
+        {
+            let (pv, pout) = pair(&mut ln.res, ln.p, pn);
+            let res = Residual { p: (!first).then_some(pv), a: &ln.aconv, p_out: pout, ld: h };
+            lw.mlp_sconv.forward(&ln.part, ConvIn::F32, h, &ln.desc, &self.mlp_state[l], None, Some(res), None, n, st)?;
+        }
+        conv::commit(&ln.part, ConvIn::F32, h, &ln.cdesc, &mut self.mlp_state[l], 1, h, st)?;
+        ln.p = pn;
+        Ok(())
+    }
+
     /// The gathered top `count` of rows `0..m` of `b.h_rows` (or of `b.xq` when `from_xq`): the rank's shard, its top-k into the
     /// exchange (the other ranks' blocks `-0.0`), the all-reduce as the gather, the merge.
     fn vocab_tail(&mut self, m: usize, count: usize, from_xq: bool) -> Result<Candidates, ModelError> {
@@ -1057,8 +1371,14 @@ impl Inkling2Rank {
                 s.check_ids(&ids)?;
             }
         }
-        self.prepare(b, &segs, false)?;
-        self.forward(b.rows, segs.len(), false, splices)?;
+        if self.lanes_apply(b, &segs, splices) {
+            let na = lane_split(b.rows);
+            self.prepare_lanes(b, &segs[0], na)?;
+            self.forward_lanes(b.rows, na)?;
+        } else {
+            self.prepare(b, &segs, false)?;
+            self.forward(b.rows, segs.len(), false, splices)?;
+        }
         for &(slot, _, n, first) in &segs {
             self.len[slot] = first + n;
         }
