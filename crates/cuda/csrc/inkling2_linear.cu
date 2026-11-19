@@ -28,8 +28,7 @@ typedef uint32_t u32;
 
 constexpr int KC = 32;          // k a chunk
 constexpr int NT_NARROW = 2;    // n8 tiles a warp, narrow kernel (16 columns a block)
-constexpr int NT_THIN = 1;      // the thin narrow kernel (8 columns a block) for shapes whose 16-column grid leaves the GPU's warps idle
-constexpr long THIN_BELOW_WARPS = 4096;  // the narrow grid's warps (blocks x segments) under which the thin kernel runs
+constexpr int NT_THIN = 1;      // the narrow kernel's default (8 columns a block)
 constexpr int BM = 128;         // wide kernel: rows a block (8 warps x 16)
 constexpr int NT_WIDE = 8;      // wide kernel: n8 tiles a warp (64 columns a block)
 constexpr int WARPS_WIDE = 8;
@@ -109,15 +108,29 @@ __global__ void __launch_bounds__(256) lin_narrow_kernel(const __nv_bfloat16* __
 #pragma unroll
     for (int i = 0; i < NT; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
     const int k0 = warp * seg, k1 = k0 + seg;
-#pragma unroll 2
-    for (int kc = k0; kc < k1; kc += KC) {
-        const int kk = kc + 8 * t;
-        const uint4 xa = ld_row(x, ldx, m0 + g, e.m, kk), xb = ld_row(x, ldx, m0 + g + 8, e.m, kk);
-        uint4 wb[NT];
+    // KU consecutive chunks at a time: all their loads are issued before the first multiply-accumulate, the chunks are consumed in increasing k as
+    // before (every output's chain is unchanged). The weights of a decode step come from DRAM, which needs many requests in flight to stream: with KU = 12
+    // the unembed reads 233 GB/s (it read 210), w_q 260-270 (247), w_o 216-230 (203), the router 182 (163); 6 and 8 gave less, 9 and 18 less still (the
+    // result follows the compiler's register allocation, not a trend: re-measure with `bench_narrow_kernels` after any change here).
+    constexpr int KU = 12;
+    for (int kc = k0; kc < k1; kc += KC * KU) {
+        uint4 xa[KU], xb[KU], wb[KU][NT];
 #pragma unroll
-        for (int i = 0; i < NT; ++i) wb[i] = ld_row(w, k, n0 + i * 8 + g, e.n, kk);
+        for (int u = 0; u < KU; ++u) {
+            const int kk = kc + u * KC + 8 * t;
+            const bool on = kc + u * KC < k1;
+            xa[u] = on ? ld_row(x, ldx, m0 + g, e.m, kk) : make_uint4(0u, 0u, 0u, 0u);
+            xb[u] = on ? ld_row(x, ldx, m0 + g + 8, e.m, kk) : make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
-        for (int i = 0; i < NT; ++i) chunk_mma(acc[i], xa, xb, wb[i]);
+            for (int i = 0; i < NT; ++i) wb[u][i] = on ? ld_row(w, k, n0 + i * 8 + g, e.n, kk) : make_uint4(0u, 0u, 0u, 0u);
+        }
+#pragma unroll
+        for (int u = 0; u < KU; ++u) {
+            if (kc + u * KC < k1) {
+#pragma unroll
+                for (int i = 0; i < NT; ++i) chunk_mma(acc[i], xa[u], xb[u], wb[u][i]);
+            }
+        }
     }
 #pragma unroll
     for (int i = 0; i < NT; ++i)
@@ -334,8 +347,8 @@ static void launch_narrow(const void* x, int ldx, const void* w, int k, int seg,
 
 // y = x @ w^T. x bf16 [m, ldx] (k used), w bf16 [n, k] row-major, y [m, ldy] per mode: 0 bf16, 1 f32, 2 f32 holding the bf16-rounded
 // value (a TP partial ready for the fp32 rank-order sum), 3 f32 = cap * tanh(z / cap), -inf where col_base + col >= valid (the unembed
-// tail). k % 32 == 0, ldx % 8 == 0, ldx >= k, ldy >= n, x and w 16-byte aligned. wide < 0: the default (wide from 65 rows; the narrow kernel's thin
-// tiles when its grid would run under THIN_BELOW_WARPS warps); 0 / 1 / 2 / 3 force the narrow / wide / thin narrow / the first wide kernel
+// tail). k % 32 == 0, ldx % 8 == 0, ldx >= k, ldy >= n, x and w 16-byte aligned. wide < 0: the default (wide from 65 rows, below it the 8-column
+// narrow kernel); 0 / 1 / 2 / 3 force the 16-column narrow / wide / 8-column narrow / the first wide kernel
 // (tests: all give the same bits; the wide one is lin_wide2_kernel when k and the segment are multiples of KG, else the first).
 GB_EXPORT int gb_inkling2_lin(const void* x, int ldx, const void* w, void* y, int ldy, int m, int k, int n, int mode, float cap,
                               int col_base, int valid, int wide, void* stream) {
@@ -349,8 +362,7 @@ GB_EXPORT int gb_inkling2_lin(const void* x, int ldx, const void* w, void* y, in
     cudaStream_t st = gb_stream(stream);
     const bool use_wide = wide < 0 ? m > 64 : (wide == 1 || wide == 3);
     if (!use_wide) {
-        const long warps = (long)((n + NT_NARROW * 8 - 1) / (NT_NARROW * 8)) * ((m + 15) / 16) * S;
-        const bool thin = wide == 2 || (wide < 0 && warps < THIN_BELOW_WARPS);
+        const bool thin = wide != 0;                     // the 8-column kernel by default (and forced by 2); 0 forces the 16-column one
         if (thin)
             launch_narrow<NT_THIN>(x, ldx, w, k, seg, S, m, n, e, st);
         else

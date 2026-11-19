@@ -1326,14 +1326,61 @@ fn bench_wide_kernels() {
             }
             let tf = |us: f64| 2.0 * (m * n * k) as f64 / us / 1e6;
             println!(
-                "wide {name:16} m={m:4}: first {:7.1} us {:4.1} TF | 128x64 {:7.1} us {:4.1} TF | 128x128 {:7.1} us {:4.1} TF",
+                "wide {name:16} m={m:4}: first {:7.1} us {:4.1} TF | 128x64 {:7.1} us {:4.1} TF",
                 best[0],
                 tf(best[0]),
                 best[1],
-                tf(best[1]),
-                best[2],
-                tf(best[2])
+                tf(best[1])
             );
         }
+    }
+}
+
+/// The narrow linear kernels on the shapes decode runs (one rank), 8 rows. Each launch reads weights that are in DRAM, as in the engine (where a layer's
+/// matrices are evicted by the other 47): a shape is allocated in enough copies to make about 400 MB and the launches cycle through them. The best of
+/// 24 launches of each kernel (the 16-column kernel, the 8-column one and the default) as microseconds and GB/s of weights read. A streaming read
+/// of DRAM on this part reaches 247-258 GB/s (the MoE gemv 95% of 273).
+#[test]
+#[ignore]
+fn bench_narrow_kernels() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut r = Rng(8);
+    let t = EventTimer::new(2).unwrap();
+    let x = up_bf16(&rand_bf16(&mut r, 8 * HIDDEN, 1.0));
+    let mut out = DevBuf::zeroed(8 * 50_256 * 4).unwrap();
+    for (name, n, k) in [
+        ("unembed 50256x4608", 50_256usize, 4608usize),
+        ("w_q 3328x4608", 3328, 4608),
+        ("w_o 4608x1536", 4608, 1536),
+        ("q 1536x4608", 1536, 4608),
+        ("router 384x4608", 384, 4608),
+    ] {
+        let bytes = n * k * 2;
+        let copies = (400usize << 20).div_ceil(bytes).max(2);
+        let w0 = up_bf16(&rand_bf16(&mut r, n * k, 0.02));
+        let mut ws = vec![w0];
+        for _ in 1..copies {
+            let mut c = DevBuf::zeroed(bytes).unwrap();
+            c.copy_from(&ws[0], bytes, &st).unwrap();
+            ws.push(c);
+        }
+        st.sync().unwrap();
+        let mut line = format!("narrow {name:20}:");
+        for (kname, kern) in [("NT2", LinKernel::Narrow), ("NT1", LinKernel::NarrowThin), ("auto", LinKernel::Auto)] {
+            let mut best = f64::MAX;
+            for it in 0..25 {
+                let w = &ws[it % copies];
+                t.record(0, &st).unwrap();
+                linear_with(&x, k, w, &mut out, n, 8, k, n, LinOut::F32, kern, &st).unwrap();
+                t.record(1, &st).unwrap();
+                st.sync().unwrap();
+                if it > 0 {
+                    best = best.min(t.ms(0, 1).unwrap() as f64 * 1000.0);
+                }
+            }
+            line += &format!(" | {kname} {best:7.1} us {:5.0} GB/s", bytes as f64 / best / 1e3);
+        }
+        println!("{line}");
     }
 }
