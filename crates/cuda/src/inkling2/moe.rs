@@ -280,10 +280,7 @@ impl MoeExperts {
         let el = self.experts_local();
         // the blocks each class's launch needs along its items: what the chunk's picks can fill, not the scratch's 4,096-row capacity (a short prompt's
         // chunk launched 17,766 and 35,532 blocks a class, almost all returning at once)
-        // LAB: REXL3_INKLING2_MOE_GRID_FULL=1 launches the old capacity-sized grids (for an A/B in one build)
-        static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let full = *FULL.get_or_init(|| std::env::var("REXL3_INKLING2_MOE_GRID_FULL").is_ok_and(|v| v == "1"));
-        let [ga, gb, gc] = if full { [s.cap as i32; 3] } else { class_grid(p, el).map(|g| g.min(s.cap) as i32) };
+        let [ga, gb, gc] = class_grid(p, el).map(|g| g.min(s.cap) as i32);
         unsafe {
             check(ffi::gb_moe_own_remap(
                 pick.ptr(),
