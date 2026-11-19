@@ -404,6 +404,8 @@ impl Inkling2Rank {
         if opts.slots == 0 || opts.prefill_rows == 0 || opts.window_rows == 0 || opts.kv_pages == 0 {
             return Err(ModelError::Config(format!("inkling2: model options with a zero: {opts:?}")));
         }
+        // the decode chain's launches overlap their predecessors' tails (timing only); `REXL3_GLM_PDL=0` turns it off
+        gb_cuda::inkling2::linear::use_pdl_unless_env_says_otherwise(gb_cuda::inkling2::linear::PDL_DECODE_CHAIN);
         if opts.prefill_rows > attn::MAX_ROWS.min(4096) || opts.window_rows > 128 {
             return Err(ModelError::Config(format!(
                 "inkling2: a prefill chunk is at most 4,096 rows and a window at most 128 (asked {} and {})",

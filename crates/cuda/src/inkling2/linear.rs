@@ -14,6 +14,7 @@ mod ffi {
     use core::ffi::c_void;
     crate::launchers! {
         pub fn gb_inkling2_lin_segments(k: i32) -> i32;
+        pub fn gb_pdl_set_mask(mask: i32) -> i32;
         pub fn gb_inkling2_lin(
             x: *const c_void,
             ldx: i32,
@@ -30,6 +31,21 @@ mod ffi {
             wide: i32,
             stream: *mut c_void,
         ) -> i32;
+    }
+}
+
+/// The families of launches that carry the programmatic-dependent-launch attribute (`csrc/pdl.cuh`, mask bits): 4 the routed MoE decode chain, 8 Inkling
+/// 2's dense decode chain (narrow linears, mix, conv, attention, router select, vocabulary, all-reduce sum). A launch with the attribute may start while
+/// its predecessor runs; every such kernel waits for the predecessor (`griddepcontrol.wait`) before it reads or writes anything, so only the timing
+/// changes, never a bit (the pin, spec, cache and chunk gates and the kernel tests with the mask on hold it).
+pub const PDL_DECODE_CHAIN: i32 = 4 | 8;
+
+/// Sets the PDL mask of the process to `mask` unless the environment names one (`REXL3_GLM_PDL`, which wins, `0` included). Call it before the
+/// first launch: the mask is read once.
+pub fn use_pdl_unless_env_says_otherwise(mask: i32) {
+    if std::env::var_os("REXL3_GLM_PDL").is_none() {
+        // SAFETY: a plain store of the mask word; no launch is in flight (the caller is a rank's constructor)
+        unsafe { ffi::gb_pdl_set_mask(mask) };
     }
 }
 
