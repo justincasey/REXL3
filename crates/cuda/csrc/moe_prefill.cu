@@ -564,6 +564,13 @@ bool dtype_ok(int d) { return d >= 0 && d <= 2; }
 template <int K2, int CB>
 constexpr int kAp = (((K2 == 4 || K2 == 6 || K2 == 8) && CB == 2) || (K2 == 8 && CB == 1)) ? 1 : 0;
 
+// The grid's items axis of a class launch (NT 1, 2 or 3-4 tiles = class A, B or C): its bound when it has one and it is below the lists' capacity.
+template <int NT>
+inline int class_grid(const int (&gy)[3], int cap) {
+    const int g = gy[NT == 1 ? 0 : (NT == 2 ? 1 : 2)];
+    return g > 0 && g < cap ? g : cap;
+}
+
 template <typename F>
 int set_smem(F kernel, size_t bytes) {
     if (bytes > 48 * 1024) cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
@@ -580,6 +587,9 @@ struct GuArgs {
     int K, N, SK, cap;
     float limit;
     float gate_cap, up_cap;   // ACT 1 only
+    // blocks along the items of class A / B / C (1, 2, 3-4 tiles): the most items the class can hold for this launch's picks, at most `cap` (0: `cap`).
+    // The item lists keep their `cap` stride; a grid wider than the class's items only adds blocks that return at once.
+    int gy[3] = {0, 0, 0};
 };
 
 template <int K2, int CB, int NT, int PD, int AP, int ACT>
@@ -589,7 +599,7 @@ int launch_gateup_pa(const GuArgs& a, cudaStream_t st) {
     const size_t smem = 2 * ((size_t)kWK * 8 * RC + (size_t)NT * 16 * 128) * sizeof(float);
     auto kernel = gateup_kernel<K2, CB, NT, H, PD, AP, ACT>;
     set_smem(kernel, smem);
-    const dim3 grid((unsigned)(a.N / 128), (unsigned)a.cap);
+    const dim3 grid((unsigned)(a.N / 128), (unsigned)class_grid<NT>(a.gy, a.cap));
     kernel<<<grid, 2 * kWK * 32, smem, st>>>(a.xs0, a.xs1, a.tp0, a.tp1, a.items, a.nitems, a.svh_g, a.svh_u, a.suh_d, a.xd, a.K, a.N, a.SK,
                                              a.limit, a.gate_cap, a.up_cap);
     return GB_CHECK_LAUNCH();
@@ -609,6 +619,7 @@ struct DnArgs {
     const int* spair;
     float* y;
     int K, N, SK, cap;
+    int gy[3] = {0, 0, 0};   // as in GuArgs
 };
 
 template <int K2, int CB, int NT, int PD, int AP>
@@ -618,7 +629,7 @@ int launch_down_pa(const DnArgs& a, cudaStream_t st) {
     const size_t smem = ((size_t)kWK * 8 * RC + (size_t)NT * 16 * 128) * sizeof(float);
     auto kernel = down_kernel<K2, CB, NT, H, PD, AP>;
     set_smem(kernel, smem);
-    const dim3 grid((unsigned)(a.N / 128), (unsigned)a.cap);
+    const dim3 grid((unsigned)(a.N / 128), (unsigned)class_grid<NT>(a.gy, a.cap));
     kernel<<<grid, kWK * 32, smem, st>>>(a.xs, a.tp, a.items, a.nitems, a.svh_d, a.spair, a.y, a.K, a.N, a.SK);
     return GB_CHECK_LAUNCH();
 }
@@ -759,16 +770,23 @@ GB_EXPORT int gb_moe_pf_gateup(const void* xs0, const void* xs1, const void* tp0
 
 // gb_moe_pf_gateup with Inkling 2's softcapped activation (inkling2_act.cuh, the decode epilogue gb_moe_gateup_epilogue_softcap's
 // expression), for the mcg codebook (codebook 1) at every width. gate_cap, up_cap > 0.
+// grid_a / grid_b / grid_c: the blocks along the items of the 1-, 2- and 3-4-tile launches (the most items each class can hold, see PrefillScratch's
+// class_grid), at most cap. The launches' work is the same; only the empty blocks of an oversized grid go.
 GB_EXPORT int gb_moe_pf_gateup_softcap(const void* xs0, const void* xs1, const void* tp0, const void* tp1, const void* items,
                                        const void* nitems, const void* svh_g, const void* svh_u, const void* suh_d, void* xd, int K, int N,
-                                       int bits, int codebook, int sk, int wk, int cap, float gate_cap, float up_cap, void* stream) {
+                                       int bits, int codebook, int sk, int wk, int cap, int grid_a, int grid_b, int grid_c, float gate_cap,
+                                       float up_cap, void* stream) {
     if (!gemm_args_ok(K, N, bits, codebook, sk, wk, cap) || codebook != 1 || !(gate_cap > 0.0f) || !(up_cap > 0.0f) || !xs0 || !xs1 ||
         !tp0 || !tp1 || !items || !nitems || !svh_g || !svh_u || !suh_d || !xd)
         return (int)cudaErrorInvalidValue;
-    const GuArgs a{static_cast<const uint32_t*>(xs0), static_cast<const uint32_t*>(xs1), static_cast<const uint64_t*>(tp0),
-                   static_cast<const uint64_t*>(tp1), static_cast<const int4*>(items), static_cast<const int*>(nitems),
-                   static_cast<const half*>(svh_g), static_cast<const half*>(svh_u), static_cast<const half*>(suh_d),
-                   static_cast<uint32_t*>(xd), K, N, sk, cap, 0.0f, gate_cap, up_cap};
+    if (grid_a < 1 || grid_b < 1 || grid_c < 1) return (int)cudaErrorInvalidValue;
+    GuArgs a{static_cast<const uint32_t*>(xs0), static_cast<const uint32_t*>(xs1), static_cast<const uint64_t*>(tp0),
+             static_cast<const uint64_t*>(tp1), static_cast<const int4*>(items), static_cast<const int*>(nitems),
+             static_cast<const half*>(svh_g), static_cast<const half*>(svh_u), static_cast<const half*>(suh_d),
+             static_cast<uint32_t*>(xd), K, N, sk, cap, 0.0f, gate_cap, up_cap};
+    a.gy[0] = grid_a;
+    a.gy[1] = grid_b;
+    a.gy[2] = grid_c;
     cudaStream_t st = gb_stream(stream);
     int rc = 0;
 #define GB_G(K2_)                                                                                                       \
@@ -792,13 +810,17 @@ GB_EXPORT int gb_moe_pf_gateup_softcap(const void* xs0, const void* xs1, const v
 
 // The down GEMM with the epilogue (K = the expert width I, N = the model width): y [P, N] fp32 = H(sum) * svh_down per pair, at the pair index each
 // sorted row belongs to (`spair`). The split `sk` is gb_moe_default_plan's for mats = 1.
-GB_EXPORT int gb_moe_pf_down(const void* xd, const void* tp, const void* items, const void* nitems, const void* svh_d, const void* spair,
-                             void* y, int K, int N, int bits, int codebook, int sk, int wk, int cap, void* stream) {
-    if (!gemm_args_ok(K, N, bits, codebook, sk, wk, cap) || !xd || !tp || !items || !nitems || !svh_d || !spair || !y)
+static int down_impl(const void* xd, const void* tp, const void* items, const void* nitems, const void* svh_d, const void* spair, void* y,
+                     int K, int N, int bits, int codebook, int sk, int wk, int cap, int grid_a, int grid_b, int grid_c, void* stream) {
+    if (!gemm_args_ok(K, N, bits, codebook, sk, wk, cap) || !xd || !tp || !items || !nitems || !svh_d || !spair || !y || grid_a < 0 ||
+        grid_b < 0 || grid_c < 0)
         return (int)cudaErrorInvalidValue;
-    const DnArgs a{static_cast<const uint32_t*>(xd), static_cast<const uint64_t*>(tp), static_cast<const int4*>(items),
-                   static_cast<const int*>(nitems), static_cast<const half*>(svh_d), static_cast<const int*>(spair),
-                   static_cast<float*>(y), K, N, sk, cap};
+    DnArgs a{static_cast<const uint32_t*>(xd), static_cast<const uint64_t*>(tp), static_cast<const int4*>(items),
+             static_cast<const int*>(nitems), static_cast<const half*>(svh_d), static_cast<const int*>(spair),
+             static_cast<float*>(y), K, N, sk, cap};
+    a.gy[0] = grid_a;
+    a.gy[1] = grid_b;
+    a.gy[2] = grid_c;
     cudaStream_t st = gb_stream(stream);
     int rc = 0;
 #define GB_G(K2_, CB_)                                                                                                  \
@@ -818,6 +840,20 @@ GB_EXPORT int gb_moe_pf_down(const void* xd, const void* tp, const void* items, 
     GB_PF_FOR_ALL(GB_G)
 #undef GB_G
     return (int)cudaErrorInvalidValue;
+}
+
+GB_EXPORT int gb_moe_pf_down(const void* xd, const void* tp, const void* items, const void* nitems, const void* svh_d, const void* spair,
+                             void* y, int K, int N, int bits, int codebook, int sk, int wk, int cap, void* stream) {
+    return down_impl(xd, tp, items, nitems, svh_d, spair, y, K, N, bits, codebook, sk, wk, cap, 0, 0, 0, stream);
+}
+
+// gb_moe_pf_down with the blocks along the items of the 1-, 2- and 3-4-tile launches bounded (at least 1 each, at most cap): the most items each
+// class can hold for this launch's picks. The work is the same; only the empty blocks of an oversized grid go.
+GB_EXPORT int gb_moe_pf_down_sized(const void* xd, const void* tp, const void* items, const void* nitems, const void* svh_d,
+                                   const void* spair, void* y, int K, int N, int bits, int codebook, int sk, int wk, int cap, int grid_a,
+                                   int grid_b, int grid_c, void* stream) {
+    if (grid_a < 1 || grid_b < 1 || grid_c < 1) return (int)cudaErrorInvalidValue;
+    return down_impl(xd, tp, items, nitems, svh_d, spair, y, K, N, bits, codebook, sk, wk, cap, grid_a, grid_b, grid_c, stream);
 }
 
 // out [rows, D] fp32 = sum over slots in order of w * y, then + shared [rows, D] fp32 (null: nothing added). y [P, D] from gb_moe_pf_down.

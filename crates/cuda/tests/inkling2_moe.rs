@@ -285,6 +285,38 @@ fn prefill_equals_decode_and_rows_are_invariant() {
     }
 }
 
+/// Round-robin routing (row t picks experts t * topk .. t * topk + topk - 1 mod E): every expert of the whole bank gets rows * topk / E picks, 16, 32,
+/// 48, 64 or 80 here, i.e. exactly 1, 2, 3, 4 or 5 tiles each, which fills a launch's class (1 tile: class A, 2: B, 3-4: C) to its grid bound. The
+/// prefill's launches use the grid each class needs (`class_grid`), not the scratch's capacity: the result equals the decode path's bit for bit, and
+/// no class holds more items than its grid has blocks.
+#[test]
+fn prefill_with_tight_class_grids_equals_decode() {
+    gpu!();
+    use gb_cuda::moe_prefill::class_grid;
+    let st = Stream::new().unwrap();
+    let d = small_dims();
+    let l = synth(&d, 4, 12);
+    let mut r = Rng(14);
+    for own in [None, Some(ownership(d.experts, 1, 4).unwrap())] {
+        let ex = bank(&l, &d, own.as_ref());
+        let local = own.as_ref().map_or(d.experts, |o| o.owned().len());
+        let mut s = Scratch::new(&d, 320);
+        for rows in [4usize, 64, 128, 192, 256, 320] {
+            let x = rand_bf16(&mut r, rows * d.hidden, 1.5);
+            let pick: Vec<i32> = (0..rows * d.topk).map(|i| ((i) % d.experts) as i32).collect();
+            let wts = vec![1.0f32; rows * d.topk];
+            let dec = decode(&ex, &mut s, &x, &pick, &wts, rows, &st);
+            let pf = prefill(&ex, &mut s, &x, &pick, &wts, rows, &st);
+            same_bits(&format!("round-robin rows={rows} own={}", own.is_some()), &pf, &dec);
+            let counts = s.pf.item_counts().unwrap();
+            let grid = class_grid(rows * d.topk, local);
+            for c in 0..3 {
+                assert!(counts[c] as usize <= grid[c], "rows={rows} class {c}: {} items, grid {}", counts[c], grid[c]);
+            }
+        }
+    }
+}
+
 /// TP4: the rank banks' partials summed in rank order in fp32 and rounded once to bf16 are within tolerance of the reference all-reduce;
 /// each rank bank (96 of 384 at Inkling's shape: here 8 of 32) equals the whole bank masked to the same experts, bit for bit.
 #[test]
@@ -533,15 +565,15 @@ fn bench_real_moe_layer() {
         let mut s = Scratch::new(&d, 4096);
         let t = EventTimer::new(2).unwrap();
         let mut line = format!("layer {layer} rank {} (96 experts, {:.2} GB):", rank(), ex.expert_bytes as f64 * 96.0 / 1e9);
-        for rows in [1usize, 4, 8, 2048, 4096] {
+        for rows in [1usize, 4, 8, 79, 225, 2048, 4096] {
             let (pb, wb) = real_route(&rt, &x, rows, &st);
             let mut o = DevBuf::zeroed(rows * d.hidden * 4).unwrap();
-            let iters = if rows > 128 { 12 } else { 20 };
+            let iters = if rows > 8 { 12 } else { 20 };
             let (mut tot, mut best) = (0f64, f64::MAX);
             for it in 0..iters + 1 {
                 gb_cuda::moe::read_probe(&flush, 256 << 20, &mut flush_out, &st).unwrap();
                 t.record(0, &st).unwrap();
-                if rows <= 128 {
+                if rows <= 8 {
                     ex.run_softcap_partial(&x, rows, &pb, &wb, ACT, &mut s.dec, &mut s.os, &mut o, &st).unwrap();
                 } else {
                     ex.run_prefill_softcap_partial(&x, rows, &pb, &wb, ACT, &mut s.pf, &mut s.os, &mut o, &st).unwrap();

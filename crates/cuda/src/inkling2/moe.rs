@@ -25,7 +25,7 @@ use super::{check, EXPERTS, GATE_CAP, HIDDEN, INTER, INVALID, ROUTE_SCALE, TOPK,
 use crate::exl3_linear::Dtype;
 use crate::moe::{MoeDims, MoeExperts, MoeScratch};
 use crate::moe_owned::{ExpertOwnership, OwnScratch, OwnershipError};
-use crate::moe_prefill::PrefillScratch;
+use crate::moe_prefill::{class_grid, PrefillScratch};
 use crate::rt::{CudaError, DevBuf, Stream};
 use gb_exl3::Codebook;
 
@@ -53,10 +53,11 @@ mod ffi {
         pub fn gb_moe_pf_gateup_softcap(xs0: *const c_void, xs1: *const c_void, tp0: *const c_void, tp1: *const c_void,
                                         items: *const c_void, nitems: *const c_void, svh_g: *const c_void, svh_u: *const c_void,
                                         suh_d: *const c_void, xd: *mut c_void, k: i32, n: i32, bits: i32, codebook: i32, sk: i32,
-                                        wk: i32, cap: i32, gate_cap: f32, up_cap: f32, stream: *mut c_void) -> i32;
-        pub fn gb_moe_pf_down(xd: *const c_void, tp: *const c_void, items: *const c_void, nitems: *const c_void, svh_d: *const c_void,
-                              spair: *const c_void, y: *mut c_void, k: i32, n: i32, bits: i32, codebook: i32, sk: i32, wk: i32, cap: i32,
-                              stream: *mut c_void) -> i32;
+                                        wk: i32, cap: i32, grid_a: i32, grid_b: i32, grid_c: i32, gate_cap: f32, up_cap: f32,
+                                        stream: *mut c_void) -> i32;
+        pub fn gb_moe_pf_down_sized(xd: *const c_void, tp: *const c_void, items: *const c_void, nitems: *const c_void, svh_d: *const c_void,
+                                    spair: *const c_void, y: *mut c_void, k: i32, n: i32, bits: i32, codebook: i32, sk: i32, wk: i32,
+                                    cap: i32, grid_a: i32, grid_b: i32, grid_c: i32, stream: *mut c_void) -> i32;
         pub fn gb_moe_pf_combine_f32_bf16(y: *const c_void, pick: *const c_void, wts: *const c_void, shared: *const c_void,
                                           out: *mut c_void, rows: i32, topk: i32, d: i32, e: i32, stream: *mut c_void) -> i32;
     }
@@ -277,6 +278,9 @@ impl MoeExperts {
         let (sk_d, wk_d) = self.plan_d;
         let cb = codebook_code(self.codebook);
         let el = self.experts_local();
+        // the blocks each class's launch needs along its items: what the chunk's picks can fill, not the scratch's 4,096-row capacity (a short prompt's
+        // chunk launched 17,766 and 35,532 blocks a class, almost all returning at once)
+        let [ga, gb, gc] = class_grid(p, el).map(|g| g.min(s.cap) as i32);
         unsafe {
             check(ffi::gb_moe_own_remap(
                 pick.ptr(),
@@ -324,11 +328,14 @@ impl MoeExperts {
                 sk_gu as i32,
                 wk_gu as i32,
                 s.cap as i32,
+                ga,
+                gb,
+                gc,
                 act.gate_cap,
                 act.up_cap,
                 st.raw(),
             ))?;
-            check(ffi::gb_moe_pf_down(
+            check(ffi::gb_moe_pf_down_sized(
                 s.xd.ptr(),
                 self.down_ptrs.ptr(),
                 s.items.ptr(),
@@ -343,6 +350,9 @@ impl MoeExperts {
                 sk_d as i32,
                 wk_d as i32,
                 s.cap as i32,
+                ga,
+                gb,
+                gc,
                 st.raw(),
             ))?;
             check(ffi::gb_moe_pf_combine_f32_bf16(
