@@ -25,14 +25,35 @@ use crate::memory::{MemoryOptions, VisionOptions};
 use crate::plan::{choose_slots, plan_memory_cached_windowed, MemoryPlan};
 use crate::serve::{gib, interactive_prefix_config_from_env, FeatureBudget, PrefixCacheOption, ServeOptions};
 use gb_cuda::inkling2::vision::Inkling2VisionTower;
-use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts, ServeEngine};
-use gb_sched::{CostModel, MemoryProfile, ModelMemory};
+use gb_engine::{boot, BudgetPolicy, Drafter, Engine, EngineConfig, NoDrafts, ServeEngine};
+use gb_sched::{CostModel, MemoryProfile, ModelMemory, RoundCost, StepCost};
 use std::sync::Arc;
 
 /// The widest prefill chunk (the MoE prefill path's and the attention plan's limit).
 pub const PREFILL_ROWS_MAX: usize = 4096;
 /// Drafts one stream may offer a round (a slot's window is the anchor and these).
 const MAX_DRAFTS: usize = SLOT_WINDOW_ROWS - 1;
+
+/// The decode round priced for the draft budget (`BudgetPolicy::Curve`): whole-round milliseconds by the rows of the verify window,
+/// measured on the four-rank group at the draft lengths 1, 3, 5 and 7 (`bench/tools/bench.py`'s decode phase: a round's time is its
+/// tokens per round over its tokens per second, the four prompt types averaged: 62.4, 75.0, 84.1 and 92.5 ms for 2, 4, 6 and 8 rows).
+/// The drafter has run when the budget decides, so its time is in every figure; the one-row point (a round that verifies the anchor
+/// alone) is the 2-row point less the first row's step, an extrapolation. Only one stream is measured. From two streams the line is
+/// flat, so no row is ever cheaper to leave out and every offered draft is verified, as before this table existed, until a
+/// multi-stream grid is measured.
+fn round_cost(window: usize) -> RoundCost {
+    const ONE_STREAM: [(usize, f64); 5] = [(1, 54.0), (2, 62.4), (4, 75.0), (6, 84.1), (8, 92.5)];
+    let mut grid: Vec<(usize, usize, f64)> = ONE_STREAM.iter().map(|&(rows, ms)| (1, rows, ms)).collect();
+    grid.extend([(2, 1, 92.5), (2, window, 92.5)]);
+    RoundCost {
+        verify: StepCost::from_grid(grid),
+        tree_verify: None,
+        draft: None,
+        kv_ms_per_token: 0.0,
+        kv_pass_ms_per_token: 0.0,
+        fixed_ms: 0.0,
+    }
+}
 
 /// A rank's plan.
 #[derive(Clone, Debug)]
@@ -278,6 +299,10 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2Config) -> Resu
     let cost = CostModel::from_table(vec![(1, 1.0), (window, 1.0)]);
     boot::mark("kv_planned", Some(gib(sp.plan.kv_tokens * sp.profile.kv_bytes_per_token())));
     let engine = Engine::new(backend, admission, EngineConfig { max_rows: window, max_drafts: MAX_DRAFTS, cost, drafting }, make);
+    // how many of the offered drafts ride in the verify window: each stream's measured acceptance by position against the cost of
+    // the round (replies are the same bytes under any budget); with no drafter there is nothing to budget
+    let engine = if drafting { engine.with_budget(BudgetPolicy::Curve, round_cost(window)) } else { engine };
+    boot::fact("spec_budget", if drafting { "curve" } else { "none" });
     let engine = if cache.enabled() { engine.with_prefix_cache(interactive_prefix_config_from_env()?) } else { engine };
     // the encoder is published only now that the engine exists: a request that carries an image cannot arrive before
     if let (Some((t, v)), Some(slot)) = (tower, o.vision.as_ref()) {
