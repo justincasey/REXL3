@@ -100,7 +100,7 @@ __global__ void __launch_bounds__(256) lin_narrow_kernel(const __nv_bfloat16* __
 #pragma unroll
     for (int i = 0; i < NT_NARROW; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
     const int k0 = warp * seg, k1 = k0 + seg;
-#pragma unroll 2
+#pragma unroll 4
     for (int kc = k0; kc < k1; kc += KC) {
         const int kk = kc + 8 * t;
         const uint4 xa = ld_row(x, ldx, m0 + g, e.m, kk), xb = ld_row(x, ldx, m0 + g + 8, e.m, kk);
