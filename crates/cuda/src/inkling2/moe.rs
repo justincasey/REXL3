@@ -25,7 +25,7 @@ use super::{check, EXPERTS, GATE_CAP, HIDDEN, INTER, INVALID, ROUTE_SCALE, TOPK,
 use crate::exl3_linear::Dtype;
 use crate::moe::{MoeDims, MoeExperts, MoeScratch};
 use crate::moe_owned::{ExpertOwnership, OwnScratch, OwnershipError};
-use crate::moe_prefill::{class_grid, PrefillScratch};
+use crate::moe_prefill::{class_grid, class_grid_fused, PrefillScratch};
 use crate::rt::{CudaError, DevBuf, Stream};
 use gb_exl3::Codebook;
 
@@ -280,7 +280,8 @@ impl MoeExperts {
         let el = self.experts_local();
         // the blocks each class's launch needs along its items: what the chunk's picks can fill, not the scratch's 4,096-row capacity (a short prompt's
         // chunk launched 17,766 and 35,532 blocks a class, almost all returning at once)
-        let [ga, gb, gc] = class_grid(p, el).map(|g| g.min(s.cap) as i32);
+        let grids = if s.fused_groups() { class_grid_fused(p, el) } else { class_grid(p, el) };
+        let [ga, gb, gc] = grids.map(|g| g.min(s.cap) as i32);
         unsafe {
             check(ffi::gb_moe_own_remap(
                 pick.ptr(),

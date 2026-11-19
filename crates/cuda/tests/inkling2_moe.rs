@@ -259,16 +259,22 @@ fn prefill_equals_decode_and_rows_are_invariant() {
     let d = small_dims();
     let l = synth(&d, 4, 2);
     let mut r = Rng(4);
-    for own in [None, Some(ownership(d.experts, 1, 4).unwrap())] {
+    // the plan builders: the single-block one, the parallel one, and the parallel one with every group of an expert in one list (the engine's)
+    for (own, (parallel, fused)) in [None, Some(ownership(d.experts, 1, 4).unwrap())]
+        .into_iter()
+        .flat_map(|o| [(false, false), (true, false), (true, true)].map(move |m| (o.clone(), m)))
+    {
         let ex = bank(&l, &d, own.as_ref());
         let mut s = Scratch::new(&d, 300);
+        s.pf.use_parallel_plan(parallel);
+        s.pf.use_fused_groups(fused);
         for rows in [1usize, 7, 16, 17, 128, 129, 300] {
             for hot in [false, true] {
                 let x = rand_bf16(&mut r, rows * d.hidden, 1.5);
                 let (pick, wts) = picks(&mut r, rows, &d, hot);
                 let dec = decode(&ex, &mut s, &x, &pick, &wts, rows, &st);
                 let pf = prefill(&ex, &mut s, &x, &pick, &wts, rows, &st);
-                same_bits(&format!("rows={rows} hot={hot} own={}", own.is_some()), &pf, &dec);
+                same_bits(&format!("rows={rows} hot={hot} own={} parallel={parallel} fused={fused}", own.is_some()), &pf, &dec);
                 let t = rows / 2;
                 let one = decode(
                     &ex,
@@ -292,24 +298,28 @@ fn prefill_equals_decode_and_rows_are_invariant() {
 #[test]
 fn prefill_with_tight_class_grids_equals_decode() {
     gpu!();
-    use gb_cuda::moe_prefill::class_grid;
+    use gb_cuda::moe_prefill::{class_grid, class_grid_fused};
     let st = Stream::new().unwrap();
     let d = small_dims();
     let l = synth(&d, 4, 12);
     let mut r = Rng(14);
-    for own in [None, Some(ownership(d.experts, 1, 4).unwrap())] {
+    for (own, fused) in
+        [None, Some(ownership(d.experts, 1, 4).unwrap())].into_iter().flat_map(|o| [false, true].map(move |f| (o.clone(), f)))
+    {
         let ex = bank(&l, &d, own.as_ref());
         let local = own.as_ref().map_or(d.experts, |o| o.owned().len());
         let mut s = Scratch::new(&d, 320);
+        s.pf.use_parallel_plan(fused); // the fused plan is the parallel builder's
+        s.pf.use_fused_groups(fused);
         for rows in [4usize, 64, 128, 192, 256, 320] {
             let x = rand_bf16(&mut r, rows * d.hidden, 1.5);
             let pick: Vec<i32> = (0..rows * d.topk).map(|i| ((i) % d.experts) as i32).collect();
             let wts = vec![1.0f32; rows * d.topk];
             let dec = decode(&ex, &mut s, &x, &pick, &wts, rows, &st);
             let pf = prefill(&ex, &mut s, &x, &pick, &wts, rows, &st);
-            same_bits(&format!("round-robin rows={rows} own={}", own.is_some()), &pf, &dec);
+            same_bits(&format!("round-robin rows={rows} own={} fused={fused}", own.is_some()), &pf, &dec);
             let counts = s.pf.item_counts().unwrap();
-            let grid = class_grid(rows * d.topk, local);
+            let grid = if fused { class_grid_fused(rows * d.topk, local) } else { class_grid(rows * d.topk, local) };
             for c in 0..3 {
                 assert!(counts[c] as usize <= grid[c], "rows={rows} class {c}: {} items, grid {}", counts[c], grid[c]);
             }
