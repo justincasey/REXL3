@@ -511,7 +511,8 @@ fn real_layers_equal_the_reference_and_the_oracle() {
 }
 
 /// Milliseconds a layer on rank 3's real experts: decode at 1, 4, 8 rows (real routing of random normalised rows; rank 3 runs the
-/// ~quarter of the picks it owns) and prefill at 4,096 rows, L2 flushed before each call; the router alongside.
+/// ~quarter of the picks it owns) and prefill at 2,048 rows (a lane of the engine's 4,096-row chunk) and at 4,096 rows, L2 flushed before each
+/// call; the router alongside.
 #[test]
 #[ignore]
 fn bench_real_moe_layer() {
@@ -532,7 +533,7 @@ fn bench_real_moe_layer() {
         let mut s = Scratch::new(&d, 4096);
         let t = EventTimer::new(2).unwrap();
         let mut line = format!("layer {layer} rank {} (96 experts, {:.2} GB):", rank(), ex.expert_bytes as f64 * 96.0 / 1e9);
-        for rows in [1usize, 4, 8, 4096] {
+        for rows in [1usize, 4, 8, 2048, 4096] {
             let (pb, wb) = real_route(&rt, &x, rows, &st);
             let mut o = DevBuf::zeroed(rows * d.hidden * 4).unwrap();
             let iters = if rows > 128 { 12 } else { 20 };
