@@ -8,7 +8,7 @@
 //!
 //!     cargo test --release -p gb-cuda --test moe_plan_parallel_cpu
 
-use gb_cuda::moe_prefill::{item_cap, padded_rows, PLAN_CHUNK};
+use gb_cuda::moe_prefill::{class_grid, item_cap, padded_rows, PLAN_CHUNK};
 
 fn legacy_plan(pick: &[i32], e: usize, cap: usize, p: usize) -> (Vec<i32>, Vec<i32>, [i32; 4]) {
     let s = padded_rows(p, e);
@@ -482,4 +482,92 @@ fn a_slot_ordering_mutation_is_caught() {
     let buggy = buggy_slot_order_plan(&pick, e, cap, p);
     let caught = legacy.0 != buggy.0 || legacy.1 != buggy.1 || legacy.2 != buggy.2;
     assert!(caught, "the slot-ordering mutation was NOT caught (bit-identity test is too weak)");
+}
+
+/// The blocks a class launch needs along its items (`class_grid`) hold every class of every route: a bound that is too small would silently skip
+/// items (rows of the MoE output left unwritten), so the property is checked over dispersed, other-rank (-1), hot, skewed, one-expert and engineered
+/// routes: counts per expert whose tiles are 1, 2, 3 or 5 mod 4 for every expert, the cases that fill class A, B and C.
+#[test]
+fn the_class_grids_hold_every_class_of_every_route() {
+    let mut r = Rng(0xB0D5);
+    let shapes: &[(usize, usize, &[usize])] = &[
+        (96, 8, &[1, 2, 7, 16, 17, 79, 128, 225, 1024, 2048, 4096]),
+        (384, 8, &[1, 33, 128, 1000]),
+        (32, 8, &[1, 7, 64, 128, 192, 256, 320]),
+        (512, 10, &[1, 129, 1024]),
+        (1024, 16, &[1, 300]),
+        (4, 2, &[1, 3, 100]),
+    ];
+    let mut tight = [false; 3];
+    for &(e, topk, rows_list) in shapes {
+        for &rows in rows_list {
+            let p = rows * topk;
+            let g = class_grid(p, e);
+            assert!(
+                g.iter().all(|&x| x >= 1 && x <= item_cap(p, e)),
+                "e={e} rows={rows}: grid {g:?} outside 1..=item_cap {}",
+                item_cap(p, e)
+            );
+            let cap = item_cap(p, e);
+            let mut routes: Vec<(String, Vec<i32>)> = Vec::new();
+            routes.push(("dispersed".into(), make_dispersed_picks(&mut r, p, e)));
+            // another rank's picks are -1: a quarter of 4e experts belong to this rank
+            routes.push((
+                "other ranks".into(),
+                (0..p)
+                    .map(|_| {
+                        let x = r.below(4 * e);
+                        if x < e {
+                            x as i32
+                        } else {
+                            -1
+                        }
+                    })
+                    .collect(),
+            ));
+            routes.push(("hot".into(), (0..p).map(|i| (i % topk.min(e)) as i32).collect()));
+            routes.push((
+                "skewed".into(),
+                (0..p)
+                    .map(|_| {
+                        let u = r.below(10_000) as f64 / 10_000.0;
+                        ((u * u * u) * e as f64) as i32
+                    })
+                    .collect(),
+            ));
+            routes.push(("one expert".into(), vec![(e / 2) as i32; p]));
+            for (k, random_m) in [(1usize, false), (2, false), (3, false), (5, false), (1, true), (2, true), (3, true), (5, true)]
+            {
+                // every expert gets 16 * (4m + k) - 7 picks (tiles = k mod 4), in expert order until the picks run out: m = 0 (the fewest picks an expert
+                // needs, which reaches every expert) or 0, 1, 2 at random
+                let mut pick = Vec::with_capacity(p);
+                let mut x = 0usize;
+                while pick.len() < p {
+                    let m = if random_m { r.below(3) } else { 0 };
+                    let n = (16 * (4 * m + k) - 7).min(p - pick.len());
+                    pick.extend(std::iter::repeat((x % e) as i32).take(n));
+                    x += 1;
+                }
+                // a shuffle: the plan sorts, so the order of the picks does not matter to the counts
+                for i in (1..pick.len()).rev() {
+                    pick.swap(i, r.below(i + 1));
+                }
+                routes.push((format!("engineered k={k} random_m={random_m}"), pick));
+            }
+            for (name, pick) in &routes {
+                let (_, _, n) = legacy_plan(pick, e, cap, p);
+                for c in 0..3 {
+                    assert!(
+                        n[c] as usize <= g[c],
+                        "e={e} rows={rows} route {name}: class {c} holds {} items, its grid is {}",
+                        n[c],
+                        g[c]
+                    );
+                    tight[c] |= n[c] as usize == g[c];
+                }
+            }
+        }
+    }
+    // the bound for the 1- and 2-tile classes is reached (an expert each), so it is not slack by accident of the test routes
+    assert!(tight[0] && tight[1], "classes A and B never reached their bound: {tight:?}");
 }
