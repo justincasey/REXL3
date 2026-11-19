@@ -45,6 +45,7 @@
 #include <stdint.h>
 
 #include "common.cuh"
+#include "pdl.cuh"
 #include "nemotron_kv8.cuh"
 
 namespace {
@@ -194,6 +195,8 @@ constexpr int PLAN_THREADS = 1024, PLAN_ITEMS = 8;  // up to 8,192 rows a call
 // poff_local[rows], poff_global[rows], blocks[rows] (first row, rows) pairs.
 __global__ void __launch_bounds__(PLAN_THREADS) plan_kernel(const int* __restrict__ slot, const int* __restrict__ pos, int rows, int rb,
                                                             int* __restrict__ plan) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     __shared__ int sh[32];
     __shared__ int last[PLAN_THREADS];
     const int t = threadIdx.x, r0 = t * PLAN_ITEMS;
@@ -292,6 +295,8 @@ __device__ __forceinline__ float conv_in(const Args& a, int q, int p0, int s0row
 // loads of a decode row overlap.
 template <bool GLB>
 __global__ void __launch_bounds__(PRO_THREADS) prologue_kernel(Args a) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     __shared__ float rhat[NQ][DR];
     const int r = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     const int p = a.pos[r], s = a.slot[r];
@@ -522,6 +527,8 @@ struct Geo {
 // the epilogue; else it serves one chunk and writes its partials.
 template <bool GLB, int RB, bool FOLD>
 __global__ void __launch_bounds__(Geo<GLB, RB>::THREADS) attn_kernel(Args a) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     using G = Geo<GLB, RB>;
     constexpr int CK = G::CK, THREADS = G::THREADS;
     extern __shared__ __align__(128) uint8_t smem[];
@@ -851,6 +858,8 @@ __global__ void __launch_bounds__(Geo<GLB, RB>::THREADS) attn_kernel(Args a) {
 // same operations on the same values as fold(), in the same order.
 template <bool GLB>
 __global__ void __launch_bounds__(D) merge_kernel(Args a) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     constexpr int CK = GLB ? CK_GLOBAL : CK_LOCAL, BLK = 2 * D, NW = D / 32, G = 16;
     __shared__ float4 s_co[BLK];  // (sa, sb, l, mode): mode 0: L sa + l sb, 1: take (the running state is empty), 2: skip (empty chunk)
     __shared__ float s_wmax[NW];
@@ -946,6 +955,8 @@ __global__ void __launch_bounds__(D) merge_kernel(Args a) {
 
 // One CTA a row, 64 threads of 16 bytes: the row's k/v into its ring row, unless a later row of its segment owns the same ring row.
 __global__ void __launch_bounds__(64) ring_write_kernel(Args a) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     const int r = blockIdx.x;
     const int s0 = seg0_of(a, r);
     if (r + a.ring_rows < s0 + seglen_at(a, s0)) return;  // CTA-uniform
@@ -958,6 +969,8 @@ __global__ void __launch_bounds__(64) ring_write_kernel(Args a) {
 // One CTA a segment (at its first row), one thread a channel: the conv state becomes the 3 raw inputs before position p0 + n
 // (n = rows kept): the last of the kept rows' records and, for a short segment, the older state.
 __global__ void __launch_bounds__(KVROW) conv_commit_kernel(Args a) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     const int r = blockIdx.x;
     if (seg0_of(a, r) != r) return;  // CTA-uniform
     const int len = seglen_at(a, r);
@@ -981,7 +994,7 @@ int launch_attn(const Args& a, int block_bound, cudaStream_t st) {
         (int)cudaFuncSetAttribute(attn_kernel<GLB, RB, FOLD>, cudaFuncAttributeMaxDynamicSharedMemorySize, G::SMEM);
     if (configured != 0) return configured;
     dim3 grid(block_bound, NKV, FOLD ? 1 : a.chunk_bound);
-    attn_kernel<GLB, RB, FOLD><<<grid, G::THREADS, G::SMEM, st>>>(a);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), attn_kernel<GLB, RB, FOLD>, grid, dim3(G::THREADS), (size_t)G::SMEM, st, a);
     return GB_CHECK_LAUNCH();
 }
 
@@ -995,14 +1008,14 @@ int launch_attn_mode(const Args& a, int block_bound, cudaStream_t st) {
 GB_EXPORT int gb_i2_plan(const int* slot, const int* pos, int rows, int rb, int* plan, void* stream) {
     if (rows <= 0 || rows > PLAN_THREADS * PLAN_ITEMS || rb <= 0) return (int)cudaErrorInvalidValue;
     const int threads = min(PLAN_THREADS, max(32, ((rows + PLAN_ITEMS - 1) / PLAN_ITEMS + 31) / 32 * 32));
-    plan_kernel<<<1, threads, 0, gb_stream(stream)>>>(slot, pos, rows, rb, plan);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), plan_kernel, dim3(1), dim3(threads), 0, gb_stream(stream), slot, pos, rows, rb, plan);
     return GB_CHECK_LAUNCH();
 }
 
 GB_EXPORT int gb_i2_prologue(const Args* a, void* stream) {
     if (a->rows <= 0) return 0;
-    if (a->global) prologue_kernel<true><<<a->rows, PRO_THREADS, 0, gb_stream(stream)>>>(*a);
-    else prologue_kernel<false><<<a->rows, PRO_THREADS, 0, gb_stream(stream)>>>(*a);
+    if (a->global) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), prologue_kernel<true>, dim3(a->rows), dim3(PRO_THREADS), 0, gb_stream(stream), *a);
+    else gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), prologue_kernel<false>, dim3(a->rows), dim3(PRO_THREADS), 0, gb_stream(stream), *a);
     return GB_CHECK_LAUNCH();
 }
 
@@ -1017,19 +1030,19 @@ GB_EXPORT int gb_i2_attn(const Args* a, int rb, int block_bound, void* stream) {
     else return (int)cudaErrorInvalidValue;
     if (rc != 0 || a->fold) return rc;
     dim3 grid(a->rows, NQ);
-    if (a->global) merge_kernel<true><<<grid, D, 0, st>>>(*a);
-    else merge_kernel<false><<<grid, D, 0, st>>>(*a);
+    if (a->global) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), merge_kernel<true>, grid, dim3(D), 0, st, *a);
+    else gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), merge_kernel<false>, grid, dim3(D), 0, st, *a);
     return GB_CHECK_LAUNCH();
 }
 
 GB_EXPORT int gb_i2_ring_write(const Args* a, void* stream) {
     if (a->rows <= 0) return 0;
-    ring_write_kernel<<<a->rows, 64, 0, gb_stream(stream)>>>(*a);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), ring_write_kernel, dim3(a->rows), dim3(64), 0, gb_stream(stream), *a);
     return GB_CHECK_LAUNCH();
 }
 
 GB_EXPORT int gb_i2_conv_commit(const Args* a, void* stream) {
     if (a->rows <= 0) return 0;
-    conv_commit_kernel<<<a->rows, KVROW, 0, gb_stream(stream)>>>(*a);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), conv_commit_kernel, dim3(a->rows), dim3(KVROW), 0, gb_stream(stream), *a);
     return GB_CHECK_LAUNCH();
 }

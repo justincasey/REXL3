@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "common.cuh"
+#include "pdl.cuh"
 
 namespace {
 
@@ -98,6 +99,8 @@ __device__ __forceinline__ void store2(const Epi& e, int row, int col, float v0,
 template <int NT>
 __global__ void __launch_bounds__(256) lin_narrow_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* __restrict__ w,
                                                          int k, int seg, Epi e) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     __shared__ float part[8][NT][32][4];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int m0 = blockIdx.y * 16, n0 = blockIdx.x * NT * 8;
@@ -307,8 +310,8 @@ GB_EXPORT int gb_inkling2_lin_segments(int k) {
 template <int NT>
 static void launch_narrow(const void* x, int ldx, const void* w, int k, int seg, int S, int m, int n, const Epi& e, cudaStream_t st) {
     const dim3 grid((unsigned)((n + NT * 8 - 1) / (NT * 8)), (unsigned)((m + 15) / 16));
-    lin_narrow_kernel<NT><<<grid, 32 * S, 0, st>>>(static_cast<const __nv_bfloat16*>(x), ldx, static_cast<const __nv_bfloat16*>(w), k, seg,
-                                                   e);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), lin_narrow_kernel<NT>, grid, dim3(32 * S), 0, st, static_cast<const __nv_bfloat16*>(x), ldx,
+                        static_cast<const __nv_bfloat16*>(w), k, seg, e);
 }
 
 // y = x @ w^T. x bf16 [m, ldx] (k used), w bf16 [n, k] row-major, y [m, ldy] per mode: 0 bf16, 1 f32, 2 f32 holding the bf16-rounded

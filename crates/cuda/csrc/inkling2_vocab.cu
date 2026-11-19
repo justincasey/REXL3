@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "common.cuh"
+#include "pdl.cuh"
 
 namespace {
 
@@ -27,6 +28,8 @@ __device__ __forceinline__ float clean(float v) { return v != v ? __int_as_float
 // Block (row): k rounds; round r finds the best element strictly after the previous pick in the total order.
 __global__ void __launch_bounds__(kThreads) local_kernel(const float* __restrict__ logits, int ld, int n, int base, int valid, int k,
                                                          int rank, int ranks, int rows, float* __restrict__ exch) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     __shared__ float sv[kThreads / 32];
     __shared__ int si[kThreads / 32];
     const int row = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -93,6 +96,8 @@ __global__ void __launch_bounds__(kThreads) local_kernel(const float* __restrict
 }
 
 __global__ void fill_kernel(float* __restrict__ exch, int rank, int ranks, size_t per_rank) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     const float nz = __int_as_float(0x80000000);
     const size_t total = (size_t)ranks * per_rank;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x)
@@ -101,6 +106,8 @@ __global__ void fill_kernel(float* __restrict__ exch, int rank, int ranks, size_
 
 // One thread a row: merge the ranks' sorted lists.
 __global__ void merge_kernel(const float* __restrict__ exch, int ranks, int rows, int k, float* __restrict__ vals, int* __restrict__ idx) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows) return;
     int at[kMaxRanks];
@@ -140,12 +147,13 @@ GB_EXPORT int gb_inkling2_vocab_topk_local(const void* logits, int ld, int n, in
     cudaStream_t st = gb_stream(stream);
     if (fill && ranks > 1) {
         const size_t per = (size_t)rows * k * 2;
-        fill_kernel<<<(unsigned)((ranks * per + 255) / 256 < 1024 ? (ranks * per + 255) / 256 : 1024), 256, 0, st>>>(
-            static_cast<float*>(exch), rank, ranks, per);
+        gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), fill_kernel,
+                            dim3((unsigned)((ranks * per + 255) / 256 < 1024 ? (ranks * per + 255) / 256 : 1024)), dim3(256), 0, st,
+                            static_cast<float*>(exch), rank, ranks, per);
         if (cudaGetLastError() != cudaSuccess) return (int)cudaErrorLaunchFailure;
     }
-    local_kernel<<<(unsigned)rows, kThreads, 0, st>>>(static_cast<const float*>(logits), ld, n, base, valid, k, rank, ranks, rows,
-                                                      static_cast<float*>(exch));
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), local_kernel, dim3((unsigned)rows), dim3(kThreads), 0, st,
+                        static_cast<const float*>(logits), ld, n, base, valid, k, rank, ranks, rows, static_cast<float*>(exch));
     return GB_CHECK_LAUNCH();
 }
 
@@ -154,7 +162,7 @@ GB_EXPORT int gb_inkling2_vocab_topk_local(const void* logits, int ld, int n, in
 GB_EXPORT int gb_inkling2_vocab_topk_merge(const void* exch, int ranks, int rows, int k, void* vals, void* idx, void* stream) {
     if (rows < 0 || k < 1 || k > kMaxK || ranks < 1 || ranks > kMaxRanks || !exch || !vals || !idx) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    merge_kernel<<<(unsigned)((rows + 127) / 128), 128, 0, gb_stream(stream)>>>(static_cast<const float*>(exch), ranks, rows, k,
-                                                                               static_cast<float*>(vals), static_cast<int*>(idx));
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), merge_kernel, dim3((unsigned)((rows + 127) / 128)), dim3(128), 0, gb_stream(stream),
+                        static_cast<const float*>(exch), ranks, rows, k, static_cast<float*>(vals), static_cast<int*>(idx));
     return GB_CHECK_LAUNCH();
 }

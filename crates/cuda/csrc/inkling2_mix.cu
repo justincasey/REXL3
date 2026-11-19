@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include "common.cuh"
+#include "pdl.cuh"
 
 namespace {
 
@@ -68,6 +69,8 @@ __device__ __forceinline__ void block_sums(const float (&vals)[CNT], float (*red
 // N sources and Q queries as template parameters: every per-thread array is indexed by constants (registers, no local memory).
 template <int N, int Q>
 __global__ void __launch_bounds__(kMaxThreads) mix_kernel(MixArgs a) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
     __shared__ float red[kMaxWarps][kVals];
     __shared__ float tot[kVals];
     const int row = blockIdx.x, c0 = 8 * threadIdx.x;
@@ -154,9 +157,9 @@ template <int N>
 int launch_n(const MixArgs& a, int rows, cudaStream_t st) {
     const dim3 grid((unsigned)rows), block((unsigned)(a.H / 8));
     switch (a.nq) {
-        case 1: mix_kernel<N, 1><<<grid, block, 0, st>>>(a); break;
-        case 2: mix_kernel<N, 2><<<grid, block, 0, st>>>(a); break;
-        default: mix_kernel<N, 3><<<grid, block, 0, st>>>(a); break;
+        case 1: gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), mix_kernel<N, 1>, grid, block, 0, st, a); break;
+        case 2: gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), mix_kernel<N, 2>, grid, block, 0, st, a); break;
+        default: gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), mix_kernel<N, 3>, grid, block, 0, st, a); break;
     }
     return GB_CHECK_LAUNCH();
 }
