@@ -34,15 +34,6 @@ pub const PREFILL_ROWS_MAX: usize = 4096;
 /// Drafts one stream may offer a round (a slot's window is the anchor and these).
 const MAX_DRAFTS: usize = SLOT_WINDOW_ROWS - 1;
 
-/// LAB (a measurement build, not kept): `REXL3_INKLING2_MAX_DRAFTS=k` caps the drafts a round offers at k (0..=7), to measure what a
-/// round costs at each draft length. Output-neutral: drafts change speed, never a byte of a reply.
-fn lab_max_drafts() -> usize {
-    std::env::var("REXL3_INKLING2_MAX_DRAFTS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map_or(MAX_DRAFTS, |k| k.min(MAX_DRAFTS))
-}
-
 /// A rank's plan.
 #[derive(Clone, Debug)]
 pub struct ServePlan {
@@ -286,8 +277,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2Config) -> Resu
     let window = sp.model.window_rows;
     let cost = CostModel::from_table(vec![(1, 1.0), (window, 1.0)]);
     boot::mark("kv_planned", Some(gib(sp.plan.kv_tokens * sp.profile.kv_bytes_per_token())));
-    let engine =
-        Engine::new(backend, admission, EngineConfig { max_rows: window, max_drafts: lab_max_drafts(), cost, drafting }, make);
+    let engine = Engine::new(backend, admission, EngineConfig { max_rows: window, max_drafts: MAX_DRAFTS, cost, drafting }, make);
     let engine = if cache.enabled() { engine.with_prefix_cache(interactive_prefix_config_from_env()?) } else { engine };
     // the encoder is published only now that the engine exists: a request that carries an image cannot arrive before
     if let (Some((t, v)), Some(slot)) = (tower, o.vision.as_ref()) {
