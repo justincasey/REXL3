@@ -402,12 +402,15 @@ fn golden_inkling2_moe_hashes() {
 // ---------------------------------------------------------------------------------------------------------------------------------
 // the real pack (REXL3_INKLING2_DIR): rank 3's experts of layers 0 and 47
 
-const RANK: usize = 3;
+/// The rank whose experts the real-pack tests load: 3, or `REXL3_INKLING2_RANK` (a node holds only its own rank's share of the pack).
+fn rank() -> usize {
+    std::env::var("REXL3_INKLING2_RANK").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
+}
 
-/// Rank `RANK`'s 96 experts of `layer` from the pack (the rank's share holds exactly these), as a rank bank and as host groups.
+/// Rank `rank()`'s 96 experts of `layer` from the pack (the rank's share holds exactly these), as a rank bank and as host groups.
 fn real_layer(layer: usize) -> (MoeExperts, Layer, ExpertOwnership) {
     let ck = pk::pack().unwrap();
-    let own = ownership(EXPERTS, RANK, 4).unwrap();
+    let own = ownership(EXPERTS, rank(), 4).unwrap();
     let load = |proj: &str| -> Vec<LoadedGroup> {
         own.owned().iter().map(|&e| ck.load_group(&format!("model.llm.layers.{layer}.mlp.experts.{e}.{proj}")).unwrap()).collect()
     };
@@ -479,12 +482,13 @@ fn real_layers_equal_the_reference_and_the_oracle() {
         let (pick, wts): (Vec<i32>, Vec<f32>) = (dl(&pb, rows * TOPK, &st), dl(&wb, rows * TOPK, &st));
         let mut s = Scratch::new(&d, 64);
         let got = decode(&ex, &mut s, &x, &pick, &wts, rows, &st);
-        let want = reference(&l, &d, &x, &pick, &wts, rows, |e| e % 4 == RANK);
+        let want = reference(&l, &d, &x, &pick, &wts, rows, |e| e % 4 == rank());
         let (cos, worst) = closeness(&got, &want, d.hidden);
-        let owned = pick.iter().filter(|&&e| e as usize % 4 == RANK).count();
+        let owned = pick.iter().filter(|&&e| e as usize % 4 == rank()).count();
         eprintln!(
-            "layer {layer}: {owned} of {} picks on rank {RANK}; cosine {cos:.7}, max error {worst:.4} of the row RMS",
-            rows * TOPK
+            "layer {layer}: {owned} of {} picks on rank {}; cosine {cos:.7}, max error {worst:.4} of the row RMS",
+            rows * TOPK,
+            rank()
         );
         assert!(cos >= 0.9999 && worst <= 0.03, "layer {layer}: cosine {cos}, max error {worst}");
         same_bits("real layer: prefill == decode", &prefill(&ex, &mut s, &x, &pick, &wts, rows, &st), &got);
@@ -493,11 +497,11 @@ fn real_layers_equal_the_reference_and_the_oracle() {
             let xo: Vec<f64> = f("x").to_f32().into_iter().map(|v| v as f64).collect();
             let po: Vec<i32> = f("idx").to_i64().into_iter().map(|v| v as i32).collect();
             let wo: Vec<f32> = f("w").to_f32();
-            let want_o: Vec<f64> = f(&format!("partial{RANK}")).to_f32().into_iter().map(|v| v as f64).collect();
+            let want_o: Vec<f64> = f(&format!("partial{}", rank())).to_f32().into_iter().map(|v| v as f64).collect();
             let ro = xo.len() / HIDDEN;
             let got = decode(&ex, &mut s, &xo, &po, &wo, ro, &st);
             let (cos, worst) = closeness(&got, &want_o, d.hidden);
-            let rust = reference(&l, &d, &xo, &po, &wo, ro, |e| e % 4 == RANK);
+            let rust = reference(&l, &d, &xo, &po, &wo, ro, |e| e % 4 == rank());
             let (rcos, rworst) = closeness(&rust.iter().map(|&v| v as f32).collect::<Vec<_>>(), &want_o, d.hidden);
             eprintln!("layer {layer} vs the oracle: GPU cosine {cos:.7} max {worst:.4}; Rust reference cosine {rcos:.9} max {rworst:.5}");
             assert!(cos >= 0.9999 && worst <= 0.03, "layer {layer} vs the oracle: cosine {cos}, max error {worst}");
@@ -527,12 +531,12 @@ fn bench_real_moe_layer() {
         let x = up_bf16(&mlp_in(&mut r, layer, 4096));
         let mut s = Scratch::new(&d, 4096);
         let t = EventTimer::new(2).unwrap();
-        let mut line = format!("layer {layer} rank {RANK} (96 experts, {:.2} GB):", ex.expert_bytes as f64 * 96.0 / 1e9);
+        let mut line = format!("layer {layer} rank {} (96 experts, {:.2} GB):", rank(), ex.expert_bytes as f64 * 96.0 / 1e9);
         for rows in [1usize, 4, 8, 4096] {
             let (pb, wb) = real_route(&rt, &x, rows, &st);
             let mut o = DevBuf::zeroed(rows * d.hidden * 4).unwrap();
-            let iters = if rows > 128 { 3 } else { 20 };
-            let mut tot = 0f64;
+            let iters = if rows > 128 { 12 } else { 20 };
+            let (mut tot, mut best) = (0f64, f64::MAX);
             for it in 0..iters + 1 {
                 gb_cuda::moe::read_probe(&flush, 256 << 20, &mut flush_out, &st).unwrap();
                 t.record(0, &st).unwrap();
@@ -543,15 +547,17 @@ fn bench_real_moe_layer() {
                 }
                 t.record(1, &st).unwrap();
                 if it > 0 {
-                    tot += t.ms(0, 1).unwrap() as f64 / iters as f64;
+                    let ms = t.ms(0, 1).unwrap() as f64;
+                    tot += ms / iters as f64;
+                    best = best.min(ms);
                 }
             }
             let picks: Vec<i32> = dl(&pb, rows * TOPK, &st);
-            let mut mine: Vec<i32> = picks.iter().copied().filter(|&e| e as usize % 4 == RANK).collect();
+            let mut mine: Vec<i32> = picks.iter().copied().filter(|&e| e as usize % 4 == rank()).collect();
             let n_pairs = mine.len();
             mine.sort_unstable();
             mine.dedup();
-            line += &format!(" | {rows} rows: {tot:.3} ms ({n_pairs} pairs, {} experts)", mine.len());
+            line += &format!(" | {rows} rows: {tot:.3} ms, best {best:.3} ({n_pairs} pairs, {} experts)", mine.len());
         }
         println!("{line}");
     }
