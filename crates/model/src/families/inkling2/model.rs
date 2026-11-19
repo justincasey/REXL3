@@ -436,7 +436,10 @@ impl Inkling2Rank {
         let d = moe_dims();
         let moe_dec = MoeScratch::new(&d, opts.window_rows.min(128))?;
         total += moe_dec.bytes() as u64;
-        let moe_pf = PrefillScratch::new(&d, opts.prefill_rows)?;
+        let mut moe_pf = PrefillScratch::new(&d, opts.prefill_rows)?;
+        // the multi-block plan builder (`csrc/moe_prefill.cu`): the same spair / items / nitems as the single-block `plan_kernel`
+        // (2.2 ms a layer at 4,096 rows), built by many blocks; its workspaces are already part of `moe_pf.bytes()`
+        moe_pf.use_parallel_plan(true);
         total += moe_pf.bytes() as u64;
         let own = OwnScratch::new(&d, rows)?;
         total += OwnScratch::bytes_for(&d, rows) as u64;
