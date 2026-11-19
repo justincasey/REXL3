@@ -27,6 +27,8 @@ typedef uint32_t u32;
 
 constexpr int KC = 32;          // k a chunk
 constexpr int NT_NARROW = 2;    // n8 tiles a warp, narrow kernel (16 columns a block)
+constexpr int NT_THIN = 1;      // the thin narrow kernel (8 columns a block) for shapes whose 16-column grid leaves the GPU's warps idle
+constexpr long THIN_BELOW_WARPS = 1024;  // the narrow grid's warps (blocks x segments) under which the thin kernel runs
 constexpr int BM = 128;         // wide kernel: rows a block (8 warps x 16)
 constexpr int NT_WIDE = 8;      // wide kernel: n8 tiles a warp (64 columns a block)
 constexpr int WARPS_WIDE = 8;
@@ -89,34 +91,36 @@ __device__ __forceinline__ void store2(const Epi& e, int row, int col, float v0,
     }
 }
 
-// Narrow: block (n group of NT_NARROW n8 tiles, m16 tile), warp w = segment w. Partials summed in segment order by the finishing threads.
+// Narrow: block (n group of NT n8 tiles, m16 tile), warp w = segment w. Partials summed in segment order by the finishing threads. A
+// column's bits do not depend on NT: the tile count only decides which block computes it.
+template <int NT>
 __global__ void __launch_bounds__(256) lin_narrow_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* __restrict__ w,
                                                          int k, int seg, Epi e) {
-    __shared__ float part[8][NT_NARROW][32][4];
+    __shared__ float part[8][NT][32][4];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    const int m0 = blockIdx.y * 16, n0 = blockIdx.x * NT_NARROW * 8;
+    const int m0 = blockIdx.y * 16, n0 = blockIdx.x * NT * 8;
     const int S = blockDim.x >> 5;
-    float acc[NT_NARROW][4];
+    float acc[NT][4];
 #pragma unroll
-    for (int i = 0; i < NT_NARROW; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+    for (int i = 0; i < NT; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
     const int k0 = warp * seg, k1 = k0 + seg;
 #pragma unroll 2
     for (int kc = k0; kc < k1; kc += KC) {
         const int kk = kc + 8 * t;
         const uint4 xa = ld_row(x, ldx, m0 + g, e.m, kk), xb = ld_row(x, ldx, m0 + g + 8, e.m, kk);
-        uint4 wb[NT_NARROW];
+        uint4 wb[NT];
 #pragma unroll
-        for (int i = 0; i < NT_NARROW; ++i) wb[i] = ld_row(w, k, n0 + i * 8 + g, e.n, kk);
+        for (int i = 0; i < NT; ++i) wb[i] = ld_row(w, k, n0 + i * 8 + g, e.n, kk);
 #pragma unroll
-        for (int i = 0; i < NT_NARROW; ++i) chunk_mma(acc[i], xa, xb, wb[i]);
+        for (int i = 0; i < NT; ++i) chunk_mma(acc[i], xa, xb, wb[i]);
     }
 #pragma unroll
-    for (int i = 0; i < NT_NARROW; ++i)
+    for (int i = 0; i < NT; ++i)
 #pragma unroll
         for (int j = 0; j < 4; ++j) part[warp][i][lane][j] = acc[i][j];
     __syncthreads();
     // finish: thread -> (tile i, lane l, row half h); the fragment's (row, column pair) of that slot
-    for (int idx = threadIdx.x; idx < NT_NARROW * 32 * 2; idx += blockDim.x) {
+    for (int idx = threadIdx.x; idx < NT * 32 * 2; idx += blockDim.x) {
         const int h = idx & 1, l = (idx >> 1) & 31, i = idx >> 6;
         float v0 = part[0][i][l][2 * h], v1 = part[0][i][l][2 * h + 1];
         for (int s = 1; s < S; ++s) {
@@ -198,10 +202,18 @@ GB_EXPORT int gb_inkling2_lin_segments(int k) {
     return 1;
 }
 
+template <int NT>
+static void launch_narrow(const void* x, int ldx, const void* w, int k, int seg, int S, int m, int n, const Epi& e, cudaStream_t st) {
+    const dim3 grid((unsigned)((n + NT * 8 - 1) / (NT * 8)), (unsigned)((m + 15) / 16));
+    lin_narrow_kernel<NT><<<grid, 32 * S, 0, st>>>(static_cast<const __nv_bfloat16*>(x), ldx, static_cast<const __nv_bfloat16*>(w), k, seg,
+                                                   e);
+}
+
 // y = x @ w^T. x bf16 [m, ldx] (k used), w bf16 [n, k] row-major, y [m, ldy] per mode: 0 bf16, 1 f32, 2 f32 holding the bf16-rounded
 // value (a TP partial ready for the fp32 rank-order sum), 3 f32 = cap * tanh(z / cap), -inf where col_base + col >= valid (the unembed
-// tail). k % 32 == 0, ldx % 8 == 0, ldx >= k, ldy >= n, x and w 16-byte aligned. wide < 0: the default (wide from 65 rows); 0 / 1 force
-// the narrow / wide kernel (tests: both give the same bits).
+// tail). k % 32 == 0, ldx % 8 == 0, ldx >= k, ldy >= n, x and w 16-byte aligned. wide < 0: the default (wide from 65 rows; the narrow kernel's thin
+// tiles when its grid would run under THIN_BELOW_WARPS warps); 0 / 1 / 2 force the narrow / wide / thin narrow kernel (tests: all give
+// the same bits).
 GB_EXPORT int gb_inkling2_lin(const void* x, int ldx, const void* w, void* y, int ldy, int m, int k, int n, int mode, float cap,
                               int col_base, int valid, int wide, void* stream) {
     const int S = gb_inkling2_lin_segments(k);
@@ -212,11 +224,14 @@ GB_EXPORT int gb_inkling2_lin(const void* x, int ldx, const void* w, void* y, in
     const Epi e{y, ldy, m, n, mode, cap, col_base, valid};
     const int seg = k / S;
     cudaStream_t st = gb_stream(stream);
-    const bool use_wide = wide < 0 ? m > 64 : wide != 0;
+    const bool use_wide = wide < 0 ? m > 64 : wide == 1;
     if (!use_wide) {
-        const dim3 grid((unsigned)((n + NT_NARROW * 8 - 1) / (NT_NARROW * 8)), (unsigned)((m + 15) / 16));
-        lin_narrow_kernel<<<grid, 32 * S, 0, st>>>(static_cast<const __nv_bfloat16*>(x), ldx, static_cast<const __nv_bfloat16*>(w), k, seg,
-                                                   e);
+        const long warps = (long)((n + NT_NARROW * 8 - 1) / (NT_NARROW * 8)) * ((m + 15) / 16) * S;
+        const bool thin = wide == 2 || (wide < 0 && warps < THIN_BELOW_WARPS);
+        if (thin)
+            launch_narrow<NT_THIN>(x, ldx, w, k, seg, S, m, n, e, st);
+        else
+            launch_narrow<NT_NARROW>(x, ldx, w, k, seg, S, m, n, e, st);
     } else {
         const dim3 grid((unsigned)((n + NT_WIDE * 8 - 1) / (NT_WIDE * 8)), (unsigned)((m + BM - 1) / BM));
         lin_wide_kernel<<<grid, 32 * WARPS_WIDE, 0, st>>>(static_cast<const __nv_bfloat16*>(x), ldx, static_cast<const __nv_bfloat16*>(w),
