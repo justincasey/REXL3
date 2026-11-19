@@ -1067,3 +1067,97 @@ fn bench_inkling2_ops() {
     }
     let _ = RowDesc::default();
 }
+
+/// Does warming L2 before a collective-sized wait speed up the next narrow linear? L2 flushed, then [load X MB of the weights] [spin 150 us] [linear
+/// 3328x4608 at 8 rows]; the loads are in the same stream (retention) or on a second stream running during the spin (the design the decode uses).
+/// Measured on the GB10: 289 us without, 254 / 221 / 215 us with 8 / 16 / 24 MB on the second stream (the hint and the bulk prefetch instruction: no effect).
+#[test]
+#[ignore]
+fn bench_l2_prefetch_before_a_wait() {
+    gpu!();
+    use gb_cuda::inkling2::linear::{l2_warm, lab_spin};
+    let st = Stream::new().unwrap();
+    let s2 = Stream::new_nonblocking().unwrap();
+    let mut r = Rng(5);
+    let (n, k, m) = (3328usize, 4608usize, 8usize);
+    let x = up_bf16(&rand_bf16(&mut r, m * k, 1.0));
+    let w = up_bf16(&rand_bf16(&mut r, n * k, 0.02));
+    let mut y = DevBuf::zeroed(m * n * 4).unwrap();
+    let flush = DevBuf::zeroed(256 << 20).unwrap();
+    let mut flush_out = DevBuf::zeroed(16).unwrap();
+    let t = EventTimer::new(2).unwrap();
+    let ev = gb_cuda::rt::Event::new().unwrap();
+    let wbytes = n * k * 2;
+    for (mode, name) in [(0, "loads, same stream"), (1, "loads on a second stream during the spin")] {
+        for mb in [0usize, 8, 16, 24] {
+            let bytes = (mb << 20).min(wbytes);
+            let (mut tot, mut best) = (0f64, f64::MAX);
+            for it in 0..21 {
+                gb_cuda::moe::read_probe(&flush, 256 << 20, &mut flush_out, &st).unwrap();
+                t.record(0, &st).unwrap();
+                match mode {
+                    0 => l2_warm(&w, bytes, &st).unwrap(),
+                    _ => {
+                        ev.record(&st).unwrap();
+                        gb_cuda::graph::wait(&s2, &ev).unwrap();
+                        l2_warm(&w, bytes, &s2).unwrap();
+                    }
+                }
+                lab_spin(330_000, &st).unwrap(); // 150 us at 2.2 GHz
+                linear(&x, k, &w, &mut y, n, m, k, n, LinOut::F32, &st).unwrap();
+                t.record(1, &st).unwrap();
+                st.sync().unwrap();
+                s2.sync().unwrap();
+                if it > 0 {
+                    let us = t.ms(0, 1).unwrap() as f64 * 1000.0;
+                    tot += us / 20.0;
+                    best = best.min(us);
+                }
+            }
+            println!("{name}: prefetch {mb:2} MB, a 150 us spin, the linear: {tot:7.1} us (best {best:7.1})");
+        }
+    }
+}
+
+/// LAB: the pieces of the prefetch bench alone: the 3328x4608 narrow linear at 8 rows after an L2 flush (cold), the same linear right after a load of
+/// the first X MB of its weights (X = 8 / 16 / 24 / 31), the load itself.
+#[test]
+#[ignore]
+fn bench_l2_pieces() {
+    gpu!();
+    use gb_cuda::inkling2::linear::l2_warm;
+    let st = Stream::new().unwrap();
+    let mut r = Rng(5);
+    let (n, k, m) = (3328usize, 4608usize, 8usize);
+    let x = up_bf16(&rand_bf16(&mut r, m * k, 1.0));
+    let w = up_bf16(&rand_bf16(&mut r, n * k, 0.02));
+    let mut y = DevBuf::zeroed(m * n * 4).unwrap();
+    let flush = DevBuf::zeroed(256 << 20).unwrap();
+    let mut flush_out = DevBuf::zeroed(16).unwrap();
+    let t = EventTimer::new(5).unwrap();
+    let wbytes = n * k * 2;
+    println!("weights {:.1} MB", wbytes as f64 / 1048576.0);
+    for mb in [8usize, 16, 24, 31] {
+        let bytes = (mb << 20).min(wbytes);
+        let (mut cold, mut touch, mut warm) = (0f64, 0f64, 0f64);
+        for it in 0..11 {
+            gb_cuda::moe::read_probe(&flush, 256 << 20, &mut flush_out, &st).unwrap();
+            t.record(0, &st).unwrap();
+            linear(&x, k, &w, &mut y, n, m, k, n, LinOut::F32, &st).unwrap();
+            t.record(1, &st).unwrap();
+            gb_cuda::moe::read_probe(&flush, 256 << 20, &mut flush_out, &st).unwrap();
+            t.record(2, &st).unwrap();
+            l2_warm(&w, bytes, &st).unwrap();
+            t.record(3, &st).unwrap();
+            linear(&x, k, &w, &mut y, n, m, k, n, LinOut::F32, &st).unwrap();
+            t.record(4, &st).unwrap();
+            st.sync().unwrap();
+            if it > 0 {
+                cold += t.ms(0, 1).unwrap() as f64 * 100.0;
+                touch += t.ms(2, 3).unwrap() as f64 * 100.0;
+                warm += t.ms(3, 4).unwrap() as f64 * 100.0;
+            }
+        }
+        println!("first {mb:2} MB loaded: the linear cold {cold:6.1} us, after the load {warm:6.1} us; the load {touch:6.1} us");
+    }
+}
