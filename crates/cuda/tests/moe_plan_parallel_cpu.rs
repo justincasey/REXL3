@@ -8,7 +8,7 @@
 //!
 //!     cargo test --release -p gb-cuda --test moe_plan_parallel_cpu
 
-use gb_cuda::moe_prefill::{class_grid, item_cap, padded_rows, PLAN_CHUNK};
+use gb_cuda::moe_prefill::{class_grid, class_grid_fused, item_cap, padded_rows, PLAN_CHUNK};
 
 fn legacy_plan(pick: &[i32], e: usize, cap: usize, p: usize) -> (Vec<i32>, Vec<i32>, [i32; 4]) {
     let s = padded_rows(p, e);
@@ -554,8 +554,26 @@ fn the_class_grids_hold_every_class_of_every_route() {
                 }
                 routes.push((format!("engineered k={k} random_m={random_m}"), pick));
             }
+            let gf = class_grid_fused(p, e);
+            assert_eq!((gf[0], gf[1]), (0, 0), "a fused plan has no 1- or 2-tile list");
             for (name, pick) in &routes {
+                // the fused plan puts every group of every expert in the third list: full 4-tile groups and a remainder of 1, 2 or 3 tiles
+                let mut per_expert = vec![0usize; e];
+                for &x in pick.iter().filter(|&&x| x >= 0 && (x as usize) < e) {
+                    per_expert[x as usize] += 1;
+                }
+                let fused: usize = per_expert.iter().map(|&c| c.div_ceil(16)).map(|t| (t >> 2) + (t & 3 != 0) as usize).sum();
                 let (_, _, n) = legacy_plan(pick, e, cap, p);
+                assert_eq!(
+                    fused,
+                    (n[0] + n[1] + n[2]) as usize,
+                    "e={e} rows={rows} route {name}: the fused list is the three lists together"
+                );
+                assert!(
+                    fused <= gf[2],
+                    "e={e} rows={rows} route {name}: the fused list holds {fused} items, its grid is {}",
+                    gf[2]
+                );
                 for c in 0..3 {
                     assert!(
                         n[c] as usize <= g[c],
