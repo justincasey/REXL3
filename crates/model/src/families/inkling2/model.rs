@@ -206,10 +206,17 @@ pub const DUMP_ENV: &str = "REXL3_INKLING2_DUMP";
 /// output after `attn_sconv`, the MoE input, the router logits and the all-reduced MoE output.
 pub const DUMP_OPS_ENV: &str = "REXL3_INKLING2_DUMP_OPS";
 
+/// With the dump on, `REXL3_INKLING2_DUMP_LOGITS_ONLY=1` writes only every rank's logits shard of every prefill chunk: rank 0 keeps no
+/// per-layer capture, so prefill chunks run exactly as in serving (the two-lane path included) and two engines' logits files compare
+/// byte for byte (`cmp`): every row's final-norm output reaches all of its 50,264 columns on each rank.
+pub const DUMP_LOGITS_ONLY_ENV: &str = "REXL3_INKLING2_DUMP_LOGITS_ONLY";
+
 struct Dump {
     dir: PathBuf,
     chunk: usize,
     ops: bool,
+    /// Only the logits shards are written ([`DUMP_LOGITS_ONLY_ENV`]).
+    logits_only: bool,
 }
 
 /// Rank 0's per-layer sub-op outputs of one prefill chunk (`[layers, rows, width]` each, little-endian bytes).
@@ -547,8 +554,13 @@ impl Inkling2Rank {
             )));
         }
         let ops = std::env::var(DUMP_OPS_ENV).is_ok_and(|v| !v.is_empty() && v != "0");
-        let dump =
-            std::env::var_os(DUMP_ENV).map(|d| Dump { dir: PathBuf::from(d).join(format!("rank{}", tp.rank)), chunk: 0, ops });
+        let logits_only = std::env::var(DUMP_LOGITS_ONLY_ENV).is_ok_and(|v| !v.is_empty() && v != "0");
+        let dump = std::env::var_os(DUMP_ENV).map(|d| Dump {
+            dir: PathBuf::from(d).join(format!("rank{}", tp.rank)),
+            chunk: 0,
+            ops,
+            logits_only,
+        });
         if let Some(dp) = &dump {
             std::fs::create_dir_all(&dp.dir).map_err(|e| ModelError::Config(format!("{DUMP_ENV}: {}: {e}", dp.dir.display())))?;
             eprintln!(
@@ -873,7 +885,8 @@ impl Inkling2Rank {
         let w = &self.w;
         let mut taps = self.draft.as_mut().map(|d| (&mut d.taps, &d.tap_of));
         let tap_ld = TAP_ROW * 2;
-        let mut dump_hidden: Option<Vec<u16>> = self.dump.as_ref().filter(|_| !window && self.tp.rank == 0).map(|_| Vec::new());
+        let mut dump_hidden: Option<Vec<u16>> =
+            self.dump.as_ref().filter(|d| !window && self.tp.rank == 0 && !d.logits_only).map(|_| Vec::new());
         let mut dump_router: Option<(Vec<i32>, Vec<f32>)> = dump_hidden.as_ref().map(|_| (Vec::new(), Vec::new()));
         let mut dump_ops: Option<OpsDump> =
             dump_hidden.as_ref().filter(|_| self.dump.as_ref().is_some_and(|d| d.ops)).map(|_| OpsDump::default());
@@ -1083,9 +1096,10 @@ impl Inkling2Rank {
     // op of layer `l` runs after the lane A op of layer `l`, so the K/V, rings and conv states B reads are A's of the same layer. Every
     // rank issues the four collectives of a layer in this order: the comm stream runs them one at a time, on the one staging.
 
-    /// Whether a prefill chunk runs as two lanes: one prompt's rows without images, no oracle dump, wide enough to split.
+    /// Whether a prefill chunk runs as two lanes: one prompt's rows without images, no oracle dump (a logits-only dump is fine), wide
+    /// enough to split.
     fn lanes_apply(&self, b: &RowBatch, segs: &[(usize, usize, usize, usize)], splices: &[Inkling2Splice]) -> bool {
-        splices.is_empty() && self.dump.is_none() && segs.len() == 1 && b.rows >= LANE_MIN_ROWS
+        splices.is_empty() && self.dump.as_ref().map_or(true, |d| d.logits_only) && segs.len() == 1 && b.rows >= LANE_MIN_ROWS
     }
 
     /// `prepare` of a chunk run as two lanes: pages and ids as a whole, the row plans, descriptors and commit descriptors per lane
