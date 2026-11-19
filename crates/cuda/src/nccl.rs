@@ -590,6 +590,125 @@ impl NcclComm {
         }
     }
 
+    /// Whether [`rsag_sum_f32`](Self::rsag_sum_f32) can serve a message of `count` f32: a group of at least two ranks (at most
+    /// [`MAX_ONESHOT_RANKS`]) and a count that gives every rank a quarter-vector-aligned share (`count` a multiple of `4 * ranks`).
+    pub fn rsag_applies(&self, count: usize) -> bool {
+        (2..=MAX_ONESHOT_RANKS).contains(&self.ranks) && count != 0 && count % (4 * self.ranks) == 0
+    }
+
+    /// The same sum as [`oneshot_sum_f32`](Self::oneshot_sum_f32), in the same bits, as a reduce-scatter and an all-gather: the
+    /// `count` f32 are cut into `ranks` equal shares; every rank sends each peer that peer's share of its operand and sums ITS
+    /// share of the operands in rank order (`s[0] + s[1] + ... + s[R-1]`, this rank's own operand being `buf` itself, the same
+    /// kernel as the one-shot), then sends that sum to every peer and receives theirs in place. Every output element is the same
+    /// fixed-order expression of the same operands as in the one-shot, computed once by the share's owner and copied to the others:
+    /// the results are bit-identical, on every rank. Per rank it moves `2 (R-1) / R` of the message in each direction instead of
+    /// `R - 1`, and does `1 / R` of the sum work, but takes two network hops, so it pays for large messages only (the caller picks:
+    /// a function of `count`, hence the same on every rank).
+    ///
+    /// In place on `buf` from byte `off_bytes` (16-byte aligned), queued on `st`; the staging holds `ranks - 1` shares (less than the
+    /// one-shot's slots); the same one-stream rule and capture rule apply. `count` must satisfy [`rsag_applies`](Self::rsag_applies),
+    /// else `ERR_BAD_ARGUMENT` (nothing is launched). Every rank must issue the same sequence of collectives with the same `count`s AND
+    /// the same choice of algorithm for each.
+    pub fn rsag_sum_f32(&self, buf: &mut DevBuf, off_bytes: usize, count: usize, st: &Stream) -> Result<(), CudaError> {
+        let bytes = count.checked_mul(4).and_then(|b| b.checked_add(off_bytes));
+        if off_bytes % 16 != 0 || !self.rsag_applies(count) || bytes.is_none_or(|e| e > buf.bytes()) {
+            eprintln!(
+                "nccl: reduce-scatter/all-gather of {count} f32 at byte offset {off_bytes} on {} ranks does not fit a {}-byte buffer \
+                 (or is not a multiple of 4 x ranks, or the offset is not 16-byte aligned)",
+                self.ranks,
+                buf.bytes()
+            );
+            return Err(CudaError(ERR_BAD_ARGUMENT));
+        }
+        #[cfg(not(gb_no_cuda))]
+        {
+            use core::sync::atomic::Ordering;
+            if self.aborted.load(Ordering::Acquire) {
+                return Err(CudaError(ERR_ABORTED));
+            }
+            let api = dl::api()?;
+            let share = count / self.ranks;
+            let share_bytes = share * 4;
+            let stride = Self::oneshot_slot_bytes(share_bytes);
+            let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            let stg = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(staging) = stg.as_ref() else {
+                eprintln!("nccl: a reduce-scatter/all-gather needs reserve_oneshot_staging first");
+                return Err(CudaError(ERR_BAD_ARGUMENT));
+            };
+            if (self.ranks - 1) * stride > staging.bytes() {
+                eprintln!(
+                    "nccl: a reduce-scatter/all-gather of {} bytes needs {} bytes of staging, {} are reserved",
+                    count * 4,
+                    (self.ranks - 1) * stride,
+                    staging.bytes()
+                );
+                return Err(CudaError(ERR_BAD_ARGUMENT));
+            }
+            let slot_of = |peer: usize| if peer < self.rank { peer } else { peer - 1 };
+            let share_at = |r: usize| buf.ptr_at(off_bytes + r * share_bytes);
+            let fail = |what: &str, rc: i32| -> CudaError {
+                self.failed.store(true, Ordering::Relaxed);
+                dl::check(api, what, rc).err().unwrap_or(CudaError(NCCL_ERROR_BASE + 3))
+            };
+            // one NCCL group: to each peer `share` f32 from `send_of(peer)`, from each peer `share` f32 into `recv_of(peer)`
+            let exchange =
+                |send_of: &dyn Fn(usize) -> *mut c_void, recv_of: &dyn Fn(usize) -> *mut c_void| -> Result<(), CudaError> {
+                    // SAFETY: every pointer addresses `share` f32 inside `buf` or `staging` (checked above); the group is closed before
+                    // this block ends, on every path
+                    unsafe {
+                        let rc = (api.group_start)();
+                        if rc != 0 {
+                            return Err(fail("ncclGroupStart", rc));
+                        }
+                        let mut err: Option<CudaError> = None;
+                        for peer in 0..self.ranks {
+                            if peer == self.rank {
+                                continue;
+                            }
+                            let rc = (api.send)(send_of(peer), share, dl::NCCL_FLOAT32, peer as i32, self.comm, st.raw());
+                            if rc != 0 {
+                                err.get_or_insert_with(|| fail("ncclSend", rc));
+                                break;
+                            }
+                            let rc = (api.recv)(recv_of(peer), share, dl::NCCL_FLOAT32, peer as i32, self.comm, st.raw());
+                            if rc != 0 {
+                                err.get_or_insert_with(|| fail("ncclRecv", rc));
+                                break;
+                            }
+                        }
+                        // always close the group: NCCL's per-thread group state must not be left open by an error
+                        let rc = (api.group_end)();
+                        if rc != 0 {
+                            err.get_or_insert_with(|| fail("ncclGroupEnd", rc));
+                        }
+                        err.map_or(Ok(()), Err)
+                    }
+                };
+            // reduce-scatter: peer p gets this rank's operand over p's share, into the staging slot of this rank
+            exchange(&|peer| share_at(peer), &|peer| staging.ptr_at(slot_of(peer) * stride))?;
+            // this rank's share summed in rank order: operand r is peer r's slot, and `buf`'s own share for this rank
+            let mine = share_at(self.rank);
+            let mut ptrs: [*const c_void; MAX_ONESHOT_RANKS] = [core::ptr::null(); MAX_ONESHOT_RANKS];
+            for (r, p) in ptrs.iter_mut().enumerate().take(self.ranks) {
+                *p = if r == self.rank { mine as *const c_void } else { staging.ptr_at(slot_of(r) * stride) as *const c_void };
+            }
+            // SAFETY: every operand is `share` f32 inside its buffer (checked above); `mine` is both an operand and the output, which
+            // the kernel supports (each element is read by the one thread that writes it)
+            CudaError::check(unsafe {
+                add_ffi::gb_tp_sum_slots_f32(ptrs.as_ptr(), self.ranks as i32, mine, share as i64, st.raw())
+            })
+            .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
+            // all-gather: this rank's sum goes to every peer, whose sum of its own share lands in place
+            exchange(&|_| mine, &|peer| share_at(peer))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = st;
+            Err(CudaError(-1))
+        }
+    }
+
     /// Two ranks only (lane S, contract P2): sends `send_bytes` bytes of `send` (from byte `send_off`) to the peer and receives the
     /// peer's `recv_bytes` bytes into `recv` (from byte `recv_off`), one NCCL group of a send and a receive, queued on `st`. No arithmetic:
     /// a byte copy across the pair. Both ranks must make the same call sequence with matching sizes (this rank's send is the peer's recv).

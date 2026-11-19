@@ -83,8 +83,15 @@ impl ModelOptions {
     }
 }
 
-/// The group's collective: the one-shot exchange over NCCL, the operands summed in rank order (`NcclComm::oneshot_sum_f32`). Its
-/// staging is reserved for the widest message of a step at boot.
+/// Messages of at least this many bytes are summed as a reduce-scatter and an all-gather ([`NcclComm::rsag_sum_f32`]): half the
+/// network bytes and a quarter of the sum work, the same bits, two network hops instead of one. A prefill chunk's partial is 75 MB;
+/// a decode window's is 0.15 MB, the drafter's under 0.6 MB, the vocabulary exchange smaller: those stay one-shot, where the hop
+/// count decides. The choice is a function of the message size, the same on every rank.
+const RSAG_MIN_BYTES: usize = 2 << 20;
+
+/// The group's collective: the operands summed in rank order, exchanged over NCCL as a one-shot (`NcclComm::oneshot_sum_f32`) or,
+/// for large messages, as a reduce-scatter and an all-gather (`NcclComm::rsag_sum_f32`), both the same bits. Its staging is
+/// reserved for the widest message of a step at boot.
 pub struct GroupComm {
     pub comm: NcclComm,
     pub ranks: usize,
@@ -99,6 +106,9 @@ impl GroupComm {
         }
         if count * 4 > self.max_bytes {
             return Err(CudaError(gb_cuda::nccl::ERR_BAD_ARGUMENT));
+        }
+        if count * 4 >= RSAG_MIN_BYTES && self.comm.rsag_applies(count) {
+            return self.comm.rsag_sum_f32(buf, 0, count, st);
         }
         self.comm.oneshot_sum_f32(buf, 0, count, st)
     }
