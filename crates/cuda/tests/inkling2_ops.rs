@@ -203,8 +203,9 @@ fn linear_rows_are_invariant_across_row_counts_and_kernels() {
         };
         let wide = run(0..m, LinKernel::Wide);
         same_bits(&format!("{out:?}: narrow == wide at {m} rows"), &run(0..m, LinKernel::Narrow), &wide);
+        same_bits(&format!("{out:?}: thin narrow == wide at {m} rows"), &run(0..m, LinKernel::NarrowThin), &wide);
         for (a, b) in [(0usize, 1usize), (7, 8), (17, 30), (63, 128), (129, 200), (199, 200)] {
-            for kern in [LinKernel::Narrow, LinKernel::Wide, LinKernel::Auto] {
+            for kern in [LinKernel::Narrow, LinKernel::NarrowThin, LinKernel::Wide, LinKernel::Auto] {
                 same_bits(&format!("{out:?}: rows {a}..{b} {kern:?}"), &run(a..b, kern), &wide[a * n * sz..b * n * sz]);
             }
         }
