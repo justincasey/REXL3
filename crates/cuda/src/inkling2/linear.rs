@@ -56,12 +56,15 @@ impl LinOut {
     }
 }
 
-/// Which kernel runs: the default picks narrow up to 64 rows and wide above; both give the same bits (tests force each).
+/// Which kernel runs: the default picks narrow up to 64 rows (its thin tiles when the shape's grid would leave most warps idle) and
+/// wide above; all give the same bits (tests force each).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinKernel {
     Auto,
     Narrow,
     Wide,
+    /// The narrow kernel with 8-column blocks.
+    NarrowThin,
 }
 
 /// The K segments of a `k` (the summation order's only parameter): 8, 4, 2 or 1; 0 for a `k` the kernels do not take.
@@ -125,6 +128,7 @@ pub fn linear_with(
         LinKernel::Auto => -1,
         LinKernel::Narrow => 0,
         LinKernel::Wide => 1,
+        LinKernel::NarrowThin => 2,
     };
     unsafe {
         check(ffi::gb_inkling2_lin(
