@@ -293,6 +293,24 @@ __global__ void __launch_bounds__(256, 2) lin_wide2_kernel(const __nv_bfloat16* 
     }
 }
 
+// LAB: a spin that stands in for a collective in timing tests.
+// Loads a weight range through L2 (L1 bypassed) so that the lines are resident when the linear that reads them runs: the loads are consumed (a
+// load whose result is dead is dropped by ptxas, and `prefetch.global.L2` and `cp.async.bulk.prefetch.L2` measured as no-ops here). L2 is 24 MiB and a
+// working set of up to 16 MiB re-reads at 1.0-1.3 TB/s against 0.25 TB/s from DRAM.
+__device__ unsigned g_warm_sink;
+__global__ void __launch_bounds__(256) l2_warm_kernel(const char* __restrict__ p, size_t chunks) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < chunks; i += (size_t)gridDim.x * blockDim.x) {
+        const uint4 v = __ldcg(reinterpret_cast<const uint4*>(p + i * 16));
+        if ((v.x ^ v.y ^ v.z ^ v.w) == 0x12345678u) g_warm_sink = v.x;     // the loads are consumed: they cannot be dropped
+    }
+}
+
+__global__ void lab_spin_kernel(long long cycles) {
+    const long long t0 = clock64();
+    while (clock64() - t0 < cycles) {
+    }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -346,5 +364,20 @@ GB_EXPORT int gb_inkling2_lin(const void* x, int ldx, const void* w, void* y, in
             lin_wide_kernel<<<grid, 32 * WARPS_WIDE, 0, st>>>(static_cast<const __nv_bfloat16*>(x), ldx,
                                                               static_cast<const __nv_bfloat16*>(w), k, seg, e);
     }
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_inkling2_lab_spin(long long cycles, void* stream) {
+    lab_spin_kernel<<<1, 1, 0, gb_stream(stream)>>>(cycles);
+    return GB_CHECK_LAUNCH();
+}
+
+// Queues the loads of `bytes` bytes (a multiple of 16) at `p` into L2 and returns; meant for a second stream that runs during a collective.
+GB_EXPORT int gb_inkling2_l2_warm(const void* p, long long bytes, void* stream) {
+    if (!p || bytes <= 0) return 0;
+    const size_t chunks = (size_t)bytes / 16;
+    size_t blocks = (chunks + 255) / 256;
+    if (blocks > 96) blocks = 96;
+    l2_warm_kernel<<<(unsigned)blocks, 256, 0, gb_stream(stream)>>>(static_cast<const char*>(p), chunks);
     return GB_CHECK_LAUNCH();
 }
