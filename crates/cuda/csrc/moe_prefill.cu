@@ -558,9 +558,11 @@ bool dtype_ok(int d) { return d >= 0 && d <= 2; }
 
 // The loads of the widths the pack uses (2, 3 and 4 bits, the MUL1 codebook) run the A fragments one step ahead (AP = 1; measured on the GB10: a layer
 // of 2,048 rows takes 23.3 ms instead of 26.2) and the weights one step ahead; deeper weight prefetch costs the registers it needs and was slower
-// (27.2 ms at PD = 2). The other widths and codebooks keep the plain loop (their decode needs the registers).
+// (27.2 ms at PD = 2). The other widths and codebooks keep the plain loop (their decode needs the registers), except 4 bits with the MCG codebook
+// (Inkling 2's experts): A one step ahead takes a real layer of 4,096 rows (rank 0, layer 47, 7,624 pairs) from 18.7-19.4 ms to 17.9 ms (best of 12
+// 18.5 -> 17.6); weight prefetch deeper than one step (PD 2 to 4, per group size) did not move it. Neither changes an operand, only when it is read.
 template <int K2, int CB>
-constexpr int kAp = ((K2 == 4 || K2 == 6 || K2 == 8) && CB == 2) ? 1 : 0;
+constexpr int kAp = (((K2 == 4 || K2 == 6 || K2 == 8) && CB == 2) || (K2 == 8 && CB == 1)) ? 1 : 0;
 
 template <typename F>
 int set_smem(F kernel, size_t bytes) {
