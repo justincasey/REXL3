@@ -183,30 +183,35 @@ fn linear_rows_are_invariant_across_row_counts_and_kernels() {
     gpu!();
     let st = Stream::new().unwrap();
     let mut r = Rng(12);
-    let (m, k, n) = (200usize, 4608usize, 200usize);
-    let x = rand_bf16(&mut r, m * k, 2.0);
-    let w = rand_bf16(&mut r, n * k, 0.03);
-    let (xd, wd) = (up_bf16(&x), up_bf16(&w));
-    for out in [
-        LinOut::Bf16,
-        LinOut::F32,
-        LinOut::F32OfBf16,
-        LinOut::F32Softcap { cap: 30.0, col_base: VOCAB_VALID - 150, valid: VOCAB_VALID },
-    ] {
-        let sz = if out == LinOut::Bf16 { 2 } else { 4 };
-        let run = |rows: std::ops::Range<usize>, kern: LinKernel| -> Vec<u8> {
-            let mm = rows.len();
-            let xs = xd.subview(rows.start * k * 2, mm * k * 2);
-            let mut y = DevBuf::zeroed(mm * n * sz).unwrap();
-            linear_with(&xs, k, &wd, &mut y, n, mm, k, n, out, kern, &st).unwrap();
-            dl_raw::<u8>(&y, mm * n * sz, &st)
-        };
-        let wide = run(0..m, LinKernel::Wide);
-        same_bits(&format!("{out:?}: narrow == wide at {m} rows"), &run(0..m, LinKernel::Narrow), &wide);
-        same_bits(&format!("{out:?}: thin narrow == wide at {m} rows"), &run(0..m, LinKernel::NarrowThin), &wide);
-        for (a, b) in [(0usize, 1usize), (7, 8), (17, 30), (63, 128), (129, 200), (199, 200)] {
-            for kern in [LinKernel::Narrow, LinKernel::NarrowThin, LinKernel::Wide, LinKernel::Auto] {
-                same_bits(&format!("{out:?}: rows {a}..{b} {kern:?}"), &run(a..b, kern), &wide[a * n * sz..b * n * sz]);
+    // k: 4,608 (8 segments of 576), 1,536 (2 of 768), 2,304 (4 of 576): the staged wide kernel's shapes; 1,568 (one segment of 1,568, not a
+    // multiple of 64): the first wide kernel's
+    for (m, k, n) in [(200usize, 4608usize, 200usize), (150, 1536, 100), (140, 2304, 70), (130, 1568, 90)] {
+        let x = rand_bf16(&mut r, m * k, 2.0);
+        let w = rand_bf16(&mut r, n * k, 0.03);
+        let (xd, wd) = (up_bf16(&x), up_bf16(&w));
+        for out in [
+            LinOut::Bf16,
+            LinOut::F32,
+            LinOut::F32OfBf16,
+            LinOut::F32Softcap { cap: 30.0, col_base: VOCAB_VALID - 150, valid: VOCAB_VALID },
+        ] {
+            let sz = if out == LinOut::Bf16 { 2 } else { 4 };
+            let run = |rows: std::ops::Range<usize>, kern: LinKernel| -> Vec<u8> {
+                let mm = rows.len();
+                let xs = xd.subview(rows.start * k * 2, mm * k * 2);
+                let mut y = DevBuf::zeroed(mm * n * sz).unwrap();
+                linear_with(&xs, k, &wd, &mut y, n, mm, k, n, out, kern, &st).unwrap();
+                dl_raw::<u8>(&y, mm * n * sz, &st)
+            };
+            let wide = run(0..m, LinKernel::Wide);
+            let tag = format!("{out:?} m={m} k={k} n={n}");
+            same_bits(&format!("{tag}: narrow == wide"), &run(0..m, LinKernel::Narrow), &wide);
+            same_bits(&format!("{tag}: thin narrow == wide"), &run(0..m, LinKernel::NarrowThin), &wide);
+            same_bits(&format!("{tag}: first wide kernel == wide"), &run(0..m, LinKernel::WideV1), &wide);
+            for (a, b) in [(0usize, 1usize), (7, 8), (17, 30), (63, 128), (m - 71, m), (m - 1, m)] {
+                for kern in [LinKernel::Narrow, LinKernel::NarrowThin, LinKernel::Wide, LinKernel::WideV1, LinKernel::Auto] {
+                    same_bits(&format!("{tag}: rows {a}..{b} {kern:?}"), &run(a..b, kern), &wide[a * n * sz..b * n * sz]);
+                }
             }
         }
     }
@@ -951,7 +956,7 @@ fn time_us(st: &Stream, iters: usize, mut f: impl FnMut()) -> f64 {
     t.ms(0, 1).unwrap() as f64 * 1000.0 / iters as f64
 }
 
-/// Per-launch microseconds (L2 warm across iterations) of every op at decode (1 / 4 / 8 rows) and prefill (4,096 rows).
+/// Per-launch microseconds (L2 warm across iterations) of every op at decode (1 / 4 / 8 rows) and prefill (2,048 and 4,096 rows).
 #[test]
 #[ignore]
 fn bench_inkling2_ops() {
@@ -960,7 +965,8 @@ fn bench_inkling2_ops() {
     let mut r = Rng(77);
     let x = up_bf16(&rand_bf16(&mut r, 4096 * HIDDEN, 1.0));
     for (name, n, k) in [
-        ("q rank (1536x4608)", 1536usize, 4608usize),
+        ("w_q cols (3328x4608)", 3328usize, 4608usize),
+        ("q rank (1536x4608)", 1536, 4608),
         ("router (384x4608)", 384, 4608),
         ("wo rank (4608x1536)", 4608, 1536),
         ("unembed shard (50256x4608)", 50256, 4608),
@@ -968,13 +974,20 @@ fn bench_inkling2_ops() {
         let w = up_bf16(&rand_bf16(&mut r, n * k, 0.02));
         let mut y = DevBuf::zeroed(4096 * n * 4).unwrap();
         let mut line = format!("linear {name}:");
-        for m in [1usize, 4, 8, 4096] {
-            if m == 4096 && n > 8192 {
+        for m in [1usize, 4, 8, 2048, 4096] {
+            if m >= 2048 && n > 8192 {
                 continue;
             }
             let us =
                 time_us(&st, if m > 64 { 5 } else { 50 }, || linear(&x, k, &w, &mut y, n, m, k, n, LinOut::F32, &st).unwrap());
             line += &format!(" m={m} {us:.1} us ({:.0} GB/s)", (n * k * 2) as f64 / us / 1e3);
+            if m >= 2048 {
+                // the first wide kernel beside the default (the staged one where k allows): same bits, the two timings and TFLOP/s
+                let v1 =
+                    time_us(&st, 5, || linear_with(&x, k, &w, &mut y, n, m, k, n, LinOut::F32, LinKernel::WideV1, &st).unwrap());
+                let tf = |us: f64| 2.0 * (m * n * k) as f64 / us / 1e6;
+                line += &format!(" | first wide kernel {v1:.1} us, {:.1} vs {:.1} TFLOP/s", tf(v1), tf(us));
+            }
         }
         println!("{line}");
     }
