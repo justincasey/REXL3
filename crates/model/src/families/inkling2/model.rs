@@ -39,7 +39,7 @@ use gb_cuda::inkling2::conv::{self, CommitDesc, ConvIn, Residual, RowDesc};
 use gb_cuda::inkling2::dspark::{
     self, CommitSeg, DraftComm, Drafter, DrafterOptions, ProposeOpts, ProposeReq, SlotBook, TargetTables, DRAFTS, TAP_ROW,
 };
-use gb_cuda::inkling2::linear::{linear, LinOut};
+use gb_cuda::inkling2::linear::{l2_warm, linear, LinOut};
 use gb_cuda::inkling2::mix::mix;
 use gb_cuda::inkling2::moe::{dims as moe_dims, SoftcapAct};
 use gb_cuda::inkling2::vocab::{self, Shard};
@@ -311,6 +311,9 @@ pub struct Inkling2Rank {
     cs: Stream,
     ev_c: Event,
     ev_m: [Event; 2],
+    /// A decode window's second stream: it loads the next layer's attention weights through L2 while the layer's MoE all-reduce runs (`warm_next_q`).
+    pf: Stream,
+    ev_pf: Event,
     ascr: attn::Scratch,
     moe_dec: MoeScratch,
     moe_pf: PrefillScratch,
@@ -350,6 +353,14 @@ fn pair(v: &mut [DevBuf], i: usize, j: usize) -> (&DevBuf, &mut DevBuf) {
 
 /// Rows from which a prefill chunk runs as two lanes (below it the chunk is one lane, as a window is).
 const LANE_MIN_ROWS: usize = 1024;
+
+/// Bytes of the next layer's `w_q` that a decode window loads through L2 during a layer's MoE all-reduce (a multiple of 16; 0: none). The L2 is 24
+/// MiB and a linear's weights come from DRAM at about 0.25 TB/s; measured in isolation (`bench_l2_prefetch_before_a_wait`): 8 / 16 / 24 MB of a 29 MB
+/// matrix take the sequence all-reduce + linear from 289 to 254 / 221 / 215 us. `REXL3_INKLING2_WARM_MB` overrides it (0 turns it off).
+fn warm_bytes() -> usize {
+    static MB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    (*MB.get_or_init(|| std::env::var("REXL3_INKLING2_WARM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(16))) << 20
+}
 
 /// Rows of the first of a chunk's two lanes: half of them, up to the 16-row tile.
 fn lane_split(rows: usize) -> usize {
@@ -600,6 +611,8 @@ impl Inkling2Rank {
             cs: Stream::new_nonblocking()?,
             ev_c: Event::new()?,
             ev_m: [Event::new()?, Event::new()?],
+            pf: Stream::new_nonblocking()?,
+            ev_pf: Event::new()?,
             ascr,
             moe_dec,
             moe_pf,
@@ -887,6 +900,7 @@ impl Inkling2Rank {
         let w = &self.w;
         let mut taps = self.draft.as_mut().map(|d| (&mut d.taps, &d.tap_of));
         let tap_ld = TAP_ROW * 2;
+        let warm_bytes = warm_bytes();
         let mut dump_hidden: Option<Vec<u16>> =
             self.dump.as_ref().filter(|d| !window && self.tp.rank == 0 && !d.logits_only).map(|_| Vec::new());
         let mut dump_router: Option<(Vec<i32>, Vec<f32>)> = dump_hidden.as_ref().map(|_| (Vec::new(), Vec::new()));
@@ -1049,6 +1063,14 @@ impl Inkling2Rank {
                     &mut b.part,
                     st,
                 )?;
+            }
+            // a decode window: during this all-reduce (the DRAM is idle) the next layer's q/gate/r/sink weights are loaded through L2, where its first
+            // linear finds them; no value changes
+            if window && warm_bytes > 0 && l + 1 < c.layers {
+                let wq = &w.layers[l + 1].w_q;
+                self.ev_pf.record(st)?;
+                graph::wait(&self.pf, &self.ev_pf)?;
+                l2_warm(wq, warm_bytes.min(wq.bytes()) / 16 * 16, &self.pf)?;
             }
             self.comm.sum(&mut b.part, n * h, st)?;
             if let Some(o) = dump_ops.as_mut() {

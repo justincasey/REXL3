@@ -15,6 +15,8 @@ mod ffi {
     crate::launchers! {
         pub fn gb_inkling2_lin_segments(k: i32) -> i32;
         pub fn gb_pdl_set_mask(mask: i32) -> i32;
+        pub fn gb_inkling2_lab_spin(cycles: i64, stream: *mut c_void) -> i32;
+        pub fn gb_inkling2_l2_warm(p: *const c_void, bytes: i64, stream: *mut c_void) -> i32;
         pub fn gb_inkling2_lin(
             x: *const c_void,
             ldx: i32,
@@ -197,4 +199,23 @@ impl Bf16Linear {
     pub fn forward(&self, x: &DevBuf, y: &mut DevBuf, m: usize, out: LinOut, st: &Stream) -> Result<(), CudaError> {
         linear(x, self.k, &self.w, y, self.n, m, self.k, self.n, out, st)
     }
+}
+
+/// LAB: a kernel that spins `cycles` SM clocks (stands in for a collective in timing tests).
+pub fn lab_spin(cycles: i64, st: &Stream) -> Result<(), CudaError> {
+    // SAFETY: a one-thread kernel with no operands
+    unsafe { check(ffi::gb_inkling2_lab_spin(cycles, st.raw())) }
+}
+
+/// Queues loads of the first `bytes` bytes of `buf` (a multiple of 16) through L2 on `st` and returns at once: a second stream does it during a
+/// collective so that the next linear finds the lines in L2 (it changes no value, only where the linear reads them from).
+pub fn l2_warm(buf: &DevBuf, bytes: usize, st: &Stream) -> Result<(), CudaError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    if bytes > buf.bytes() || bytes % 16 != 0 {
+        return Err(INVALID);
+    }
+    // SAFETY: `buf` is a live device allocation of at least `bytes` bytes; the kernel only reads it
+    unsafe { check(ffi::gb_inkling2_l2_warm(buf.ptr(), bytes as i64, st.raw())) }
 }
