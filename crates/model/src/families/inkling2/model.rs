@@ -362,6 +362,12 @@ fn warm_bytes() -> usize {
     (*MB.get_or_init(|| std::env::var("REXL3_INKLING2_WARM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(16))) << 20
 }
 
+/// Whether a decode window also loads the layer's router gate through L2 during the attention all-reduce (`REXL3_INKLING2_WARM_ROUTER=0` turns it off).
+fn warm_router() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("REXL3_INKLING2_WARM_ROUTER").map(|v| v != "0").unwrap_or(true))
+}
+
 /// Rows of the first of a chunk's two lanes: half of them, up to the 16-row tile.
 fn lane_split(rows: usize) -> usize {
     rows.div_ceil(2).div_ceil(16) * 16
@@ -994,6 +1000,12 @@ impl Inkling2Rank {
             }
             // the output projection's rank partial, the all-reduce, the attention output conv
             linear(&b.ao, qc, &lw.w_o, &mut b.part, h, n, qc, h, LinOut::F32OfBf16, st)?;
+            // a decode window: the router's gate weights, which the layer reads right after this all-reduce, are loaded through L2 during it
+            if window && warm_bytes > 0 && warm_router() {
+                self.ev_pf.record(st)?;
+                graph::wait(&self.pf, &self.ev_pf)?;
+                l2_warm(&lw.router.gate, lw.router.gate.bytes() / 16 * 16, &self.pf)?;
+            }
             self.comm.sum(&mut b.part, n * h, st)?;
             let rec = window.then(|| (&mut self.attn_rec[l], SLOT_WINDOW_ROWS));
             lw.attn_sconv.forward(
