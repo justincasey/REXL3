@@ -28,7 +28,7 @@ typedef uint32_t u32;
 constexpr int KC = 32;          // k a chunk
 constexpr int NT_NARROW = 2;    // n8 tiles a warp, narrow kernel (16 columns a block)
 constexpr int NT_THIN = 1;      // the thin narrow kernel (8 columns a block) for shapes whose 16-column grid leaves the GPU's warps idle
-constexpr long THIN_BELOW_WARPS = 1024;  // the narrow grid's warps (blocks x segments) under which the thin kernel runs
+constexpr long THIN_BELOW_WARPS = 4096;  // the narrow grid's warps (blocks x segments) under which the thin kernel runs
 constexpr int BM = 128;         // wide kernel: rows a block (8 warps x 16)
 constexpr int NT_WIDE = 8;      // wide kernel: n8 tiles a warp (64 columns a block)
 constexpr int WARPS_WIDE = 8;
