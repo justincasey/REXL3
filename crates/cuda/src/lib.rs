@@ -115,6 +115,7 @@ pub mod ple;
 pub mod qfn_verify;
 pub mod qsa;
 pub mod roce;
+pub mod roce_mesh;
 pub mod rt;
 pub mod state_digest;
 pub mod tree;

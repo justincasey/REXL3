@@ -49,6 +49,7 @@ use gb_cuda::moe_owned::OwnScratch;
 use gb_cuda::moe_prefill::PrefillScratch;
 use gb_cuda::nccl::NcclComm;
 use gb_cuda::nemotron_attn::NemoKv;
+use gb_cuda::roce_mesh::RoceMesh;
 use gb_cuda::rt::{Event, HostStage};
 use gb_cuda::{glue, graph, CudaError, DevBuf, Stream};
 use std::path::PathBuf;
@@ -100,6 +101,8 @@ pub struct GroupComm {
     part_bf16: bool,
     /// Lab guard (`REXL3_INKLING2_PART_CHECK=1`): the pack traps on a partial that is not bf16-valued.
     part_check: bool,
+    /// The RoCE mesh (`gb_cuda::roce_mesh`): the sums whose message fits its slots go over it instead of NCCL, the same bits (`None`: NCCL only).
+    pub mesh: Option<RoceMesh>,
 }
 
 impl GroupComm {
@@ -111,6 +114,7 @@ impl GroupComm {
             max_bytes,
             part_bf16: flag("REXL3_INKLING2_PART_BF16", true),
             part_check: flag("REXL3_INKLING2_PART_CHECK", false),
+            mesh: None,
         }
     }
 
@@ -123,6 +127,11 @@ impl GroupComm {
         }
         if count * 4 > self.max_bytes {
             return Err(CudaError(gb_cuda::nccl::ERR_BAD_ARGUMENT));
+        }
+        if let Some(m) = self.mesh.as_ref() {
+            if count * 2 <= m.cap_bytes() {
+                return m.sum_bf16_valued(buf, 0, count, self.part_check, st);
+            }
         }
         if self.part_bf16 && !(count * 4 >= RSAG_MIN_BYTES && self.comm.rsag_applies(count)) {
             return self.comm.oneshot_sum_bf16_valued(buf, 0, count, self.part_check, st);
@@ -137,6 +146,11 @@ impl GroupComm {
         }
         if count * 4 > self.max_bytes {
             return Err(CudaError(gb_cuda::nccl::ERR_BAD_ARGUMENT));
+        }
+        if let Some(m) = self.mesh.as_ref() {
+            if count * 4 <= m.cap_bytes() {
+                return m.sum_f32(buf, 0, count, st);
+            }
         }
         if count * 4 >= RSAG_MIN_BYTES && self.comm.rsag_applies(count) {
             return self.comm.rsag_sum_f32(buf, 0, count, st);
