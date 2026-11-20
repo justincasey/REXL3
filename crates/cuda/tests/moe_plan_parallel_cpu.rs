@@ -555,7 +555,7 @@ fn the_class_grids_hold_every_class_of_every_route() {
                 routes.push((format!("engineered k={k} random_m={random_m}"), pick));
             }
             let gf = class_grid_fused(p, e);
-            assert_eq!((gf[0], gf[1]), (0, 0), "a fused plan has no 1- or 2-tile list");
+            assert_eq!((gf[0], gf[1]), (1, 1), "a fused plan has no 1- or 2-tile items: their launches get a grid of 1");
             for (name, pick) in &routes {
                 // the fused plan puts every group of every expert in the third list: full 4-tile groups and a remainder of 1, 2 or 3 tiles
                 let mut per_expert = vec![0usize; e];
