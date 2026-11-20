@@ -96,9 +96,40 @@ pub struct GroupComm {
     pub comm: NcclComm,
     pub ranks: usize,
     pub max_bytes: usize,
+    /// Rank partials (every f32 exactly a bf16) go as 2 bytes an element, [`GroupComm::sum_part`]: the same bits (`REXL3_INKLING2_PART_BF16=0` turns it off).
+    part_bf16: bool,
+    /// Lab guard (`REXL3_INKLING2_PART_CHECK=1`): the pack traps on a partial that is not bf16-valued.
+    part_check: bool,
 }
 
 impl GroupComm {
+    pub fn new(comm: NcclComm, ranks: usize, max_bytes: usize) -> Self {
+        let flag = |name: &str, default: bool| std::env::var(name).map_or(default, |v| v != "0");
+        Self {
+            comm,
+            ranks,
+            max_bytes,
+            part_bf16: flag("REXL3_INKLING2_PART_BF16", true),
+            part_check: flag("REXL3_INKLING2_PART_CHECK", false),
+        }
+    }
+
+    /// In-place sum across the ranks of a rank's layer partial: `count` f32, each exactly a bf16 (the attention output projection's
+    /// `LinOut::F32OfBf16`, the MoE combine's `bf16(acc)`, the drafter's two). Below the reduce-scatter size the one-shot sends the bf16
+    /// halves, half the bytes of [`GroupComm::sum`]; the sum is the same rank-order f32 sum of the same values, so the result is bit-identical.
+    fn sum_part(&self, buf: &mut DevBuf, count: usize, st: &Stream) -> Result<(), CudaError> {
+        if self.ranks == 1 {
+            return Ok(());
+        }
+        if count * 4 > self.max_bytes {
+            return Err(CudaError(gb_cuda::nccl::ERR_BAD_ARGUMENT));
+        }
+        if self.part_bf16 && !(count * 4 >= RSAG_MIN_BYTES && self.comm.rsag_applies(count)) {
+            return self.comm.oneshot_sum_bf16_valued(buf, 0, count, self.part_check, st);
+        }
+        self.sum(buf, count, st)
+    }
+
     /// In-place sum of `count` f32 of `buf` across the ranks, on `st`.
     fn sum(&self, buf: &mut DevBuf, count: usize, st: &Stream) -> Result<(), CudaError> {
         if self.ranks == 1 {
@@ -128,6 +159,10 @@ struct RankComm<'a>(&'a GroupComm);
 impl DraftComm for RankComm<'_> {
     fn allreduce_sum_f32(&mut self, buf: &mut DevBuf, n: usize, st: &Stream) -> Result<(), CudaError> {
         self.0.sum(buf, n, st)
+    }
+
+    fn allreduce_part_f32(&mut self, buf: &mut DevBuf, n: usize, st: &Stream) -> Result<(), CudaError> {
+        self.0.sum_part(buf, n, st)
     }
 }
 
@@ -1061,7 +1096,7 @@ impl Inkling2Rank {
                 graph::wait(&self.pf, &self.ev_pf)?;
                 l2_warm(&lw.router.gate, lw.router.gate.bytes() / 16 * 16, &self.pf)?;
             }
-            self.comm.sum(&mut b.part, n * h, st)?;
+            self.comm.sum_part(&mut b.part, n * h, st)?;
             let rec = window.then(|| (&mut self.attn_rec[l], SLOT_WINDOW_ROWS));
             lw.attn_sconv.forward(
                 &b.part,
@@ -1139,7 +1174,7 @@ impl Inkling2Rank {
                 graph::wait(&self.pf, &self.ev_pf)?;
                 l2_warm(wq, warm_bytes.min(wq.bytes()) / 16 * 16, &self.pf)?;
             }
-            self.comm.sum(&mut b.part, n * h, st)?;
+            self.comm.sum_part(&mut b.part, n * h, st)?;
             if let Some(o) = dump_ops.as_mut() {
                 grab_raw(st, &b.part, n * h * 4, &mut o.moe)?;
             }
@@ -1293,7 +1328,7 @@ impl Inkling2Rank {
     fn lane_reduce(&mut self, ln: &mut Lane) -> Result<(), ModelError> {
         self.ev_c.record(&self.st)?;
         graph::wait(&self.cs, &self.ev_c)?;
-        self.comm.sum(&mut ln.part, ln.n * self.cfg.hidden, &self.cs)?;
+        self.comm.sum_part(&mut ln.part, ln.n * self.cfg.hidden, &self.cs)?;
         self.ev_m[ln.which].record(&self.cs)?;
         Ok(())
     }

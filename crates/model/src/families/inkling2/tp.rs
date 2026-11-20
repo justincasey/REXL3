@@ -441,7 +441,7 @@ pub fn make_comm(topo: Tp, max_bytes: usize, rv: &mut Rendezvous<'_, I2Call>) ->
         t0.elapsed().as_secs_f64(),
         gb_cuda::nccl::nccl_environment().join(" ")
     );
-    let g = Arc::new(GroupComm { comm, ranks: topo.ranks, max_bytes });
+    let g = Arc::new(GroupComm::new(comm, topo.ranks, max_bytes));
     *GROUP_COMM.lock().unwrap_or_else(|p| p.into_inner()) = Some(g.clone());
     Ok(g)
 }

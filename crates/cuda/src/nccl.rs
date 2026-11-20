@@ -125,6 +125,8 @@ mod dl {
     pub const NCCL_FLOAT32: i32 = 7;
     /// `ncclUint8` of `nccl.h`.
     pub const NCCL_UINT8: i32 = 1;
+    /// `ncclFloat16` of `nccl.h`: a 16-bit element, here only a carrier of bf16 bits (send and recv move bytes).
+    pub const NCCL_FLOAT16: i32 = 6;
     pub const NCCL_SUM: i32 = 0;
 
     pub struct Api {
@@ -590,6 +592,123 @@ impl NcclComm {
         }
     }
 
+    /// [`oneshot_sum_f32`](Self::oneshot_sum_f32) for a range whose every f32 is exactly a bf16 (its low 16 bits are zero: a rank's layer
+    /// partial `bf16(acc)` held as f32): the message is the bf16 halves, 2 bytes an element instead of 4, and the sum is the same
+    /// rank-order f32 sum of the same values, so the result is bit-identical to `oneshot_sum_f32`'s on such data. The caller guarantees the
+    /// precondition (a value with a dropped bit set would be silently rounded toward zero: `check` makes the pack trap on one, a lab
+    /// guard); the range is read, then overwritten in place by the f32 sum.
+    ///
+    /// Steps on `st`: a pack kernel (the high halves into this rank's staging slot), `ncclSend` / `ncclRecv` of the bf16 slots (one hop), one
+    /// kernel summing the `ranks` bf16 slots in rank order into the range. Staging: `ranks` slots of the packed size (the peers' and this rank's),
+    /// inside the one-shot's reservation (`ranks - 1` slots of the f32 size) for 3 and more ranks, else `ERR_BAD_ARGUMENT`. Same stream, same
+    /// ordering and capture rules as the f32 one-shot.
+    pub fn oneshot_sum_bf16_valued(
+        &self,
+        buf: &mut DevBuf,
+        off_bytes: usize,
+        count: usize,
+        check: bool,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        let bytes = count.checked_mul(4).and_then(|b| b.checked_add(off_bytes));
+        if off_bytes % 4 != 0 || bytes.is_none_or(|e| e > buf.bytes()) {
+            eprintln!(
+                "nccl: bf16-valued one-shot of {count} f32 at byte offset {off_bytes} does not fit a {}-byte buffer (or is not 4-byte aligned)",
+                buf.bytes()
+            );
+            return Err(CudaError(ERR_BAD_ARGUMENT));
+        }
+        if count == 0 || self.ranks == 1 {
+            return Ok(());
+        }
+        #[cfg(not(gb_no_cuda))]
+        {
+            use core::sync::atomic::Ordering;
+            if self.aborted.load(Ordering::Acquire) {
+                return Err(CudaError(ERR_ABORTED));
+            }
+            let api = dl::api()?;
+            let stride = Self::oneshot_slot_bytes(count * 2);
+            let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            let stg = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(staging) = stg.as_ref() else {
+                eprintln!("nccl: a one-shot collective needs reserve_oneshot_staging first");
+                return Err(CudaError(ERR_BAD_ARGUMENT));
+            };
+            if self.ranks * stride > staging.bytes() {
+                eprintln!(
+                    "nccl: a bf16-valued one-shot of {} bytes needs {} bytes of staging, {} are reserved",
+                    count * 2,
+                    self.ranks * stride,
+                    staging.bytes()
+                );
+                return Err(CudaError(ERR_BAD_ARGUMENT));
+            }
+            let slot = |r: usize| staging.ptr_at(r * stride);
+            let fail = |what: &str, rc: i32| -> CudaError {
+                self.failed.store(true, Ordering::Relaxed);
+                dl::check(api, what, rc).err().unwrap_or(CudaError(NCCL_ERROR_BASE + 3))
+            };
+            // slot r holds rank r's packed range (this rank's is written by the pack kernel, a peer's by the receive)
+            // SAFETY: the range is `count` f32 inside `buf` and slot `self.rank` `count` bf16 inside the staging (both checked above)
+            CudaError::check(unsafe {
+                add_ffi::gb_tp_pack_bf16_from_f32(
+                    buf.ptr_at(off_bytes) as *const c_void,
+                    slot(self.rank),
+                    count as i64,
+                    check as i32,
+                    st.raw(),
+                )
+            })
+            .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
+            // SAFETY: every slot is `count` bf16 inside the staging; the group is closed before this block ends, on every path
+            unsafe {
+                let rc = (api.group_start)();
+                if rc != 0 {
+                    return Err(fail("ncclGroupStart", rc));
+                }
+                let mut err: Option<CudaError> = None;
+                for peer in 0..self.ranks {
+                    if peer == self.rank {
+                        continue;
+                    }
+                    let rc =
+                        (api.send)(slot(self.rank) as *const c_void, count, dl::NCCL_FLOAT16, peer as i32, self.comm, st.raw());
+                    if rc != 0 {
+                        err.get_or_insert_with(|| fail("ncclSend", rc));
+                        break;
+                    }
+                    let rc = (api.recv)(slot(peer), count, dl::NCCL_FLOAT16, peer as i32, self.comm, st.raw());
+                    if rc != 0 {
+                        err.get_or_insert_with(|| fail("ncclRecv", rc));
+                        break;
+                    }
+                }
+                let rc = (api.group_end)();
+                if rc != 0 {
+                    err.get_or_insert_with(|| fail("ncclGroupEnd", rc));
+                }
+                if let Some(e) = err {
+                    return Err(e);
+                }
+            }
+            let mut ptrs: [*const c_void; MAX_ONESHOT_RANKS] = [core::ptr::null(); MAX_ONESHOT_RANKS];
+            for (r, p) in ptrs.iter_mut().enumerate().take(self.ranks) {
+                *p = slot(r) as *const c_void;
+            }
+            // SAFETY: every operand is `count` bf16 inside the staging, the output `count` f32 inside `buf`; they do not overlap
+            CudaError::check(unsafe {
+                add_ffi::gb_tp_sum_slots_bf16(ptrs.as_ptr(), self.ranks as i32, buf.ptr_at(off_bytes), count as i64, st.raw())
+            })
+            .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (st, check);
+            Err(CudaError(-1))
+        }
+    }
+
     /// Whether [`rsag_sum_f32`](Self::rsag_sum_f32) can serve a message of `count` f32: a group of at least two ranks (at most
     /// [`MAX_ONESHOT_RANKS`]) and a count that gives every rank a quarter-vector-aligned share (`count` a multiple of `4 * ranks`).
     pub fn rsag_applies(&self, count: usize) -> bool {
@@ -842,6 +961,8 @@ mod add_ffi {
     crate::launchers! {
         pub fn gb_tp_add_f32(a: *const c_void, b: *const c_void, out: *mut c_void, n: i64, stream: *mut c_void) -> i32;
         pub fn gb_tp_sum_slots_f32(srcs: *const *const c_void, n_srcs: i32, out: *mut c_void, n: i64, stream: *mut c_void) -> i32;
+        pub fn gb_tp_pack_bf16_from_f32(input: *const c_void, out: *mut c_void, n: i64, check: i32, stream: *mut c_void) -> i32;
+        pub fn gb_tp_sum_slots_bf16(srcs: *const *const c_void, n_srcs: i32, out: *mut c_void, n: i64, stream: *mut c_void) -> i32;
     }
 }
 
