@@ -16,6 +16,8 @@
 
 use gb_cuda::graph::Graph;
 use gb_cuda::nccl::{NcclComm, NcclUniqueId};
+use gb_cuda::roce::RoceConfig;
+use gb_cuda::roce_mesh::{self, RoceMesh};
 use gb_cuda::{device_available, CudaError, DevBuf, Stream};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -95,10 +97,22 @@ enum Algo {
     /// The one-shot of bf16-valued f32 (`oneshot_sum_bf16_valued`): half the bytes, the same sum.
     OneShotBf16,
     Rsag,
+    /// The RoCE mesh: f32 on the wire / bf16 on the wire.
+    MeshF32,
+    MeshBf16,
 }
 
-fn run(comm: &NcclComm, algo: Algo, buf: &mut DevBuf, count: usize, st: &Stream) -> Result<(), CudaError> {
+fn run(
+    comm: &NcclComm,
+    mesh: Option<&RoceMesh>,
+    algo: Algo,
+    buf: &mut DevBuf,
+    count: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
     match algo {
+        Algo::MeshF32 => mesh.expect("mesh").sum_f32(buf, 0, count, st),
+        Algo::MeshBf16 => mesh.expect("mesh").sum_bf16_valued(buf, 0, count, false, st),
         Algo::OneShot => comm.oneshot_sum_f32(buf, 0, count, st),
         Algo::OneShotBf16 => comm.oneshot_sum_bf16_valued(buf, 0, count, false, st),
         Algo::Rsag => comm.rsag_sum_f32(buf, 0, count, st),
@@ -149,6 +163,28 @@ fn nccl_oneshot_quad_latency() {
         side.barrier();
     }
 
+    // ---- the RoCE mesh (REXL3_QUAD_MESH=0 skips it)
+    let mesh: Option<RoceMesh> = if std::env::var("REXL3_QUAD_MESH").is_ok_and(|v| v == "0") {
+        None
+    } else {
+        roce_mesh::available().unwrap_or_else(|e| panic!("rank {rank}: the mesh transport is not available here: {e}"));
+        let cfg = RoceConfig::from_env().expect("REXL3_ROCE_* configuration");
+        let mut m = RoceMesh::new(rank, ranks, &cfg, 1 << 20).unwrap_or_else(|e| panic!("RoceMesh::new: {e}"));
+        let blobs = ck(roce_mesh::gather_blobs(&comm, &m.blob(), &st), "gather the blobs");
+        m.connect(&blobs).unwrap_or_else(|e| panic!("connect: {e}"));
+        side.barrier();
+        m.start().unwrap_or_else(|e| panic!("start: {e}"));
+        side.barrier();
+        if rank == 0 {
+            eprintln!(
+                "nccl_oneshot_quad: mesh up ({} rails, region {:.1} MiB, {} threads isolated)",
+                m.rails(),
+                roce_mesh::region_bytes(ranks, 1 << 20) as f64 / 1048576.0,
+                m.isolated_threads()
+            );
+        }
+        Some(m)
+    };
     let counts: Vec<usize> = match std::env::var("REXL3_QUAD_SIZES") {
         Ok(v) if !v.trim().is_empty() => v.split(',').map(|x| x.trim().parse().expect("REXL3_QUAD_SIZES")).collect(),
         // 64 f32 (a top-1 exchange of 8 rows over 4 ranks), 1, 4, 8, 16, 32 rows of 4,608
@@ -208,14 +244,90 @@ fn nccl_oneshot_quad_latency() {
         }
         eprintln!("nccl_oneshot_quad rank {rank}: (exactness) {cases} cases: bf16 one-shot == f32 one-shot, bit for bit");
     }
+    if let Some(m) = mesh.as_ref() {
+        let mut cases = 0;
+        for (ci, &count) in [1usize, 7, 64, 1021, 4096, 4608, 36864, 73728, 4 * 4608 + 1, 131_072, 262_144].iter().enumerate() {
+            for &off in &[0usize, 256] {
+                for seed in 0..3u64 {
+                    for wire_bf16 in [false, true] {
+                        // f32 wire: arbitrary f32 (dense: every rank's operand differs everywhere, the rank-order sum is exercised); bf16 wire:
+                        // bf16-valued data (every high-half pattern, specials included)
+                        let mut x = 0x1234_5678_9ABC_DEF1u64
+                            ^ ((rank as u64 + 1) << 32)
+                            ^ (ci as u64) << 8
+                            ^ seed << 4
+                            ^ (off as u64)
+                            ^ wire_bf16 as u64;
+                        let pad = off / 4;
+                        let specials = [
+                            0x7F80_0000u32,
+                            0xFF80_0000,
+                            0x8000_0000,
+                            0x0000_0000,
+                            0x0001_0000,
+                            0x8001_0000,
+                            0x7FC0_0000,
+                            0x7F7F_0000,
+                            0x0080_0000,
+                        ];
+                        let host: Vec<f32> = (0..pad + count)
+                            .map(|i| {
+                                x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                                let mut z = x;
+                                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                                z ^= z >> 31;
+                                let mut bits = if i % 29 == 7 { specials[(z as usize >> 8) % specials.len()] } else { z as u32 };
+                                if wire_bf16 {
+                                    bits &= 0xFFFF_0000;
+                                }
+                                f32::from_bits(bits)
+                            })
+                            .collect();
+                        let mut a = ck(DevBuf::zeroed((pad + count) * 4 + 64), "alloc");
+                        let mut b = ck(DevBuf::zeroed((pad + count) * 4 + 64), "alloc");
+                        ck(a.upload(&host), "upload");
+                        ck(b.upload(&host), "upload");
+                        ck(comm.oneshot_sum_f32(&mut a, off, count, &st), "nccl one-shot");
+                        if wire_bf16 {
+                            ck(m.sum_bf16_valued(&mut b, off, count, true, &st), "mesh bf16");
+                        } else {
+                            ck(m.sum_f32(&mut b, off, count, &st), "mesh f32");
+                        }
+                        ck(st.sync(), "sync");
+                        if let Some(e) = m.async_error() {
+                            panic!("rank {rank}: {e}");
+                        }
+                        let (ra, rb): (Vec<f32>, Vec<f32>) = (ck(a.to_vec(), "download"), ck(b.to_vec(), "download"));
+                        for i in 0..pad + count {
+                            assert_eq!(
+                                ra[i].to_bits(),
+                                rb[i].to_bits(),
+                                "rank {rank} count {count} off {off} seed {seed} bf16 {wire_bf16}: element {i}"
+                            );
+                        }
+                        cases += 1;
+                        side.barrier();
+                    }
+                }
+            }
+        }
+        eprintln!("nccl_oneshot_quad rank {rank}: (mesh exactness) {cases} cases: the mesh sum == NCCL's one-shot, bit for bit");
+    }
     let mut rows = Vec::new();
     for &count in &counts {
         let mut cell = format!("{:7.1} KB", count as f64 * 4.0 / 1024.0);
-        for algo in [Algo::OneShot, Algo::OneShotBf16, Algo::Rsag] {
+        let mut algos = vec![Algo::OneShot, Algo::OneShotBf16, Algo::Rsag];
+        if mesh.is_some() {
+            algos.extend([Algo::MeshF32, Algo::MeshBf16]);
+        }
+        for algo in algos {
             let name = match algo {
                 Algo::OneShot => "oneshot",
                 Algo::OneShotBf16 => "oneshot-bf16",
                 Algo::Rsag => "rsag",
+                Algo::MeshF32 => "mesh-f32",
+                Algo::MeshBf16 => "mesh-bf16",
             };
             if matches!(algo, Algo::Rsag) && !comm.rsag_applies(count) {
                 cell.push_str(&format!(" | {name}: n/a"));
@@ -224,7 +336,7 @@ fn nccl_oneshot_quad_latency() {
             let mut buf = ck(DevBuf::zeroed(count * 4), "alloc");
             ck(gb_cuda::rt::device_sync(), "device sync");
             for _ in 0..100 {
-                ck(run(&comm, algo, &mut buf, count, &st), "warmup");
+                ck(run(&comm, mesh.as_ref(), algo, &mut buf, count, &st), "warmup");
             }
             ck(st.sync(), "sync");
             side.barrier();
@@ -233,7 +345,7 @@ fn nccl_oneshot_quad_latency() {
             for _ in 0..7 {
                 let t = Instant::now();
                 for _ in 0..n {
-                    ck(run(&comm, algo, &mut buf, count, &st), "timed");
+                    ck(run(&comm, mesh.as_ref(), algo, &mut buf, count, &st), "timed");
                 }
                 ck(st.sync(), "sync");
                 rounds.push(t.elapsed().as_secs_f64() * 1e6 / n as f64);
@@ -243,7 +355,7 @@ fn nccl_oneshot_quad_latency() {
             let best_eager = rounds.iter().cloned().fold(f64::MAX, f64::min);
             let (inner, reps) = (50usize, 40usize);
             let cap = ck(Graph::begin(&st), "begin capture");
-            let ran = (0..inner).try_for_each(|_| run(&comm, algo, &mut buf, count, &st));
+            let ran = (0..inner).try_for_each(|_| run(&comm, mesh.as_ref(), algo, &mut buf, count, &st));
             let g = cap.finish(ran).unwrap_or_else(|e| panic!("capture failed: {e}"));
             for _ in 0..3 {
                 ck(g.launch(&st), "warm replay");
