@@ -725,6 +725,12 @@ pub trait DraftComm {
     /// On every rank, in the same order with the same `n`: the first `n` f32 of `buf` become the sum of every rank's values, rank 0
     /// first, one IEEE fp32 add per rank, the same bits on every rank. Stream-ordered on `st` (it may synchronise).
     fn allreduce_sum_f32(&mut self, buf: &mut DevBuf, n: usize, st: &Stream) -> Result<(), CudaError>;
+
+    /// [`allreduce_sum_f32`](Self::allreduce_sum_f32) of a rank's layer partial: every f32 of `buf` is exactly a bf16 (`LinOut::F32OfBf16`'s
+    /// output), which lets a transport carry 2 bytes an element. The same sum, the same bits; the default is the f32 all-reduce.
+    fn allreduce_part_f32(&mut self, buf: &mut DevBuf, n: usize, st: &Stream) -> Result<(), CudaError> {
+        self.allreduce_sum_f32(buf, n, st)
+    }
 }
 
 /// One rank: nothing to exchange.
@@ -1328,12 +1334,12 @@ impl Drafter {
                 ))?;
             }
             linear(&s.attn, nq * HEAD_DIM, &dl.w_o, &mut s.sum, H, rows, nq * HEAD_DIM, H, LinOut::F32OfBf16, st)?;
-            comm.allreduce_sum_f32(&mut s.sum, rows * H, st)?;
+            comm.allreduce_part_f32(&mut s.sum, rows * H, st)?;
             unsafe { check(ffi::gb_i2d_add_norm(s.h.ptr(), s.sum.ptr(), dl.post_norm.ptr(), s.x.ptr(), rows as i32, st.raw()))? };
             linear(&s.x, H, &dl.w_gu, &mut s.gu, 2 * inter, rows, H, 2 * inter, LinOut::Bf16, st)?;
             unsafe { check(ffi::gb_i2d_silu_mul(s.gu.ptr(), rows as i32, inter as i32, s.act.ptr(), st.raw()))? };
             linear(&s.act, inter, &dl.w_d, &mut s.sum, H, rows, inter, H, LinOut::F32OfBf16, st)?;
-            comm.allreduce_sum_f32(&mut s.sum, rows * H, st)?;
+            comm.allreduce_part_f32(&mut s.sum, rows * H, st)?;
         }
         // hd = the final norm of the block's rows (in x)
         unsafe { check(ffi::gb_i2d_add_norm(s.h.ptr(), s.sum.ptr(), w.norm.ptr(), s.x.ptr(), rows as i32, st.raw()))? };
