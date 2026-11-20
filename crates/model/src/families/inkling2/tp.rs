@@ -33,6 +33,8 @@ use crate::rows::RowBatch;
 use crate::serve::TpOptions;
 use gb_cuda::inkling2::vision::OUT_HIDDEN;
 use gb_cuda::nccl::{NcclComm, NcclUniqueId};
+use gb_cuda::roce::RoceConfig;
+use gb_cuda::roce_mesh::{self, RoceMesh};
 use gb_engine::boot;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -366,6 +368,9 @@ static GROUP_COMM: Mutex<Option<Arc<GroupComm>>> = Mutex::new(None);
 pub fn abort_group_comm() {
     let c = GROUP_COMM.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if let Some(c) = c {
+        if let Some(m) = c.mesh.as_ref() {
+            m.abort(); // every kernel spinning on a flag returns within 256 polls
+        }
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let spawned = std::thread::Builder::new().name("i2-comm-abort".into()).spawn(move || {
             c.comm.abort();
@@ -380,8 +385,12 @@ pub fn abort_group_comm() {
 /// The communicator's asynchronous error, named.
 pub fn group_comm_health() -> Option<String> {
     let c = GROUP_COMM.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    c.and_then(|c| c.comm.async_error())
-        .map(|code| format!("NCCL reports an asynchronous error (code {code}) on this rank's communicator"))
+    c.and_then(|c| {
+        c.comm
+            .async_error()
+            .map(|code| format!("NCCL reports an asynchronous error (code {code}) on this rank's communicator"))
+            .or_else(|| c.mesh.as_ref().and_then(|m| m.async_error()))
+    })
 }
 
 /// The bootstrap's tag byte: the collective form both sides must run (a build that differs is refused before NCCL is joined).
@@ -441,9 +450,89 @@ pub fn make_comm(topo: Tp, max_bytes: usize, rv: &mut Rendezvous<'_, I2Call>) ->
         t0.elapsed().as_secs_f64(),
         gb_cuda::nccl::nccl_environment().join(" ")
     );
-    let g = Arc::new(GroupComm::new(comm, topo.ranks, max_bytes));
+    let mut g = GroupComm::new(comm, topo.ranks, max_bytes);
+    match build_mesh(&g.comm, topo) {
+        Ok(Some(m)) => {
+            eprintln!(
+                "rexl3 event=tp_mesh rank={} status=roce rails={} slot_bytes={} proxy_cpu={:?} isolated_threads={} setup_s={:.2}",
+                topo.rank,
+                m.rails(),
+                m.cap_bytes(),
+                m.config().proxy_cpu,
+                m.isolated_threads(),
+                t0.elapsed().as_secs_f64()
+            );
+            g.mesh = Some(m);
+        }
+        Ok(None) => eprintln!("rexl3 event=tp_mesh rank={} status=nccl_only", topo.rank),
+        Err(e) => return Err(ModelError::Config(format!("rank {}: the RoCE mesh's setup failed on the group: {e}", topo.rank))),
+    }
+    let g = Arc::new(g);
     *GROUP_COMM.lock().unwrap_or_else(|p| p.into_inner()) = Some(g.clone());
     Ok(g)
+}
+
+/// Bytes a slot of the mesh holds: wire messages up to this size (the layer partials of up to 113 rows as bf16, the f32 vocabulary exchanges)
+/// go over the mesh; larger ones stay on NCCL.
+const MESH_SLOT_BYTES: usize = 1 << 20;
+
+/// The RoCE mesh of the group (`REXL3_INKLING2_MESH=0` turns it off), set up with NCCL as the side channel and the group agreeing at every
+/// step: any rank that cannot open, connect or start it makes every rank drop it and keep NCCL alone (the choice must be the same on every
+/// rank, or the group deadlocks). `Ok(None)`: the group runs on NCCL.
+fn build_mesh(comm: &NcclComm, topo: Tp) -> Result<Option<RoceMesh>, String> {
+    let st = gb_cuda::Stream::new().map_err(|e| e.to_string())?;
+    let agree = |flag: bool| -> Result<bool, String> {
+        let all = roce_mesh::gather_blobs(comm, &[flag as u8], &st).map_err(|e| format!("mesh agreement: {e}"))?;
+        Ok(all.iter().all(|b| b[0] == 1))
+    };
+    let wanted = std::env::var("REXL3_INKLING2_MESH").map_or(true, |v| v != "0");
+    let mut mesh = None;
+    if wanted {
+        match roce_mesh::available()
+            .and_then(|_| RoceConfig::from_env())
+            .and_then(|cfg| RoceMesh::new(topo.rank, topo.ranks, &cfg, MESH_SLOT_BYTES))
+        {
+            Ok(m) => mesh = Some(m),
+            Err(e) => eprintln!("rexl3 event=tp_mesh rank={} status=unavailable reason=\"{e}\"", topo.rank),
+        }
+    }
+    // every rank offers [opened, blob]
+    let mut mine = vec![0u8; 1 + roce_mesh::BLOB_BYTES];
+    if let Some(m) = mesh.as_ref() {
+        mine[0] = 1;
+        mine[1..].copy_from_slice(&m.blob());
+    }
+    let all = roce_mesh::gather_blobs(comm, &mine, &st).map_err(|e| format!("mesh blobs: {e}"))?;
+    if all.iter().any(|b| b[0] != 1) {
+        return Ok(None);
+    }
+    let blobs: Vec<Vec<u8>> = all.iter().map(|b| b[1..].to_vec()).collect();
+    let m = mesh.as_mut().expect("opened on every rank");
+    let connected = match m.connect(&blobs) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("rexl3 event=tp_mesh rank={} status=connect_failed reason=\"{e}\"", topo.rank);
+            false
+        }
+    };
+    if !agree(connected)? {
+        return Ok(None);
+    }
+    // every rank is connected (its peers' QPs are ready to receive): the proxies may start
+    let started = match m.start() {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("rexl3 event=tp_mesh rank={} status=start_failed reason=\"{e}\"", topo.rank);
+            false
+        }
+    };
+    if !agree(started)? {
+        if let Some(m) = mesh.as_ref() {
+            m.abort();
+        }
+        return Ok(None);
+    }
+    Ok(mesh)
 }
 
 /// Which experts the folder holds: the rank's own (the split staging) or every one (a whole pack).
