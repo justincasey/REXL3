@@ -230,7 +230,7 @@ pub fn class_grid(pairs: usize, experts: usize) -> [usize; 3] {
 /// [`class_grid`] of a fused plan: its first two lists are empty (grid 0, the launch is skipped) and the third holds every group, at most one per 4 tiles
 /// of an expert and one remainder: `Sum(tiles / 4) + experts`, the `item_cap` bound.
 pub fn class_grid_fused(pairs: usize, experts: usize) -> [usize; 3] {
-    [1, 1, item_cap(pairs, experts).max(1)]   // LAB: launch the empty lists too
+    [0, 0, item_cap(pairs, experts).max(1)]
 }
 
 /// Rows of the sorted order at most: every expert's pairs padded to whole 16-row tiles.
