@@ -726,7 +726,9 @@ GB_EXPORT int gb_moe_pf_plan_parallel(const void* pick, void* spair, void* items
 
 // The same plan with every group, remainders included, in the third class's list (nitems[0] = nitems[1] = 0), an expert's groups adjacent: the
 // 4-tile kernel takes 1 to 4 tiles an item, and the groups of one expert read its weights from DRAM once (they run side by side and share L2) where
-// the 1- and 2-tile launches, separate and later, read them again. For the launches whose grid_a / grid_b are 0.
+// the 1- and 2-tile launches, separate and later, read them again. The 1- and 2-tile launches stay, with empty lists and a grid of 1 along the
+// items (about 10 us each): skipping them measured 3% slower on a 32K prefill (2,048-2,065 against 2,118-2,123 tok/s, alternating builds), for a
+// reason that was not found.
 GB_EXPORT int gb_moe_pf_plan_parallel_fused(const void* pick, void* spair, void* items, void* nitems, void* hist, void* toff, void* cnt,
                                             void* cls, int rows, int topk, int E, int cap, void* stream) {
     return plan_parallel_impl(pick, spair, items, nitems, hist, toff, cnt, cls, rows, topk, E, cap, stream, 1);
@@ -790,8 +792,7 @@ GB_EXPORT int gb_moe_pf_gateup(const void* xs0, const void* xs1, const void* tp0
 // gb_moe_pf_gateup with Inkling 2's softcapped activation (inkling2_act.cuh, the decode epilogue gb_moe_gateup_epilogue_softcap's
 // expression), for the mcg codebook (codebook 1) at every width. gate_cap, up_cap > 0.
 // grid_a / grid_b / grid_c: the blocks along the items of the 1-, 2- and 3-4-tile launches (the most items each class can hold, see PrefillScratch's
-// class_grid), at most cap. The launches' work is the same; only the empty blocks of an oversized grid go. grid_a or grid_b = 0: that class's list is
-// empty (a fused plan) and its launch is skipped.
+// class_grid), at most cap. The launches' work is the same; only the empty blocks of an oversized grid go.
 GB_EXPORT int gb_moe_pf_gateup_softcap(const void* xs0, const void* xs1, const void* tp0, const void* tp1, const void* items,
                                        const void* nitems, const void* svh_g, const void* svh_u, const void* suh_d, void* xd, int K, int N,
                                        int bits, int codebook, int sk, int wk, int cap, int grid_a, int grid_b, int grid_c, float gate_cap,
@@ -799,7 +800,7 @@ GB_EXPORT int gb_moe_pf_gateup_softcap(const void* xs0, const void* xs1, const v
     if (!gemm_args_ok(K, N, bits, codebook, sk, wk, cap) || codebook != 1 || !(gate_cap > 0.0f) || !(up_cap > 0.0f) || !xs0 || !xs1 ||
         !tp0 || !tp1 || !items || !nitems || !svh_g || !svh_u || !suh_d || !xd)
         return (int)cudaErrorInvalidValue;
-    if (grid_a < 0 || grid_b < 0 || grid_c < 1) return (int)cudaErrorInvalidValue;
+    if (grid_a < 1 || grid_b < 1 || grid_c < 1) return (int)cudaErrorInvalidValue;
     GuArgs a{static_cast<const uint32_t*>(xs0), static_cast<const uint32_t*>(xs1), static_cast<const uint64_t*>(tp0),
              static_cast<const uint64_t*>(tp1), static_cast<const int4*>(items), static_cast<const int*>(nitems),
              static_cast<const half*>(svh_g), static_cast<const half*>(svh_u), static_cast<const half*>(suh_d),
@@ -817,10 +818,10 @@ GB_EXPORT int gb_moe_pf_gateup_softcap(const void* xs0, const void* xs1, const v
         rc = launch_gateup<K2_, 1, 4, 1>(c, st);                                                                        \
         c.items = a.items + cap;                                                                                        \
         c.nitems = a.nitems + 1;                                                                                        \
-        if (!rc && grid_b > 0) rc = launch_gateup<K2_, 1, 2, 1>(c, st);                                                 \
+        if (!rc) rc = launch_gateup<K2_, 1, 2, 1>(c, st);                                                               \
         c.items = a.items;                                                                                              \
         c.nitems = a.nitems;                                                                                            \
-        if (!rc && grid_a > 0) rc = launch_gateup<K2_, 1, 1, 1>(c, st);                                                 \
+        if (!rc) rc = launch_gateup<K2_, 1, 1, 1>(c, st);                                                               \
         return rc;                                                                                                      \
     }
     GB_G(2) GB_G(4) GB_G(6) GB_G(8) GB_G(10) GB_G(12) GB_G(14) GB_G(16)
@@ -831,7 +832,7 @@ GB_EXPORT int gb_moe_pf_gateup_softcap(const void* xs0, const void* xs1, const v
 // The down GEMM with the epilogue (K = the expert width I, N = the model width): y [P, N] fp32 = H(sum) * svh_down per pair, at the pair index each
 // sorted row belongs to (`spair`). The split `sk` is gb_moe_default_plan's for mats = 1.
 static int down_impl(const void* xd, const void* tp, const void* items, const void* nitems, const void* svh_d, const void* spair, void* y,
-                     int K, int N, int bits, int codebook, int sk, int wk, int cap, int grid_a, int grid_b, int grid_c, bool skip_empty, void* stream) {
+                     int K, int N, int bits, int codebook, int sk, int wk, int cap, int grid_a, int grid_b, int grid_c, void* stream) {
     if (!gemm_args_ok(K, N, bits, codebook, sk, wk, cap) || !xd || !tp || !items || !nitems || !svh_d || !spair || !y || grid_a < 0 ||
         grid_b < 0 || grid_c < 0)
         return (int)cudaErrorInvalidValue;
@@ -851,10 +852,10 @@ static int down_impl(const void* xd, const void* tp, const void* items, const vo
         rc = launch_down<K2_, CB_, 4>(c, st);                                                                           \
         c.items = a.items + cap;                                                                                        \
         c.nitems = a.nitems + 1;                                                                                        \
-        if (!rc && !(skip_empty && grid_b == 0)) rc = launch_down<K2_, CB_, 2>(c, st);                                      \
+        if (!rc) rc = launch_down<K2_, CB_, 2>(c, st);                                                                  \
         c.items = a.items;                                                                                              \
         c.nitems = a.nitems;                                                                                            \
-        if (!rc && !(skip_empty && grid_a == 0)) rc = launch_down<K2_, CB_, 1>(c, st);                                      \
+        if (!rc) rc = launch_down<K2_, CB_, 1>(c, st);                                                                  \
         return rc;                                                                                                      \
     }
     GB_PF_FOR_ALL(GB_G)
@@ -864,17 +865,16 @@ static int down_impl(const void* xd, const void* tp, const void* items, const vo
 
 GB_EXPORT int gb_moe_pf_down(const void* xd, const void* tp, const void* items, const void* nitems, const void* svh_d, const void* spair,
                              void* y, int K, int N, int bits, int codebook, int sk, int wk, int cap, void* stream) {
-    return down_impl(xd, tp, items, nitems, svh_d, spair, y, K, N, bits, codebook, sk, wk, cap, 0, 0, 0, false, stream);
+    return down_impl(xd, tp, items, nitems, svh_d, spair, y, K, N, bits, codebook, sk, wk, cap, 0, 0, 0, stream);
 }
 
-// gb_moe_pf_down with the blocks along the items of the 1-, 2- and 3-4-tile launches bounded (grid_c at least 1, at most cap): the most items each
-// class can hold for this launch's picks. The work is the same; only the empty blocks of an oversized grid go. grid_a or grid_b = 0: that class's list is
-// empty (a fused plan) and its launch is skipped.
+// gb_moe_pf_down with the blocks along the items of the 1-, 2- and 3-4-tile launches bounded (at least 1 each, at most cap): the most items each
+// class can hold for this launch's picks. The work is the same; only the empty blocks of an oversized grid go.
 GB_EXPORT int gb_moe_pf_down_sized(const void* xd, const void* tp, const void* items, const void* nitems, const void* svh_d,
                                    const void* spair, void* y, int K, int N, int bits, int codebook, int sk, int wk, int cap, int grid_a,
                                    int grid_b, int grid_c, void* stream) {
-    if (grid_a < 0 || grid_b < 0 || grid_c < 1) return (int)cudaErrorInvalidValue;
-    return down_impl(xd, tp, items, nitems, svh_d, spair, y, K, N, bits, codebook, sk, wk, cap, grid_a, grid_b, grid_c, true, stream);
+    if (grid_a < 1 || grid_b < 1 || grid_c < 1) return (int)cudaErrorInvalidValue;
+    return down_impl(xd, tp, items, nitems, svh_d, spair, y, K, N, bits, codebook, sk, wk, cap, grid_a, grid_b, grid_c, stream);
 }
 
 // out [rows, D] fp32 = sum over slots in order of w * y, then + shared [rows, D] fp32 (null: nothing added). y [P, D] from gb_moe_pf_down.

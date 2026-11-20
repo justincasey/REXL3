@@ -513,7 +513,7 @@ impl Inkling2Rank {
         // the multi-block plan builder (`csrc/moe_prefill.cu`): the same spair / items / nitems as the single-block `plan_kernel`
         // (2.2 ms a layer at 4,096 rows), built by many blocks; its workspaces are already part of `moe_pf.bytes()`
         moe_pf.use_parallel_plan(true);
-        // every group of an expert in one list: its weights are read from DRAM once, and the 1- and 2-tile launches are gone
+        // every group of an expert in one list: its weights are read from DRAM once (the remainder launches that read them again have nothing to do)
         moe_pf.use_fused_groups(true);
         total += moe_pf.bytes() as u64;
         let own = OwnScratch::new(&d, rows)?;

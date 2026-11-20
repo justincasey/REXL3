@@ -573,6 +573,8 @@ fn bench_real_moe_layer() {
         let mut r = Rng(90);
         let x = up_bf16(&mlp_in(&mut r, layer, 4096));
         let mut s = Scratch::new(&d, 4096);
+        s.pf.use_parallel_plan(true); // as the engine's model does (model.rs): the parallel plan, every group of an expert in one list
+        s.pf.use_fused_groups(std::env::var("REXL3_BENCH_UNFUSED").is_err());
         let t = EventTimer::new(2).unwrap();
         let mut line = format!("layer {layer} rank {} (96 experts, {:.2} GB):", rank(), ex.expert_bytes as f64 * 96.0 / 1e9);
         for rows in [1usize, 4, 8, 79, 225, 2048, 4096] {
@@ -598,9 +600,25 @@ fn bench_real_moe_layer() {
             let picks: Vec<i32> = dl(&pb, rows * TOPK, &st);
             let mut mine: Vec<i32> = picks.iter().copied().filter(|&e| e as usize % 4 == rank()).collect();
             let n_pairs = mine.len();
+            // work items of an unfused plan (1-, 2-, 3-4-tile classes): each streams its expert's weights (gate, up and down: 15.9 MB)
+            let mut counts = std::collections::BTreeMap::new();
+            for &e in &mine {
+                *counts.entry(e).or_insert(0usize) += 1;
+            }
+            let (mut na, mut nb, mut nc) = (0usize, 0usize, 0usize);
+            for &c in counts.values() {
+                let tiles = c.div_ceil(16);
+                na += (tiles & 3 == 1) as usize;
+                nb += (tiles & 3 == 2) as usize;
+                nc += (tiles >> 2) + (tiles & 3 == 3) as usize;
+            }
             mine.sort_unstable();
             mine.dedup();
-            line += &format!(" | {rows} rows: {tot:.3} ms, best {best:.3} ({n_pairs} pairs, {} experts)", mine.len());
+            line += &format!(
+                " | {rows} rows: {tot:.3} ms, best {best:.3} ({n_pairs} pairs, {} experts, unfused items A/B/C {na}/{nb}/{nc} = {:.1}x the experts' weights)",
+                mine.len(),
+                (na + nb + nc) as f64 / mine.len().max(1) as f64
+            );
         }
         println!("{line}");
     }
