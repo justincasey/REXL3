@@ -101,6 +101,9 @@ pub struct GroupComm {
     part_bf16: bool,
     /// Lab guard (`REXL3_INKLING2_PART_CHECK=1`): the pack traps on a partial that is not bf16-valued.
     part_check: bool,
+    /// A rank partial of a large message (the reduce-scatter size) sends the bf16 halves in the reduce-scatter, [`NcclComm::rsag_sum_bf16_valued`]:
+    /// the same bits (`REXL3_INKLING2_RS_BF16=0` turns it off). Needs `part_bf16`.
+    rs_bf16: bool,
     /// The RoCE mesh (`gb_cuda::roce_mesh`): the sums whose message fits its slots go over it instead of NCCL, the same bits (`None`: NCCL only).
     pub mesh: Option<RoceMesh>,
 }
@@ -114,6 +117,7 @@ impl GroupComm {
             max_bytes,
             part_bf16: flag("REXL3_INKLING2_PART_BF16", true),
             part_check: flag("REXL3_INKLING2_PART_CHECK", false),
+            rs_bf16: flag("REXL3_INKLING2_RS_BF16", true),
             mesh: None,
         }
     }
@@ -133,8 +137,12 @@ impl GroupComm {
                 return m.sum_bf16_valued(buf, 0, count, self.part_check, st);
             }
         }
-        if self.part_bf16 && !(count * 4 >= RSAG_MIN_BYTES && self.comm.rsag_applies(count)) {
+        let big = count * 4 >= RSAG_MIN_BYTES && self.comm.rsag_applies(count);
+        if self.part_bf16 && !big {
             return self.comm.oneshot_sum_bf16_valued(buf, 0, count, self.part_check, st);
+        }
+        if self.part_bf16 && self.rs_bf16 && big {
+            return self.comm.rsag_sum_bf16_valued(buf, 0, count, self.part_check, st);
         }
         self.sum(buf, count, st)
     }
