@@ -153,7 +153,7 @@ fn nccl_oneshot_quad_latency() {
     let id = if rank == 0 { Some(ck(NcclComm::new_unique_id(), "ncclGetUniqueId")) } else { None };
     let (mut side, id) = rendezvous(rank, ranks, &peer, id.as_ref());
     let comm = ck(NcclComm::init(rank, ranks, &id), "ncclCommInitRank");
-    ck(comm.reserve_oneshot_staging(8 << 20), "reserve staging");
+    ck(comm.reserve_oneshot_staging(32 << 20), "reserve staging");
     side.barrier();
     {
         let mut b = ck(DevBuf::zeroed(4096 * 4), "alloc");
@@ -243,6 +243,60 @@ fn nccl_oneshot_quad_latency() {
             }
         }
         eprintln!("nccl_oneshot_quad rank {rank}: (exactness) {cases} cases: bf16 one-shot == f32 one-shot, bit for bit");
+    }
+    // ---- exactness: the reduce-scatter in bf16 (`rsag_sum_bf16_valued`) against the f32 one-shot, over bf16-valued data (specials included) ----
+    {
+        let mut cases = 0;
+        for (ci, &count) in [64usize, 4608, 36864, 73728, 589_824].iter().enumerate() {
+            assert!(comm.rsag_applies(count), "count {count} must be a multiple of 4 x ranks");
+            for &off in &[0usize, 256] {
+                for seed in 0..2u64 {
+                    let mut x =
+                        0xD1B5_4A32_D192_ED03u64 ^ ((rank as u64 + 1) << 32) ^ (ci as u64) << 8 ^ seed << 4 ^ (off as u64);
+                    let pad = off / 4;
+                    let specials = [
+                        0x7F80_0000u32,
+                        0xFF80_0000,
+                        0x8000_0000,
+                        0x0000_0000,
+                        0x0001_0000,
+                        0x7FC0_0000,
+                        0x7F7F_0000,
+                        0x0080_0000,
+                    ];
+                    let host: Vec<f32> = (0..pad + count)
+                        .map(|i| {
+                            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                            let mut z = x;
+                            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                            z ^= z >> 31;
+                            let bits =
+                                if i % 31 == 5 { specials[(z as usize >> 8) % specials.len()] } else { (z as u32) & 0xFFFF_0000 };
+                            f32::from_bits(bits)
+                        })
+                        .collect();
+                    let mut a = ck(DevBuf::zeroed((pad + count) * 4 + 64), "alloc");
+                    let mut b = ck(DevBuf::zeroed((pad + count) * 4 + 64), "alloc");
+                    ck(a.upload(&host), "upload");
+                    ck(b.upload(&host), "upload");
+                    ck(comm.oneshot_sum_f32(&mut a, off, count, &st), "f32 one-shot");
+                    ck(comm.rsag_sum_bf16_valued(&mut b, off, count, true, &st), "bf16 reduce-scatter");
+                    ck(st.sync(), "sync");
+                    let (ra, rb): (Vec<f32>, Vec<f32>) = (ck(a.to_vec(), "download"), ck(b.to_vec(), "download"));
+                    for i in 0..pad + count {
+                        assert_eq!(
+                            ra[i].to_bits(),
+                            rb[i].to_bits(),
+                            "rank {rank} rsag count {count} off {off} seed {seed}: element {i}"
+                        );
+                    }
+                    cases += 1;
+                    side.barrier();
+                }
+            }
+        }
+        eprintln!("nccl_oneshot_quad rank {rank}: (exactness) {cases} cases: bf16 reduce-scatter + f32 all-gather == f32 one-shot, bit for bit");
     }
     if let Some(m) = mesh.as_ref() {
         let mut cases = 0;

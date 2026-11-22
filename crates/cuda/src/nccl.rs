@@ -729,6 +729,34 @@ impl NcclComm {
     /// else `ERR_BAD_ARGUMENT` (nothing is launched). Every rank must issue the same sequence of collectives with the same `count`s AND
     /// the same choice of algorithm for each.
     pub fn rsag_sum_f32(&self, buf: &mut DevBuf, off_bytes: usize, count: usize, st: &Stream) -> Result<(), CudaError> {
+        self.rsag_impl(buf, off_bytes, count, false, false, st)
+    }
+
+    /// [`rsag_sum_f32`](Self::rsag_sum_f32) for an operand whose every f32 is exactly a bf16 (low 16 bits zero: a rank's layer partial). The
+    /// reduce-scatter half sends the bf16 halves (the operand packed once, each peer's share of it sent, 2 bytes an element instead of 4) and sums
+    /// them with the same rank-order f32 add; the all-gather half is unchanged (f32). The operands' values are the same, so the sum, and every
+    /// bit of the result, is the same as [`rsag_sum_f32`](Self::rsag_sum_f32)'s: half the reduce-scatter bytes for one pack pass. `check` traps
+    /// on an operand that is not bf16-valued (a lab guard). The staging needs the packed operand (`2 * count` bytes) and `ranks - 1` bf16 shares.
+    pub fn rsag_sum_bf16_valued(
+        &self,
+        buf: &mut DevBuf,
+        off_bytes: usize,
+        count: usize,
+        check: bool,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        self.rsag_impl(buf, off_bytes, count, true, check, st)
+    }
+
+    fn rsag_impl(
+        &self,
+        buf: &mut DevBuf,
+        off_bytes: usize,
+        count: usize,
+        rs_bf16: bool,
+        check: bool,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
         let bytes = count.checked_mul(4).and_then(|b| b.checked_add(off_bytes));
         if off_bytes % 16 != 0 || !self.rsag_applies(count) || bytes.is_none_or(|e| e > buf.bytes()) {
             eprintln!(
@@ -749,17 +777,21 @@ impl NcclComm {
             let share = count / self.ranks;
             let share_bytes = share * 4;
             let stride = Self::oneshot_slot_bytes(share_bytes);
+            // the bf16 reduce-scatter: the packed operand, then one bf16 share a peer
+            let sh2 = share * 2;
+            let pk_bytes = Self::oneshot_slot_bytes(count * 2);
+            let stride16 = Self::oneshot_slot_bytes(sh2);
+            let need = if rs_bf16 { pk_bytes + (self.ranks - 1) * stride16 } else { (self.ranks - 1) * stride };
             let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
             let stg = self.staging.lock().unwrap_or_else(|e| e.into_inner());
             let Some(staging) = stg.as_ref() else {
                 eprintln!("nccl: a reduce-scatter/all-gather needs reserve_oneshot_staging first");
                 return Err(CudaError(ERR_BAD_ARGUMENT));
             };
-            if (self.ranks - 1) * stride > staging.bytes() {
+            if need > staging.bytes() {
                 eprintln!(
-                    "nccl: a reduce-scatter/all-gather of {} bytes needs {} bytes of staging, {} are reserved",
+                    "nccl: a reduce-scatter/all-gather of {} bytes needs {need} bytes of staging, {} are reserved",
                     count * 4,
-                    (self.ranks - 1) * stride,
                     staging.bytes()
                 );
                 return Err(CudaError(ERR_BAD_ARGUMENT));
@@ -771,59 +803,93 @@ impl NcclComm {
                 dl::check(api, what, rc).err().unwrap_or(CudaError(NCCL_ERROR_BASE + 3))
             };
             // one NCCL group: to each peer `share` f32 from `send_of(peer)`, from each peer `share` f32 into `recv_of(peer)`
-            let exchange =
-                |send_of: &dyn Fn(usize) -> *mut c_void, recv_of: &dyn Fn(usize) -> *mut c_void| -> Result<(), CudaError> {
-                    // SAFETY: every pointer addresses `share` f32 inside `buf` or `staging` (checked above); the group is closed before
-                    // this block ends, on every path
-                    unsafe {
-                        let rc = (api.group_start)();
-                        if rc != 0 {
-                            return Err(fail("ncclGroupStart", rc));
-                        }
-                        let mut err: Option<CudaError> = None;
-                        for peer in 0..self.ranks {
-                            if peer == self.rank {
-                                continue;
-                            }
-                            let rc = (api.send)(send_of(peer), share, dl::NCCL_FLOAT32, peer as i32, self.comm, st.raw());
-                            if rc != 0 {
-                                err.get_or_insert_with(|| fail("ncclSend", rc));
-                                break;
-                            }
-                            let rc = (api.recv)(recv_of(peer), share, dl::NCCL_FLOAT32, peer as i32, self.comm, st.raw());
-                            if rc != 0 {
-                                err.get_or_insert_with(|| fail("ncclRecv", rc));
-                                break;
-                            }
-                        }
-                        // always close the group: NCCL's per-thread group state must not be left open by an error
-                        let rc = (api.group_end)();
-                        if rc != 0 {
-                            err.get_or_insert_with(|| fail("ncclGroupEnd", rc));
-                        }
-                        err.map_or(Ok(()), Err)
+            let exchange = |dtype: i32,
+                            send_of: &dyn Fn(usize) -> *mut c_void,
+                            recv_of: &dyn Fn(usize) -> *mut c_void|
+             -> Result<(), CudaError> {
+                // SAFETY: every pointer addresses `share` f32 inside `buf` or `staging` (checked above); the group is closed before
+                // this block ends, on every path
+                unsafe {
+                    let rc = (api.group_start)();
+                    if rc != 0 {
+                        return Err(fail("ncclGroupStart", rc));
                     }
-                };
-            // reduce-scatter: peer p gets this rank's operand over p's share, into the staging slot of this rank
-            exchange(&|peer| share_at(peer), &|peer| staging.ptr_at(slot_of(peer) * stride))?;
-            // this rank's share summed in rank order: operand r is peer r's slot, and `buf`'s own share for this rank
+                    let mut err: Option<CudaError> = None;
+                    for peer in 0..self.ranks {
+                        if peer == self.rank {
+                            continue;
+                        }
+                        let rc = (api.send)(send_of(peer), share, dtype, peer as i32, self.comm, st.raw());
+                        if rc != 0 {
+                            err.get_or_insert_with(|| fail("ncclSend", rc));
+                            break;
+                        }
+                        let rc = (api.recv)(recv_of(peer), share, dtype, peer as i32, self.comm, st.raw());
+                        if rc != 0 {
+                            err.get_or_insert_with(|| fail("ncclRecv", rc));
+                            break;
+                        }
+                    }
+                    // always close the group: NCCL's per-thread group state must not be left open by an error
+                    let rc = (api.group_end)();
+                    if rc != 0 {
+                        err.get_or_insert_with(|| fail("ncclGroupEnd", rc));
+                    }
+                    err.map_or(Ok(()), Err)
+                }
+            };
             let mine = share_at(self.rank);
             let mut ptrs: [*const c_void; MAX_ONESHOT_RANKS] = [core::ptr::null(); MAX_ONESHOT_RANKS];
-            for (r, p) in ptrs.iter_mut().enumerate().take(self.ranks) {
-                *p = if r == self.rank { mine as *const c_void } else { staging.ptr_at(slot_of(r) * stride) as *const c_void };
+            if rs_bf16 {
+                // the operand's bf16 halves, packed once at the staging's start; peer p gets its share of them into the slot of this rank
+                // SAFETY: the range is `count` f32 inside `buf` and `count` bf16 at the staging's start (`need` was checked above)
+                CudaError::check(unsafe {
+                    add_ffi::gb_tp_pack_bf16_from_f32(
+                        buf.ptr_at(off_bytes) as *const c_void,
+                        staging.ptr_at(0),
+                        count as i64,
+                        check as i32,
+                        st.raw(),
+                    )
+                })
+                .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
+                exchange(dl::NCCL_FLOAT16, &|peer| staging.ptr_at(peer * sh2), &|peer| {
+                    staging.ptr_at(pk_bytes + slot_of(peer) * stride16)
+                })?;
+                for (r, p) in ptrs.iter_mut().enumerate().take(self.ranks) {
+                    *p = if r == self.rank {
+                        staging.ptr_at(r * sh2) as *const c_void
+                    } else {
+                        staging.ptr_at(pk_bytes + slot_of(r) * stride16) as *const c_void
+                    };
+                }
+                // SAFETY: every operand is `share` bf16 inside the staging (this rank's is its own share of the packed operand), the output
+                // `share` f32 of `buf`; they do not overlap
+                CudaError::check(unsafe {
+                    add_ffi::gb_tp_sum_slots_bf16(ptrs.as_ptr(), self.ranks as i32, mine, share as i64, st.raw())
+                })
+                .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
+            } else {
+                // reduce-scatter: peer p gets this rank's operand over p's share, into the staging slot of this rank
+                exchange(dl::NCCL_FLOAT32, &|peer| share_at(peer), &|peer| staging.ptr_at(slot_of(peer) * stride))?;
+                // this rank's share summed in rank order: operand r is peer r's slot, and `buf`'s own share for this rank
+                for (r, p) in ptrs.iter_mut().enumerate().take(self.ranks) {
+                    *p =
+                        if r == self.rank { mine as *const c_void } else { staging.ptr_at(slot_of(r) * stride) as *const c_void };
+                }
+                // SAFETY: every operand is `share` f32 inside its buffer (checked above); `mine` is both an operand and the output, which
+                // the kernel supports (each element is read by the one thread that writes it)
+                CudaError::check(unsafe {
+                    add_ffi::gb_tp_sum_slots_f32(ptrs.as_ptr(), self.ranks as i32, mine, share as i64, st.raw())
+                })
+                .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
             }
-            // SAFETY: every operand is `share` f32 inside its buffer (checked above); `mine` is both an operand and the output, which
-            // the kernel supports (each element is read by the one thread that writes it)
-            CudaError::check(unsafe {
-                add_ffi::gb_tp_sum_slots_f32(ptrs.as_ptr(), self.ranks as i32, mine, share as i64, st.raw())
-            })
-            .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
             // all-gather: this rank's sum goes to every peer, whose sum of its own share lands in place
-            exchange(&|_| mine, &|peer| share_at(peer))
+            exchange(dl::NCCL_FLOAT32, &|_| mine, &|peer| share_at(peer))
         }
         #[cfg(gb_no_cuda)]
         {
-            let _ = st;
+            let _ = (st, check, rs_bf16);
             Err(CudaError(-1))
         }
     }
