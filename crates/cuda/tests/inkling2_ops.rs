@@ -17,7 +17,9 @@ use inkling2_support as pk;
 use common::*;
 use gb_cuda::graph::Graph;
 use gb_cuda::inkling2::conv::{commit, commit_layers, layer_table, row_descs, CommitDesc, ConvIn, Residual, RowDesc, ShortConv};
-use gb_cuda::inkling2::linear::{dequantize_into, linear, linear_fp8, linear_with, segments, Fp8Linear, LinKernel, LinOut};
+use gb_cuda::inkling2::linear::{
+    dequantize_into, linear, linear_fp8, linear_with, segments, DequantCache, Fp8Linear, LinKernel, LinOut, Weight,
+};
 use gb_cuda::inkling2::mix::{mix, prescale_query};
 use gb_cuda::inkling2::mxfp8;
 use gb_cuda::inkling2::reference as rf;
@@ -331,6 +333,57 @@ fn mxfp8_linear_equals_the_bf16_linear_on_the_dequantized_weights() {
             }
         }
     }
+}
+
+/// The prefill's route through the cache: a slot is filled by the first weight asked for, reused for the next launches of it, refilled when another
+/// weight takes its place and again when the first returns; at most 64 rows and bf16 weights bypass it. Every launch equals the bf16 linear on the
+/// dequantized weights; the unembed-style narrow call equals it at any row count.
+#[test]
+fn dequant_cache_serves_prefill_rows_and_refills_between_weights() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut r = Rng(62);
+    let (k, n) = (4608usize, 150usize);
+    let mk = |r: &mut Rng| {
+        let p = mxfp8::quantize(&bits(&rand_bf16(r, n * k, 0.03)), n, k);
+        let deq = up(&mxfp8::dequantize(&p));
+        (Weight::Fp8(Fp8Linear::new(&p).unwrap()), deq)
+    };
+    let ((wa, da), (wb, db)) = (mk(&mut r), mk(&mut r));
+    let wbf = Weight::Bf16(db.subview(0, n * k * 2));
+    let mut cache = DequantCache::new(&[n * k * 2, 64]).unwrap();
+    assert_eq!(cache.bytes(), n * k * 2 + 64);
+    for (m, w, deq, tag) in [
+        (130usize, &wa, &da, "A"),
+        (130, &wa, &da, "A again (the slot is reused)"),
+        (257, &wa, &da, "A, other rows"),
+        (130, &wb, &db, "B (refill)"),
+        (130, &wa, &da, "A (refill)"),
+        (8, &wb, &db, "B at 8 rows (narrow, the slot untouched)"),
+        (130, &wa, &da, "A (still in the slot after the narrow call)"),
+        (130, &wbf, &db, "bf16 weights (the slot untouched)"),
+        (130, &wa, &da, "A (still in the slot after the bf16 call)"),
+    ] {
+        let xd = up_bf16(&rand_bf16(&mut r, m * k, 2.0));
+        let mut got = DevBuf::zeroed(m * n * 4).unwrap();
+        cache.linear(0, &xd, k, w, &mut got, n, m, k, n, LinOut::F32, &st).unwrap();
+        let mut want = DevBuf::zeroed(m * n * 4).unwrap();
+        linear_with(&xd, k, deq, &mut want, n, m, k, n, LinOut::F32, LinKernel::Wide, &st).unwrap();
+        same_bits(tag, &dl_raw::<u8>(&got, m * n * 4, &st), &dl_raw::<u8>(&want, m * n * 4, &st));
+        let mut narrow = DevBuf::zeroed(m * n * 4).unwrap();
+        w.linear_narrow(&xd, k, &mut narrow, n, m, k, n, LinOut::F32, &st).unwrap();
+        same_bits(
+            &format!("{tag}: narrow at {m} rows"),
+            &dl_raw::<u8>(&narrow, m * n * 4, &st),
+            &dl_raw::<u8>(&want, m * n * 4, &st),
+        );
+    }
+    assert!(
+        cache
+            .linear(1, &up_bf16(&[0.0; 4608]), k, &wa, &mut DevBuf::zeroed(n * 4).unwrap(), n, 65, k, n, LinOut::F32, &st)
+            .is_err(),
+        "a slot too small"
+    );
 }
 
 #[test]
@@ -745,7 +798,7 @@ fn unembed_softcap_masks_the_padding_and_the_sharded_topk_is_the_global_one() {
         let sh = Shard { base: base0 + rank * n, n };
         let w = rand_bf16(&mut r, n * h, 0.3);
         let mut lg = DevBuf::zeroed(rows * n * 4).unwrap();
-        unembed(&hd, &up_bf16(&w), &mut lg, n, rows, h, sh, &st).unwrap();
+        unembed(&hd, &Weight::Bf16(up_bf16(&w)), &mut lg, n, rows, h, sh, &st).unwrap();
         let got = dl_f32(&lg, rows * n, &st);
         let (z, abs) = lin_ref(&hv, &w, rows, h, n);
         for t in 0..rows {
