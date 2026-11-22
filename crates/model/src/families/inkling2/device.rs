@@ -15,10 +15,10 @@ use super::memory::{KB_LD, QB_COLS, QB_LD, QKV_COLS};
 use crate::error::ModelError;
 use gb_cuda::inkling2::conv::ShortConv;
 use gb_cuda::inkling2::dspark::{self, DraftWeights, HostDrafter, HostLayer, HostMarkov};
-use gb_cuda::inkling2::linear::{Fp8Linear, Weight};
+use gb_cuda::inkling2::linear::{Int8Linear, Weight};
 use gb_cuda::inkling2::mix::prescale_query;
 use gb_cuda::inkling2::moe::{dims as moe_dims, ownership};
-use gb_cuda::inkling2::mxfp8;
+use gb_cuda::inkling2::mxint8;
 use gb_cuda::inkling2::router::Router;
 use gb_cuda::moe::MoeExperts;
 use gb_cuda::DevBuf;
@@ -132,27 +132,27 @@ impl Reader<'_> {
         Ok(DevBuf::from_slice(&b)?)
     }
 
-    /// [`Reader::bytes`] of a bf16 weight `[rows, k]` (K is the tensor's last local dimension), rounded through MXFP8 when the probe asks for
-    /// `part` (see [`fake_mxfp8`]).
+    /// [`Reader::bytes`] of a bf16 weight `[rows, k]` (K is the tensor's last local dimension), rounded through MXINT8 when the probe asks for
+    /// `part` (see [`fake_mxint8`]).
     fn qbytes(&self, t: &Tensor, part: &str) -> Result<Vec<u8>, ModelError> {
         let mut b = self.bytes(t)?;
-        if fake_mxfp8(part) {
-            mxfp8::roundtrip_bytes_with(&mut b, *t.local_shape().last().expect("a weight with a shape"), fake_elem());
+        if fake_mxint8(part) {
+            mxint8::roundtrip_bytes(&mut b, *t.local_shape().last().expect("a weight with a shape"));
         }
         Ok(b)
     }
 
-    /// Assembled bf16 rows of `k` as a [`Weight`]: MXFP8 on the device when `part` is served in FP8 ([`fp8_part`]), else bf16 (rounded through MXFP8
-    /// first when the lab probe asks, [`fake_mxfp8`]). The device bytes are added to `total`.
+    /// Assembled bf16 rows of `k` as a [`Weight`]: MXINT8 on the device when `part` is served in int8 ([`int8_part`]), else bf16 (rounded through MXINT8
+    /// first when the lab probe asks, [`fake_mxint8`]). The device bytes are added to `total`.
     fn weight(&self, bytes: &mut [u8], k: usize, part: &str, total: &mut u64) -> Result<Weight, ModelError> {
-        if fp8_part(part) {
-            let p = mxfp8::quantize(&u16s(bytes), bytes.len() / (2 * k), k);
-            let f = Fp8Linear::new(&p)?;
+        if int8_part(part) {
+            let p = mxint8::quantize(&u16s(bytes), bytes.len() / (2 * k), k);
+            let f = Int8Linear::new(&p)?;
             *total += f.bytes() as u64;
-            return Ok(Weight::Fp8(f));
+            return Ok(Weight::Int8(f));
         }
-        if fake_mxfp8(part) {
-            mxfp8::roundtrip_bytes_with(bytes, k, fake_elem());
+        if fake_mxint8(part) {
+            mxint8::roundtrip_bytes(bytes, k);
         }
         *total += bytes.len() as u64;
         Ok(Weight::Bf16(DevBuf::from_slice(bytes)?))
@@ -198,28 +198,20 @@ pub fn fuse_kv() -> bool {
     std::env::var("REXL3_INKLING2_FUSE_KV").map_or(true, |v| v != "0")
 }
 
-/// Lab probe, never a serving setting: `REXL3_INKLING2_FAKE_MXFP8=attn_qkv,attn_o,unembed,drafter_attn,drafter_mlp` (any subset) rounds those bf16 weights
-/// through MXFP8 ([`mxfp8`]: e4m3 values, one power-of-two scale for every 32 along K) and back to bf16 at load, so the unchanged bf16 kernels run on
-/// exactly the values the FP8 kernels read (`mxfp8_linear_equals_the_bf16_linear_on_the_dequantized_weights`): the fidelity cost of the format.
+/// Lab probe, never a serving setting: `REXL3_INKLING2_FAKE_MXINT8=attn_qkv,attn_o,unembed,drafter_attn,drafter_mlp` (any subset) rounds those bf16 weights
+/// through MXINT8 ([`mxint8`]: int8 values, one power-of-two scale for every 32 along K) and back to bf16 at load, so the unchanged bf16 kernels run on
+/// exactly the values the int8 kernels read (`mxint8_linear_equals_the_bf16_linear_on_the_dequantized_weights`): the fidelity cost of the format.
 /// `attn_qkv`: each layer's whole fused `w_q` matrix (q, gate, r and sink rows, K and V of a local layer; a global layer's separate K and V stay bf16);
 /// `attn_o`: the output projection; `unembed`: the rank's vocabulary shard; `drafter_attn` / `drafter_mlp`: the drafter's projections.
-fn fake_mxfp8(part: &str) -> bool {
-    std::env::var("REXL3_INKLING2_FAKE_MXFP8").is_ok_and(|v| v.split(',').any(|p| p.trim() == part))
+fn fake_mxint8(part: &str) -> bool {
+    std::env::var("REXL3_INKLING2_FAKE_MXINT8").is_ok_and(|v| v.split(',').any(|p| p.trim() == part))
 }
 
-/// The 8-bit element the lab probe rounds through: `REXL3_INKLING2_FAKE_ELEM=int8` (default e4m3).
-fn fake_elem() -> mxfp8::Elem {
-    match std::env::var("REXL3_INKLING2_FAKE_ELEM").as_deref() {
-        Ok("int8") => mxfp8::Elem::Int8,
-        _ => mxfp8::Elem::E4m3,
-    }
-}
-
-/// Whether the weight group `part` is served in MXFP8: the groups are `attn_qkv`, `attn_o`, `unembed`, `drafter_attn` and `drafter_mlp`. Unset: all of them
-/// (Segment B); `REXL3_INKLING2_FP8=0` serves bf16 (the replies of the Segment A engine), `1` names all, or a comma list names some. Read at load and by the
+/// Whether the weight group `part` is served in MXINT8: the groups are `attn_qkv`, `attn_o`, `unembed`, `drafter_attn` and `drafter_mlp`. Unset: all of them
+/// (Segment B); `REXL3_INKLING2_INT8=0` serves bf16 (the replies of the Segment A engine), `1` names all, or a comma list names some. Read at load and by the
 /// memory plan, so every rank must run with the same value.
-pub fn fp8_part(part: &str) -> bool {
-    std::env::var("REXL3_INKLING2_FP8").map_or(true, |v| v == "1" || v.split(',').any(|p| p.trim() == part))
+pub fn int8_part(part: &str) -> bool {
+    std::env::var("REXL3_INKLING2_INT8").map_or(true, |v| v == "1" || v.split(',').any(|p| p.trim() == part))
 }
 
 fn u16s(b: &[u8]) -> Vec<u16> {
@@ -416,14 +408,14 @@ pub fn load(
     }
     let output_query = rd.query(&w.attn_res.output_query, h, &mut total)?;
     let norm = rd.dev(&w.norm, &mut total)?;
-    // the unembed in FP8: the drafter's Markov head is folded into the bf16 values the FP8 kernels read back (a temporary dequantized copy)
+    // the unembed in int8: the drafter's Markov head is folded into the bf16 values the int8 kernels read back (a temporary dequantized copy)
     let mut ub = rd.bytes(&w.unembed)?;
-    let (unembed, fold_src) = if fp8_part("unembed") {
-        let p = mxfp8::quantize(&u16s(&ub), ub.len() / (2 * h), h);
-        let fold = if drafter { Some(DevBuf::from_slice(&mxfp8::dequantize(&p))?) } else { None };
-        let f = Fp8Linear::new(&p)?;
+    let (unembed, fold_src) = if int8_part("unembed") {
+        let p = mxint8::quantize(&u16s(&ub), ub.len() / (2 * h), h);
+        let fold = if drafter { Some(DevBuf::from_slice(&mxint8::dequantize(&p))?) } else { None };
+        let f = Int8Linear::new(&p)?;
         total += f.bytes() as u64;
-        (Weight::Fp8(f), fold)
+        (Weight::Int8(f), fold)
     } else {
         (rd.weight(&mut ub, h, "unembed", &mut total)?, None)
     };
@@ -435,10 +427,10 @@ pub fn load(
         let fold_buf = match (&unembed, &fold_src) {
             (Weight::Bf16(b), _) => b,
             (_, Some(d)) => d,
-            _ => unreachable!("a drafter on an FP8 unembed has the dequantized copy"),
+            _ => unreachable!("a drafter on an int8 unembed has the dequantized copy"),
         };
-        let fp8 = dspark::DraftFp8 { attn: fp8_part("drafter_attn"), mlp: fp8_part("drafter_mlp") };
-        let dw = DraftWeights::upload(&host, fold_buf, fp8, &st)
+        let int8 = dspark::DraftInt8 { attn: int8_part("drafter_attn"), mlp: int8_part("drafter_mlp") };
+        let dw = DraftWeights::upload(&host, fold_buf, int8, &st)
             .map_err(|e| ModelError::Config(format!("inkling2 drafter upload: {e}")))?;
         drop(host);
         let embed_norm = rd.dev(&w.embed_norm, &mut total)?;
@@ -523,13 +515,13 @@ fn host_drafter(rd: &Reader<'_>, d: &BoundDrafter, geo: dspark::Geometry) -> Res
 pub fn drafter_weight_bytes(cfg: &Inkling2Config, w: &Inkling2Weights) -> u64 {
     let d = &w.drafter;
     let mut t = 0u64;
-    // the block projections are MXFP8 when served so: the q|k|v and gate|up matrices are the concatenations, `[rows][k]` with the sum of their rows
-    let fp8 = |parts: &[&Tensor]| -> u64 {
+    // the block projections are MXINT8 when served so: the q|k|v and gate|up matrices are the concatenations, `[rows][k]` with the sum of their rows
+    let int8 = |parts: &[&Tensor]| -> u64 {
         let rows: usize = parts.iter().map(|t| t.local_shape()[0]).sum();
         let k = *parts[0].local_shape().last().expect("a weight with a shape");
         (rows * k + rows * k / 32) as u64
     };
-    let (attn8, mlp8) = (fp8_part("drafter_attn"), fp8_part("drafter_mlp"));
+    let (attn8, mlp8) = (int8_part("drafter_attn"), int8_part("drafter_mlp"));
     for l in &d.layers {
         for x in [
             &l.dflare_norm,
@@ -544,12 +536,12 @@ pub fn drafter_weight_bytes(cfg: &Inkling2Config, w: &Inkling2Weights) -> u64 {
             t += x.local_bytes();
         }
         t += if attn8 {
-            fp8(&[&l.q_proj, &l.k_proj, &l.v_proj]) + fp8(&[&l.o_proj])
+            int8(&[&l.q_proj, &l.k_proj, &l.v_proj]) + int8(&[&l.o_proj])
         } else {
             [&l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj].iter().map(|x| x.local_bytes()).sum::<u64>()
         };
         t += if mlp8 {
-            fp8(&[&l.gate_proj, &l.up_proj]) + fp8(&[&l.down_proj])
+            int8(&[&l.gate_proj, &l.up_proj]) + int8(&[&l.down_proj])
         } else {
             [&l.gate_proj, &l.up_proj, &l.down_proj].iter().map(|x| x.local_bytes()).sum::<u64>()
         };
@@ -571,7 +563,7 @@ pub fn weight_bytes(cfg: &Inkling2Config, w: &Inkling2Weights) -> u64 {
     let mut t = 0u64;
     let plain = |t: &Tensor| t.local_bytes();
     t += plain(&w.embed) + 2 * plain(&w.embed_norm) + plain(&w.norm) + plain(&w.attn_res.output_query);
-    if fp8_part("unembed") {
+    if int8_part("unembed") {
         let s = w.unembed.local_shape();
         t += (s[0] * s[1] + s[0] * s[1] / 32) as u64;
     } else {
@@ -587,11 +579,11 @@ pub fn weight_bytes(cfg: &Inkling2Config, w: &Inkling2Weights) -> u64 {
             t += plain(&w.attn_res.attn_queries[l - 1]);
         }
         t += plain(&w.attn_res.mlp_queries[l]);
-        let fp8 = |rows: usize, k: usize| (rows * k + rows * k / 32) as u64; // codes and one scale byte per 32 k
-        if fp8_part("attn_qkv") {
-            // the whole fused matrix is one MXFP8 weight; the K and V of a layer that does not fuse them stay bf16
+        let int8 = |rows: usize, k: usize| (rows * k + rows * k / 32) as u64; // codes and one scale byte per 32 k
+        if int8_part("attn_qkv") {
+            // the whole fused matrix is one MXINT8 weight; the K and V of a layer that does not fuse them stay bf16
             let fused = matches!((&a.k_conv, &a.v_conv), (KvConv::Static { .. }, KvConv::Static { .. })) && fuse_kv();
-            t += fp8(if fused { QKV_COLS } else { QB_COLS }, cfg.hidden);
+            t += int8(if fused { QKV_COLS } else { QB_COLS }, cfg.hidden);
             if !fused {
                 t += plain(&a.wk) + plain(&a.wv);
             }
@@ -600,9 +592,9 @@ pub fn weight_bytes(cfg: &Inkling2Config, w: &Inkling2Weights) -> u64 {
                 t += plain(x);
             }
         }
-        if fp8_part("attn_o") {
+        if int8_part("attn_o") {
             let s = a.wo.local_shape();
-            t += fp8(s[0], s[1]);
+            t += int8(s[0], s[1]);
         } else {
             t += plain(&a.wo);
         }

@@ -33,7 +33,7 @@ mod ffi {
             wide: i32,
             stream: *mut c_void,
         ) -> i32;
-        pub fn gb_inkling2_lin_fp8(
+        pub fn gb_inkling2_lin_i8(
             x: *const c_void,
             ldx: i32,
             wq: *const c_void,
@@ -49,7 +49,7 @@ mod ffi {
             valid: i32,
             stream: *mut c_void,
         ) -> i32;
-        pub fn gb_inkling2_dequant_fp8(wq: *const c_void, ws: *const c_void, out: *mut c_void, n: i32, k: i32, stream: *mut c_void) -> i32;
+        pub fn gb_inkling2_dequant_i8(wq: *const c_void, ws: *const c_void, out: *mut c_void, n: i32, k: i32, stream: *mut c_void) -> i32;
     }
 }
 
@@ -219,9 +219,9 @@ impl Bf16Linear {
     }
 }
 
-/// An MXFP8 linear's weight on the device ([`super::mxfp8`]: e4m3 codes in the pair-interleaved layout, one scale byte per 32 `k`): `n * k` bytes of codes
+/// An MXINT8 linear's weight on the device ([`super::mxint8`]: int8 codes in the pair-interleaved layout, one scale byte per 32 `k`): `n * k` bytes of codes
 /// and `n * k / 32` of scales, half the bf16 weight's bytes plus 3%.
-pub struct Fp8Linear {
+pub struct Int8Linear {
     pub q: DevBuf,
     pub s: DevBuf,
     pub n: usize,
@@ -230,9 +230,9 @@ pub struct Fp8Linear {
     id: u64,
 }
 
-impl Fp8Linear {
-    /// Uploads quantized weights; `k % 64 == 0` and its K segments a multiple of 64 (the narrow FP8 kernel's pairs).
-    pub fn new(p: &super::mxfp8::Packed) -> Result<Self, CudaError> {
+impl Int8Linear {
+    /// Uploads quantized weights; `k % 64 == 0` and its K segments a multiple of 64 (the narrow int8 kernel's pairs).
+    pub fn new(p: &super::mxint8::Packed) -> Result<Self, CudaError> {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let seg = segments(p.k);
         if seg == 0 || p.k % 64 != 0 || (p.k / seg) % 64 != 0 || p.q.len() != p.n * p.k || p.s.len() != p.n * p.k / 32 {
@@ -248,12 +248,12 @@ impl Fp8Linear {
     }
 }
 
-/// `y = x @ w^T` with MXFP8 weights: the narrow kernel at any row count; every output is [`linear`]'s on the dequantized weights (the bf16 bits
-/// [`super::mxfp8::dequantize`] gives), at every row count. Asynchronous on `st`. For a prefill chunk, [`dequantize_into`] and [`linear`] are faster.
-pub fn linear_fp8(
+/// `y = x @ w^T` with MXINT8 weights: the narrow kernel at any row count; every output is [`linear`]'s on the dequantized weights (the bf16 bits
+/// [`super::mxint8::dequantize`] gives), at every row count. Asynchronous on `st`. For a prefill chunk, [`dequantize_into`] and [`linear`] are faster.
+pub fn linear_i8(
     x: &DevBuf,
     ldx: usize,
-    w: &Fp8Linear,
+    w: &Int8Linear,
     y: &mut DevBuf,
     ldy: usize,
     m: usize,
@@ -282,7 +282,7 @@ pub fn linear_fp8(
         LinOut::F32Softcap { cap, col_base, valid } => (3, cap, col_base as i32, valid as i32),
     };
     unsafe {
-        check(ffi::gb_inkling2_lin_fp8(
+        check(ffi::gb_inkling2_lin_i8(
             x.ptr(),
             ldx as i32,
             w.q.ptr(),
@@ -301,18 +301,18 @@ pub fn linear_fp8(
     }
 }
 
-/// Writes the dequantized weights `[n, k]` bf16 row-major into `out` (at least `n * k * 2` bytes): the exact values [`linear_fp8`] reads.
-pub fn dequantize_into(w: &Fp8Linear, out: &mut DevBuf, st: &Stream) -> Result<(), CudaError> {
+/// Writes the dequantized weights `[n, k]` bf16 row-major into `out` (at least `n * k * 2` bytes): the exact values [`linear_i8`] reads.
+pub fn dequantize_into(w: &Int8Linear, out: &mut DevBuf, st: &Stream) -> Result<(), CudaError> {
     if out.bytes() < w.n * w.k * 2 {
         return Err(INVALID);
     }
-    unsafe { check(ffi::gb_inkling2_dequant_fp8(w.q.ptr(), w.s.ptr(), out.ptr(), w.n as i32, w.k as i32, st.raw())) }
+    unsafe { check(ffi::gb_inkling2_dequant_i8(w.q.ptr(), w.s.ptr(), out.ptr(), w.n as i32, w.k as i32, st.raw())) }
 }
 
-/// A dense weight of the core as the engine holds it: bf16 `[n, k]`, or MXFP8 (half the bytes read from DRAM; a decode step is bound by them).
+/// A dense weight of the core as the engine holds it: bf16 `[n, k]`, or MXINT8 (half the bytes read from DRAM; a decode step is bound by them).
 pub enum Weight {
     Bf16(DevBuf),
-    Fp8(Fp8Linear),
+    Int8(Int8Linear),
 }
 
 impl Weight {
@@ -320,27 +320,27 @@ impl Weight {
     pub fn bytes(&self) -> usize {
         match self {
             Weight::Bf16(b) => b.bytes(),
-            Weight::Fp8(f) => f.bytes(),
+            Weight::Int8(f) => f.bytes(),
         }
     }
 
-    /// The buffer a decode window's L2 warm loads the first bytes of (the codes of an MXFP8 weight).
+    /// The buffer a decode window's L2 warm loads the first bytes of (the codes of an MXINT8 weight).
     pub fn warm_buf(&self) -> &DevBuf {
         match self {
             Weight::Bf16(b) => b,
-            Weight::Fp8(f) => &f.q,
+            Weight::Int8(f) => &f.q,
         }
     }
 
-    /// Whether the weight holds at least `n` rows of `k` (a bf16 buffer by its bytes, an MXFP8 weight by its shape).
+    /// Whether the weight holds at least `n` rows of `k` (a bf16 buffer by its bytes, an MXINT8 weight by its shape).
     pub fn holds(&self, n: usize, k: usize) -> bool {
         match self {
             Weight::Bf16(b) => b.bytes() >= n * k * 2,
-            Weight::Fp8(f) => f.n >= n && f.k == k,
+            Weight::Int8(f) => f.n >= n && f.k == k,
         }
     }
 
-    /// `y = x @ w^T` for `[n, k]` weights in either format: bf16 weights take [`linear`]'s default kernel choice, MXFP8 weights the narrow FP8 kernel at
+    /// `y = x @ w^T` for `[n, k]` weights in either format: bf16 weights take [`linear`]'s default kernel choice, MXINT8 weights the narrow int8 kernel at
     /// any row count (the right call for a vocabulary shard, whose dequantized copy would not fit; [`DequantCache::linear`] is the prefill's).
     pub fn linear_narrow(
         &self,
@@ -356,13 +356,13 @@ impl Weight {
     ) -> Result<(), CudaError> {
         match self {
             Weight::Bf16(w) => linear(x, ldx, w, y, ldy, m, k, n, out, st),
-            Weight::Fp8(w) if w.n == n && w.k == k => linear_fp8(x, ldx, w, y, ldy, m, out, st),
-            Weight::Fp8(_) => Err(INVALID),
+            Weight::Int8(w) if w.n == n && w.k == k => linear_i8(x, ldx, w, y, ldy, m, out, st),
+            Weight::Int8(_) => Err(INVALID),
         }
     }
 }
 
-/// Dequantized copies of MXFP8 weights for the prefill's wide kernels, one slot per weight shape in use. A chunk of many rows reads each weight once per
+/// Dequantized copies of MXINT8 weights for the prefill's wide kernels, one slot per weight shape in use. A chunk of many rows reads each weight once per
 /// launch from the wide kernels, which take bf16: the slot is filled by the dequantizing kernel the first time a weight is asked for and kept while the
 /// next linears ask for the same weight (the two lanes of a chunk, each its own launch, share one dequantization). Every launch is on one stream, in
 /// order, so a slot is never read after another weight has replaced it; the engine uses a cache from one stream only.
@@ -392,7 +392,7 @@ impl DequantCache {
         self.buf.bytes()
     }
 
-    /// `y = x @ w^T`: bf16 weights, or at most 64 rows, go straight to [`linear`] / [`linear_fp8`]; more rows with MXFP8 weights run the wide kernels on
+    /// `y = x @ w^T`: bf16 weights, or at most 64 rows, go straight to [`linear`] / [`linear_i8`]; more rows with MXINT8 weights run the wide kernels on
     /// the dequantized weights of slot `slot` (refilled when another weight was there). The bits are the same on every route.
     pub fn linear(
         &mut self,
@@ -408,7 +408,7 @@ impl DequantCache {
         out: LinOut,
         st: &Stream,
     ) -> Result<(), CudaError> {
-        let Weight::Fp8(f) = w else { return w.linear_narrow(x, ldx, y, ldy, m, k, n, out, st) };
+        let Weight::Int8(f) = w else { return w.linear_narrow(x, ldx, y, ldy, m, k, n, out, st) };
         if m <= 64 {
             return w.linear_narrow(x, ldx, y, ldy, m, k, n, out, st);
         }

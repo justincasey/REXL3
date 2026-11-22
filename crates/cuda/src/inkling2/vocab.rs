@@ -65,7 +65,7 @@ pub fn exch_bytes(ranks: usize, rows: usize, k: usize) -> usize {
 }
 
 /// `logits [rows, ld]` f32 = `30 * tanh(h @ U_shard^T / 30)`, `-inf` at global rows `>= 200,058`. `h` bf16 `[rows, hidden]`, `w` the
-/// shard's rows `[shard.n, hidden]`, bf16 or MXFP8 (the narrow FP8 kernel at any row count: the shard's dequantized copy would not fit).
+/// shard's rows `[shard.n, hidden]`, bf16 or MXINT8 (the narrow int8 kernel at any row count: the shard's dequantized copy would not fit).
 pub fn unembed(
     h: &DevBuf,
     w: &Weight,

@@ -12,7 +12,7 @@
 //! | [`vocab`] | `csrc/inkling2_vocab.cu` (+ [`linear`] mode `F32Softcap`) | `logit_softcap_vocab_tp` |
 //! | [`vision`] | `csrc/inkling2_vision.cu` (+ [`linear`]) | `vision_inkling2` |
 //! | [`dspark`] | `csrc/inkling2_dspark.cu` (+ [`linear`], [`vocab`]) | `dspark_inkling2` (the drafter of one rank) |
-//! | [`mxfp8`] | `csrc/inkling2_linear.cu` (`gb_inkling2_lin_fp8`, `gb_inkling2_dequant_fp8`) | MXFP8 weights of the dense core (Segment B), host quantizer |
+//! | [`mxint8`] | `csrc/inkling2_linear.cu` (`gb_inkling2_lin_i8`, `gb_inkling2_dequant_i8`) | MXINT8 weights of the dense core (Segment B), host quantizer |
 //!
 //! [`reference`] holds the float64 CPU references of every op (the oracle's formulas, `oracle/inkling2_ref.py`) the tests compare with.
 
@@ -21,7 +21,7 @@ pub mod dspark;
 pub mod linear;
 pub mod mix;
 pub mod moe;
-pub mod mxfp8;
+pub mod mxint8;
 pub mod reference;
 pub mod router;
 pub mod vision;
