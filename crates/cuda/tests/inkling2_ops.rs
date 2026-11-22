@@ -286,7 +286,7 @@ fn mxint8_dequantize_kernel_is_exact_for_every_code_at_every_scale() {
         }
         s[row * k / 32..(row + 1) * k / 32].fill((mxint8::E_MIN as usize + row) as u8);
     }
-    let p = mxint8::Packed { q, s, n, k, elem: mxint8::Elem::Int8 };
+    let p = mxint8::Packed { q, s, n, k };
     let w = Int8Linear::new(&p).unwrap();
     let mut out = DevBuf::zeroed(n * k * 2).unwrap();
     dequantize_into(&w, &mut out, &st).unwrap();
