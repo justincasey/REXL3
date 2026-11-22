@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include <cuda_bf16.h>
 #include "pdl.cuh"
 
 // The local half of the one-shot collective of the tensor-parallel Nemotron engine (docs/NEMOTRON_TP.md, "one-shot collective"): every
@@ -115,6 +116,41 @@ __global__ void tp_sum_slots_bf16_k(SlotPtrs s, int n_slots, float* out, size_t 
     }
 }
 
+// out[i] = the bf16 of in[i], rounded to nearest even (`__float2bfloat16_rn`: what the conv kernels make of an f32 they read as bf16, `load_x`).
+__device__ __forceinline__ unsigned bf16_rne_bits(float f) { return (unsigned)__bfloat16_as_ushort(__float2bfloat16_rn(f)); }
+
+__global__ void tp_pack_bf16_rne_vec_k(const float4* in, uint2* out, size_t n4) {
+    gbp_pdl::pdl_wait();
+    gbp_pdl::pdl_trigger();
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t)gridDim.x * blockDim.x) {
+        const float4 v = in[i];
+        out[i] = make_uint2(bf16_rne_bits(v.x) | (bf16_rne_bits(v.y) << 16), bf16_rne_bits(v.z) | (bf16_rne_bits(v.w) << 16));
+    }
+}
+
+__global__ void tp_pack_bf16_rne_k(const float* in, unsigned short* out, size_t n) {
+    gbp_pdl::pdl_wait();
+    gbp_pdl::pdl_trigger();
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
+        out[i] = (unsigned short)bf16_rne_bits(in[i]);
+}
+
+// out[i] (f32) = the bf16 in[i] shifted into the high half (every bit pattern round-trips).
+__global__ void tp_expand_bf16_vec_k(const uint2* in, float4* out, size_t n4) {
+    gbp_pdl::pdl_wait();
+    gbp_pdl::pdl_trigger();
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t)gridDim.x * blockDim.x) {
+        const uint2 u = in[i];
+        out[i] = make_float4(from_bf16(u.x & 0xFFFFu), from_bf16(u.x >> 16), from_bf16(u.y & 0xFFFFu), from_bf16(u.y >> 16));
+    }
+}
+
+__global__ void tp_expand_bf16_k(const unsigned short* in, float* out, size_t n) {
+    gbp_pdl::pdl_wait();
+    gbp_pdl::pdl_trigger();
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) out[i] = from_bf16(in[i]);
+}
+
 }  // namespace
 
 // out[0..n) = srcs[0][0..n) + srcs[1][0..n) + ... + srcs[n_srcs-1][0..n), left to right, f32, one IEEE add per element per operand.
@@ -188,5 +224,35 @@ GB_EXPORT int gb_tp_sum_slots_bf16(const void* const* srcs, int n_srcs, void* ou
     else
         gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), tp_sum_slots_bf16_k, dim3((unsigned)grid_for(units)), dim3(256), 0, gb_stream(stream), s,
                             n_srcs, static_cast<float*>(out), units);
+    return GB_CHECK_LAUNCH();
+}
+
+// out (bf16, n elements) = in (f32, n elements) rounded to nearest even. Null pointers refused, n >= 0.
+GB_EXPORT int gb_tp_pack_bf16_rne(const void* in, void* out, long long n, void* stream) {
+    if (n < 0 || (n > 0 && (!in || !out))) return (int)cudaErrorInvalidValue;
+    if (n == 0) return 0;
+    const bool vec = n % 4 == 0 && (((size_t)in | (size_t)out) & 15) == 0;
+    const size_t units = vec ? (size_t)n / 4 : (size_t)n;
+    if (vec)
+        gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), tp_pack_bf16_rne_vec_k, dim3((unsigned)grid_for(units)), dim3(256), 0, gb_stream(stream),
+                            static_cast<const float4*>(in), static_cast<uint2*>(out), units);
+    else
+        gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), tp_pack_bf16_rne_k, dim3((unsigned)grid_for(units)), dim3(256), 0, gb_stream(stream),
+                            static_cast<const float*>(in), static_cast<unsigned short*>(out), units);
+    return GB_CHECK_LAUNCH();
+}
+
+// out (f32, n elements) = in (bf16, n elements) read as f32 (the lossless expansion). Null pointers refused, n >= 0.
+GB_EXPORT int gb_tp_expand_bf16_to_f32(const void* in, void* out, long long n, void* stream) {
+    if (n < 0 || (n > 0 && (!in || !out))) return (int)cudaErrorInvalidValue;
+    if (n == 0) return 0;
+    const bool vec = n % 4 == 0 && ((size_t)in & 7) == 0 && ((size_t)out & 15) == 0;
+    const size_t units = vec ? (size_t)n / 4 : (size_t)n;
+    if (vec)
+        gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), tp_expand_bf16_vec_k, dim3((unsigned)grid_for(units)), dim3(256), 0, gb_stream(stream),
+                            static_cast<const uint2*>(in), static_cast<float4*>(out), units);
+    else
+        gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), tp_expand_bf16_k, dim3((unsigned)grid_for(units)), dim3(256), 0, gb_stream(stream),
+                            static_cast<const unsigned short*>(in), static_cast<float*>(out), units);
     return GB_CHECK_LAUNCH();
 }

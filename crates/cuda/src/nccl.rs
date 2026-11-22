@@ -729,7 +729,7 @@ impl NcclComm {
     /// else `ERR_BAD_ARGUMENT` (nothing is launched). Every rank must issue the same sequence of collectives with the same `count`s AND
     /// the same choice of algorithm for each.
     pub fn rsag_sum_f32(&self, buf: &mut DevBuf, off_bytes: usize, count: usize, st: &Stream) -> Result<(), CudaError> {
-        self.rsag_impl(buf, off_bytes, count, false, false, st)
+        self.rsag_impl(buf, off_bytes, count, false, false, false, st)
     }
 
     /// [`rsag_sum_f32`](Self::rsag_sum_f32) for an operand whose every f32 is exactly a bf16 (low 16 bits zero: a rank's layer partial). The
@@ -745,7 +745,23 @@ impl NcclComm {
         check: bool,
         st: &Stream,
     ) -> Result<(), CudaError> {
-        self.rsag_impl(buf, off_bytes, count, true, check, st)
+        self.rsag_impl(buf, off_bytes, count, true, false, check, st)
+    }
+
+    /// [`rsag_sum_bf16_valued`](Self::rsag_sum_bf16_valued) with the all-gather in bf16 too: this rank's sum is rounded to bf16 (nearest even),
+    /// the bf16 shares travel (half the all-gather bytes), and every share, this rank's included, is expanded into `buf` as f32. `buf` therefore
+    /// holds `bf16(sum)` as f32, not the f32 sum: the result for a consumer that rounds the sum to bf16 when it reads it (the conv kernels'
+    /// `ConvIn::F32`, `__float2bfloat16_rn`) is the same bits, since rounding a bf16-valued f32 is the identity. Not for a consumer that reads the f32
+    /// sum itself (the drafter's add+norm).
+    pub fn rsag_sum_bf16_valued_rounded(
+        &self,
+        buf: &mut DevBuf,
+        off_bytes: usize,
+        count: usize,
+        check: bool,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        self.rsag_impl(buf, off_bytes, count, true, true, check, st)
     }
 
     fn rsag_impl(
@@ -754,6 +770,7 @@ impl NcclComm {
         off_bytes: usize,
         count: usize,
         rs_bf16: bool,
+        ag_bf16: bool,
         check: bool,
         st: &Stream,
     ) -> Result<(), CudaError> {
@@ -885,11 +902,32 @@ impl NcclComm {
                 .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
             }
             // all-gather: this rank's sum goes to every peer, whose sum of its own share lands in place
-            exchange(dl::NCCL_FLOAT32, &|_| mine, &|peer| share_at(peer))
+            if ag_bf16 {
+                // the sum rounded to bf16 into this rank's slot of the (now dead) packed operand, the bf16 shares exchanged in place, every share
+                // expanded into `buf`
+                // SAFETY: `mine` is `share` f32 of `buf`; the slot is `share` bf16 inside the staging's first `2 * count` bytes (`need` checked)
+                CudaError::check(unsafe {
+                    add_ffi::gb_tp_pack_bf16_rne(mine as *const c_void, staging.ptr_at(self.rank * sh2), share as i64, st.raw())
+                })
+                .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
+                exchange(dl::NCCL_FLOAT16, &|_| staging.ptr_at(self.rank * sh2), &|peer| staging.ptr_at(peer * sh2))?;
+                // SAFETY: `count` bf16 at the staging's start, `count` f32 at `buf` + `off_bytes` (checked above); disjoint
+                CudaError::check(unsafe {
+                    add_ffi::gb_tp_expand_bf16_to_f32(
+                        staging.ptr_at(0) as *const c_void,
+                        buf.ptr_at(off_bytes),
+                        count as i64,
+                        st.raw(),
+                    )
+                })
+                .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))
+            } else {
+                exchange(dl::NCCL_FLOAT32, &|_| mine, &|peer| share_at(peer))
+            }
         }
         #[cfg(gb_no_cuda)]
         {
-            let _ = (st, check, rs_bf16);
+            let _ = (st, check, rs_bf16, ag_bf16);
             Err(CudaError(-1))
         }
     }
@@ -1029,6 +1067,8 @@ mod add_ffi {
         pub fn gb_tp_sum_slots_f32(srcs: *const *const c_void, n_srcs: i32, out: *mut c_void, n: i64, stream: *mut c_void) -> i32;
         pub fn gb_tp_pack_bf16_from_f32(input: *const c_void, out: *mut c_void, n: i64, check: i32, stream: *mut c_void) -> i32;
         pub fn gb_tp_sum_slots_bf16(srcs: *const *const c_void, n_srcs: i32, out: *mut c_void, n: i64, stream: *mut c_void) -> i32;
+        pub fn gb_tp_pack_bf16_rne(input: *const c_void, out: *mut c_void, n: i64, stream: *mut c_void) -> i32;
+        pub fn gb_tp_expand_bf16_to_f32(input: *const c_void, out: *mut c_void, n: i64, stream: *mut c_void) -> i32;
     }
 }
 
