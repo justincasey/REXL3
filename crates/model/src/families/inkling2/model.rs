@@ -39,7 +39,7 @@ use gb_cuda::inkling2::conv::{self, CommitDesc, ConvIn, Residual, RowDesc};
 use gb_cuda::inkling2::dspark::{
     self, CommitSeg, DraftComm, Drafter, DrafterOptions, ProposeOpts, ProposeReq, SlotBook, TargetTables, DRAFTS, TAP_ROW,
 };
-use gb_cuda::inkling2::linear::{l2_warm, linear, LinOut};
+use gb_cuda::inkling2::linear::{l2_warm, linear, DequantCache, LinOut};
 use gb_cuda::inkling2::mix::mix;
 use gb_cuda::inkling2::moe::{dims as moe_dims, SoftcapAct};
 use gb_cuda::inkling2::vocab::{self, Shard};
@@ -339,6 +339,8 @@ struct Bufs {
     vb: DevBuf,
     ao: DevBuf,
     rec_pf: DevBuf,
+    /// Dequantized copies of the MXFP8 attention weights for the prefill's wide kernels (empty when those groups are served in bf16).
+    dq: DequantCache,
     part: DevBuf,
     aconv: DevBuf,
     desc: DevBuf,
@@ -460,6 +462,7 @@ fn warm_bytes() -> usize {
 #[allow(clippy::too_many_arguments)]
 fn project_qkv<'a>(
     lw: &DevLayer,
+    dq: &mut DequantCache,
     xq: &DevBuf,
     xk: &DevBuf,
     xv: &DevBuf,
@@ -474,11 +477,11 @@ fn project_qkv<'a>(
     let fused = lw.w_k.is_none();
     match (lw.w_k.as_ref(), lw.w_v.as_ref()) {
         (Some(wk), Some(wv)) => {
-            linear(xq, h, &lw.w_q, qb, QKV_LD, n, h, QB_COLS, LinOut::Bf16, st)?;
+            dq.linear(0, xq, h, &lw.w_q, qb, QKV_LD, n, h, QB_COLS, LinOut::Bf16, st)?;
             linear(xk, h, wk, kb, KB_LD, n, h, lw.kv_cols, LinOut::Bf16, st)?;
             linear(xv, h, wv, vb, KB_LD, n, h, lw.kv_cols, LinOut::Bf16, st)?;
         }
-        _ => linear(xq, h, &lw.w_q, qb, QKV_LD, n, h, QKV_COLS, LinOut::Bf16, st)?,
+        _ => dq.linear(0, xq, h, &lw.w_q, qb, QKV_LD, n, h, QKV_COLS, LinOut::Bf16, st)?,
     }
     let (qb, kb, vb): (&'a DevBuf, &'a DevBuf, &'a DevBuf) = (qb, kb, vb);
     Ok(Proj {
@@ -627,6 +630,14 @@ impl Inkling2Rank {
             vb: alloc(r * KB_LD as u64 * 2, &mut total)?,
             ao: alloc(r * q_cols * 2, &mut total)?,
             rec_pf: alloc(p * attn::KV_ROW as u64 * 2, &mut total)?,
+            dq: {
+                let slots = memory::dequant_slot_bytes(&cfg, tp);
+                let dq = DequantCache::new(&slots)?;
+                if slots.iter().sum::<usize>() > 0 {
+                    total += dq.bytes() as u64;
+                }
+                dq
+            },
             part: alloc(r * hb * 4, &mut total)?,
             aconv: alloc(r * hb * 2, &mut total)?,
             desc: alloc(r * 8, &mut total)?,
@@ -1109,7 +1120,7 @@ impl Inkling2Rank {
             }
             let (xk, xv) = if lw.global { (&b.xk, &b.xv) } else { (&b.xq, &b.xq) };
             let qc = attn::Q_ROW;
-            let proj = project_qkv(lw, &b.xq, xk, xv, &mut b.qb, &mut b.kb, &mut b.vb, n, h, st)?;
+            let proj = project_qkv(lw, &mut b.dq, &b.xq, xk, xv, &mut b.qb, &mut b.kb, &mut b.vb, n, h, st)?;
             let kind = if lw.global { LayerKind::Global } else { LayerKind::Local };
             let aw = LayerWeights {
                 kind,
@@ -1139,7 +1150,7 @@ impl Inkling2Rank {
                 attn::ring_write(&self.rows, &self.ascr, &mut self.rings[r], st)?;
             }
             // the output projection's rank partial, the all-reduce, the attention output conv
-            linear(&b.ao, qc, &lw.w_o, &mut b.part, h, n, qc, h, LinOut::F32OfBf16, st)?;
+            b.dq.linear(1, &b.ao, qc, &lw.w_o, &mut b.part, h, n, qc, h, LinOut::F32OfBf16, st)?;
             // a decode window: the router's gate weights, which the layer reads right after this all-reduce, are loaded through L2 during it
             if window && warm_bytes > 0 && warm_router() {
                 self.ev_pf.record(st)?;
@@ -1219,7 +1230,7 @@ impl Inkling2Rank {
             // a decode window: during this all-reduce (the DRAM is idle) the next layer's q/gate/r/sink weights are loaded through L2, where its first
             // linear finds them; no value changes
             if window && warm_bytes > 0 && l + 1 < c.layers {
-                let wq = &w.layers[l + 1].w_q;
+                let wq = w.layers[l + 1].w_q.warm_buf();
                 self.ev_pf.record(st)?;
                 graph::wait(&self.pf, &self.ev_pf)?;
                 l2_warm(wq, warm_bytes.min(wq.bytes()) / 16 * 16, &self.pf)?;
@@ -1412,7 +1423,7 @@ impl Inkling2Rank {
         }
         let (xk, xv) = if lw.global { (&ln.xk, &ln.xv) } else { (&ln.xq, &ln.xq) };
         let qc = attn::Q_ROW;
-        let proj = project_qkv(lw, &ln.xq, xk, xv, &mut ln.qb, &mut ln.kb, &mut ln.vb, n, h, st)?;
+        let proj = project_qkv(lw, &mut self.b.dq, &ln.xq, xk, xv, &mut ln.qb, &mut ln.kb, &mut ln.vb, n, h, st)?;
         let kind = if lw.global { LayerKind::Global } else { LayerKind::Local };
         let aw = LayerWeights {
             kind,
@@ -1436,7 +1447,7 @@ impl Inkling2Rank {
             attn::ring_write(rows, &self.ascr, &mut self.rings[r], st)?;
         }
         // the output projection's rank partial: the all-reduce is the comm stream's
-        linear(&ln.ao, qc, &lw.w_o, &mut ln.part, h, n, qc, h, LinOut::F32OfBf16, st)?;
+        self.b.dq.linear(1, &ln.ao, qc, &lw.w_o, &mut ln.part, h, n, qc, h, LinOut::F32OfBf16, st)?;
         Ok(())
     }
 

@@ -8,7 +8,7 @@
 //! and every rank merges it ([`topk_merge`]) into the same `[rows, k]` ids and values. With one rank no exchange is needed.
 #![allow(clippy::too_many_arguments)]
 
-use super::linear::{linear, LinOut};
+use super::linear::{LinOut, Weight};
 use super::{check, INVALID, LOGIT_CAP, VOCAB_VALID};
 use crate::rt::{CudaError, DevBuf, Stream};
 
@@ -65,10 +65,10 @@ pub fn exch_bytes(ranks: usize, rows: usize, k: usize) -> usize {
 }
 
 /// `logits [rows, ld]` f32 = `30 * tanh(h @ U_shard^T / 30)`, `-inf` at global rows `>= 200,058`. `h` bf16 `[rows, hidden]`, `w` the
-/// shard's bf16 rows `[shard.n, hidden]`.
+/// shard's rows `[shard.n, hidden]`, bf16 or MXFP8 (the narrow FP8 kernel at any row count: the shard's dequantized copy would not fit).
 pub fn unembed(
     h: &DevBuf,
-    w: &DevBuf,
+    w: &Weight,
     logits: &mut DevBuf,
     ld: usize,
     rows: usize,
@@ -76,10 +76,9 @@ pub fn unembed(
     shard: Shard,
     st: &Stream,
 ) -> Result<(), CudaError> {
-    linear(
+    w.linear_narrow(
         h,
         hidden,
-        w,
         logits,
         ld,
         rows,

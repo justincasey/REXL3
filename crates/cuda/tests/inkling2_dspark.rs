@@ -24,6 +24,7 @@ mod inkling2_support;
 use common::{read_npy, Rng};
 use gb_cuda::attention::BlockTable;
 use gb_cuda::inkling2::dspark::*;
+use gb_cuda::inkling2::linear::Weight;
 use gb_cuda::inkling2::{HIDDEN as H, VOCAB_PADDED, VOCAB_VALID};
 use gb_cuda::nccl::{sum_slots_f32, SumOperand};
 use gb_cuda::{device_available, CudaError, DevBuf, Stream};
@@ -147,7 +148,7 @@ struct Rank {
     st: Stream,
     table: BlockTable,
     tables: Vec<Vec<u32>>,
-    unembed: DevBuf,
+    unembed: Weight,
     taps: DevBuf,
 }
 
@@ -223,7 +224,7 @@ fn tp_with<R: Send>(
                     let taps = DevBuf::from_slice(taps).unwrap();
                     gb_cuda::rt::device_sync().unwrap();
                     let comm: Box<dyn DraftComm> = if ranks == 1 { Box::new(Solo) } else { Box::new(EmuComm { rank, sh }) };
-                    let mut r = Rank { d, comm, st, table, tables: tables.to_vec(), unembed, taps };
+                    let mut r = Rank { d, comm, st, table, tables: tables.to_vec(), unembed: Weight::Bf16(unembed), taps };
                     body(&mut r)
                 })
             })

@@ -231,12 +231,26 @@ pub fn step_items(cfg: &Inkling2Config, tp: Tp, opts: &MemoryOptions) -> Result<
         ("topk_exchange", gb_cuda::inkling2::vocab::exch_bytes(tp.ranks, w as usize, MAX_CANDIDATES) as u64),
         ("topk_out", 2 * w * MAX_CANDIDATES as u64 * 4),
     ];
+    let dequant: usize = dequant_slot_bytes(cfg, tp).iter().sum();
+    if dequant > 0 {
+        items.push(("fp8_dequant_cache", dequant as u64));
+    }
     if opts.mtp {
         // every row of the widest step leaves its 8 target features for the drafter's commit
         items.push(("draft_taps", rows * dspark::TAP_ROW as u64 * BF16));
         items.push(("draft_scratch", draft_shared_bytes(tp)?));
     }
     Ok(items)
+}
+
+/// The slots of the dequantized-weight cache (`gb_cuda::inkling2::linear::DequantCache`), in bytes: the fused q/k/v matrix and the output projection
+/// as bf16, each 0 when that group is served in bf16 (`REXL3_INKLING2_FP8`). The prefill's wide kernels read these copies; a decode window never does.
+pub fn dequant_slot_bytes(cfg: &Inkling2Config, tp: Tp) -> [usize; 2] {
+    let q_cols = cfg.heads / tp.ranks * cfg.head_dim;
+    [
+        if super::device::fp8_part("attn_qkv") { QKV_COLS * cfg.hidden * 2 } else { 0 },
+        if super::device::fp8_part("attn_o") { cfg.hidden * q_cols * 2 } else { 0 },
+    ]
 }
 
 fn sum(items: &[(&'static str, u64)]) -> u64 {

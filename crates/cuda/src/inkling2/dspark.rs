@@ -67,7 +67,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use super::linear::{linear, LinOut};
+use super::linear::{linear, LinOut, Weight};
 use super::vocab::{self, Shard};
 use super::{check, HIDDEN as H, VOCAB_PADDED, VOCAB_VALID};
 use crate::attention::BlockTable;
@@ -750,8 +750,8 @@ pub struct TargetTables<'a> {
     pub embed: &'a DevBuf,
     /// `model.llm.embed_norm.weight` bf16 `[4608]`
     pub embed_norm: &'a DevBuf,
-    /// the rank's rows of `model.llm.unembed.weight`, bf16 `[shard.n][4608]` (the buffer the weights were folded with)
-    pub unembed: &'a DevBuf,
+    /// the rank's rows of `model.llm.unembed.weight`, `[shard.n][4608]`, bf16 or MXFP8 (the values the weights were folded with)
+    pub unembed: &'a Weight,
 }
 
 /// Rows `pos0 .. pos0 + rows` of `slot` committed, their taps at rows `tap_row0 ..` of the taps buffer.
@@ -1242,7 +1242,7 @@ impl Drafter {
         }
         let geo = self.w.geo;
         let shard = geo.shard();
-        if t.unembed.bytes() < shard.n * H * 2 || t.embed.bytes() < VOCAB_PADDED * H * 2 || t.embed_norm.bytes() < H * 2 {
+        if !t.unembed.holds(shard.n, H) || t.embed.bytes() < VOCAB_PADDED * H * 2 || t.embed_norm.bytes() < H * 2 {
             return refused("target tables smaller than the embedding / the rank's unembed shard");
         }
         for (i, r) in reqs.iter().enumerate() {
@@ -1343,7 +1343,7 @@ impl Drafter {
         }
         // hd = the final norm of the block's rows (in x)
         unsafe { check(ffi::gb_i2d_add_norm(s.h.ptr(), s.sum.ptr(), w.norm.ptr(), s.x.ptr(), rows as i32, st.raw()))? };
-        linear(&s.x, H, t.unembed, &mut s.base, n, rows, H, n, LinOut::Bf16, st)?;
+        t.unembed.linear_narrow(&s.x, H, &mut s.base, n, rows, H, n, LinOut::Bf16, st)?;
         unsafe {
             check(ffi::gb_i2d_markov_concat(s.x.ptr(), kv.frnn.ptr(), s.req_slot.ptr(), b as i32, s.concat.ptr(), st.raw()))?
         };
