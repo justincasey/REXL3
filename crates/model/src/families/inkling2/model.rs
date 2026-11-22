@@ -1061,6 +1061,9 @@ impl Inkling2Rank {
         let mut dump_router: Option<(Vec<i32>, Vec<f32>)> = dump_hidden.as_ref().map(|_| (Vec::new(), Vec::new()));
         let mut dump_ops: Option<OpsDump> =
             dump_hidden.as_ref().filter(|_| self.dump.as_ref().is_some_and(|d| d.ops)).map(|_| OpsDump::default());
+        // Rank 0 alone captures the f32 sums (`dump_ops`), but the choice of collective must be the same on every rank (a gather of f32 on one rank
+        // against bf16 on another is a size mismatch): the predicate comes from the dump flags every rank has, the environment being alike.
+        let exact_f32 = self.dump.as_ref().is_some_and(|d| d.ops && !d.logits_only);
         let grab = |buf: &DevBuf, into: &mut Vec<u16>| -> Result<(), ModelError> {
             st.sync()?;
             let mut v = vec![0u16; n * h];
@@ -1143,7 +1146,7 @@ impl Inkling2Rank {
                 graph::wait(&self.pf, &self.ev_pf)?;
                 l2_warm(&lw.router.gate, lw.router.gate.bytes() / 16 * 16, &self.pf)?;
             }
-            self.comm.sum_part_rounded(&mut b.part, n * h, dump_ops.is_some(), st)?;
+            self.comm.sum_part_rounded(&mut b.part, n * h, exact_f32, st)?;
             let rec = window.then(|| (&mut self.attn_rec[l], SLOT_WINDOW_ROWS));
             lw.attn_sconv.forward(
                 &b.part,
@@ -1221,7 +1224,7 @@ impl Inkling2Rank {
                 graph::wait(&self.pf, &self.ev_pf)?;
                 l2_warm(wq, warm_bytes.min(wq.bytes()) / 16 * 16, &self.pf)?;
             }
-            self.comm.sum_part_rounded(&mut b.part, n * h, dump_ops.is_some(), st)?;
+            self.comm.sum_part_rounded(&mut b.part, n * h, exact_f32, st)?;
             if let Some(o) = dump_ops.as_mut() {
                 grab_raw(st, &b.part, n * h * 4, &mut o.moe)?;
             }
