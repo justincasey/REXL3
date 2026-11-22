@@ -51,11 +51,16 @@ pub const SLOT_WINDOW_ROWS: usize = 8;
 pub const PARTIAL_ROWS: usize = 8;
 /// Candidates a row returns at most (the vocabulary top-k's limit).
 pub const MAX_CANDIDATES: usize = 64;
-/// Columns of the q-side projection output: `q [1536] | gate [1536] | r [192] | sink [12]` padded to a multiple of 8.
+/// Columns of the q-side projection output: `q [1536] | gate [1536] | r [192] | sink [12]`, 3,276, then 4 padding columns so that what follows is on
+/// a 16-byte boundary (`QB_LD`).
 pub const QB_COLS: usize = 3276;
 pub const QB_LD: usize = 3280;
 /// Columns of the k- and v-side projection outputs: `k [256] | dyn taps [8]` (the taps on global layers only).
 pub const KB_LD: usize = 264;
+/// A local layer's fused projection: the q-side columns up to `QB_LD`, then `k [256]` and `v [256]` (`REXL3_INKLING2_FUSE_KV`). The q buffer of every
+/// layer has this row stride (a global layer fills the first `QB_COLS` columns of it and keeps k and v in their own buffers).
+pub const QKV_COLS: usize = QB_LD + 2 * 256;
+pub const QKV_LD: usize = QKV_COLS;
 /// bf16.
 const BF16: u64 = 2;
 const F32: u64 = 4;
@@ -203,7 +208,7 @@ pub fn step_items(cfg: &Inkling2Config, tp: Tp, opts: &MemoryOptions) -> Result<
         ("residual", (blocks + 2) * rows * h * BF16),
         // the attention input mixes (q, k, v) and the MoE input mix; the final mix reuses the q one
         ("mix", 4 * rows * h * BF16),
-        ("q_proj", rows * QB_LD as u64 * BF16),
+        ("q_proj", rows * QKV_LD as u64 * BF16),
         ("k_proj", rows * KB_LD as u64 * BF16),
         ("v_proj", rows * KB_LD as u64 * BF16),
         ("attn_out", rows * q_cols * BF16),
