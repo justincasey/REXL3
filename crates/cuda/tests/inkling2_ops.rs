@@ -18,10 +18,10 @@ use common::*;
 use gb_cuda::graph::Graph;
 use gb_cuda::inkling2::conv::{commit, commit_layers, layer_table, row_descs, CommitDesc, ConvIn, Residual, RowDesc, ShortConv};
 use gb_cuda::inkling2::linear::{
-    dequantize_into, linear, linear_fp8, linear_with, segments, DequantCache, Fp8Linear, LinKernel, LinOut, Weight,
+    dequantize_into, linear, linear_i8, linear_with, segments, DequantCache, Int8Linear, LinKernel, LinOut, Weight,
 };
 use gb_cuda::inkling2::mix::{mix, prescale_query};
-use gb_cuda::inkling2::mxfp8;
+use gb_cuda::inkling2::mxint8;
 use gb_cuda::inkling2::reference as rf;
 use gb_cuda::inkling2::router::Router;
 use gb_cuda::inkling2::vocab::{exch_bytes, topk_local, topk_merge, unembed, Shard};
@@ -271,41 +271,41 @@ fn linear_columns_are_invariant_under_stacking() {
     }
 }
 
-/// Every e4m3 code at every stored scale: the dequantizing kernel returns the bf16 bits the host's `mxfp8::dequantize` computes (the kernel's bit trick
-/// and its bf16 fma are exact: subnormal codes, the largest code and the -0 code included).
+/// Every int8 code (all 256 byte values) at every stored scale: the dequantizing kernel returns the bf16 bits the host's `mxint8::dequantize` computes (the
+/// kernel's integer-to-float trick and its bf16 fma are exact: the largest code, -128 and the zero code included).
 #[test]
-fn mxfp8_dequantize_kernel_is_exact_for_every_code_at_every_scale() {
+fn mxint8_dequantize_kernel_is_exact_for_every_code_at_every_scale() {
     gpu!();
     let st = Stream::new().unwrap();
-    let (n, k) = ((mxfp8::E_MAX - mxfp8::E_MIN + 1) as usize, 256usize);
+    let (n, k) = ((mxint8::E_MAX - mxint8::E_MIN + 1) as usize, 256usize);
     let mut q = vec![0u8; n * k];
     let mut s = vec![0u8; n * k / 32];
     for row in 0..n {
         for kk in 0..k {
-            q[row * k + mxfp8::q_offset(kk)] = kk as u8; // every byte value, -128 included
+            q[row * k + mxint8::q_offset(kk)] = kk as u8; // every byte value, -128 included
         }
-        s[row * k / 32..(row + 1) * k / 32].fill((mxfp8::E_MIN as usize + row) as u8);
+        s[row * k / 32..(row + 1) * k / 32].fill((mxint8::E_MIN as usize + row) as u8);
     }
-    let p = mxfp8::Packed { q, s, n, k, elem: mxfp8::Elem::Int8 };
-    let w = Fp8Linear::new(&p).unwrap();
+    let p = mxint8::Packed { q, s, n, k, elem: mxint8::Elem::Int8 };
+    let w = Int8Linear::new(&p).unwrap();
     let mut out = DevBuf::zeroed(n * k * 2).unwrap();
     dequantize_into(&w, &mut out, &st).unwrap();
-    same_bits("dequantize kernel", &dl_raw::<u16>(&out, n * k, &st), &mxfp8::dequantize(&p));
+    same_bits("dequantize kernel", &dl_raw::<u16>(&out, n * k, &st), &mxint8::dequantize(&p));
 }
 
-/// The FP8 linear is the bf16 linear on the dequantized weights, bit for bit, at decode and prefill row counts and in every output mode; the
+/// The int8 linear is the bf16 linear on the dequantized weights, bit for bit, at decode and prefill row counts and in every output mode; the
 /// dequantizing kernel (the prefill route: dequantize, then the wide kernels) writes those weights exactly.
 #[test]
-fn mxfp8_linear_equals_the_bf16_linear_on_the_dequantized_weights() {
+fn mxint8_linear_equals_the_bf16_linear_on_the_dequantized_weights() {
     gpu!();
     let st = Stream::new().unwrap();
     let mut r = Rng(61);
     for (k, n) in [(4608usize, 200usize), (1536, 100), (2304, 70), (768, 30)] {
-        let packed = mxfp8::quantize(&bits(&rand_bf16(&mut r, n * k, 0.03)), n, k);
-        let deq = mxfp8::dequantize(&packed);
-        let (fp8, wd) = (Fp8Linear::new(&packed).unwrap(), up(&deq));
+        let packed = mxint8::quantize(&bits(&rand_bf16(&mut r, n * k, 0.03)), n, k);
+        let deq = mxint8::dequantize(&packed);
+        let (int8, wd) = (Int8Linear::new(&packed).unwrap(), up(&deq));
         let mut scratch = DevBuf::zeroed(n * k * 2).unwrap();
-        dequantize_into(&fp8, &mut scratch, &st).unwrap();
+        dequantize_into(&int8, &mut scratch, &st).unwrap();
         same_bits(&format!("k={k} n={n}: dequantize kernel"), &dl_raw::<u16>(&scratch, n * k, &st), &deq);
         for m in [1usize, 3, 8, 16, 17, 64, 65, 130] {
             let xd = up_bf16(&rand_bf16(&mut r, m * k, 2.0));
@@ -317,13 +317,13 @@ fn mxfp8_linear_equals_the_bf16_linear_on_the_dequantized_weights() {
             ] {
                 let sz = if out == LinOut::Bf16 { 2 } else { 4 };
                 let mut y8 = DevBuf::zeroed(m * n * sz).unwrap();
-                linear_fp8(&xd, k, &fp8, &mut y8, n, m, out, &st).unwrap();
+                linear_i8(&xd, k, &int8, &mut y8, n, m, out, &st).unwrap();
                 let got = dl_raw::<u8>(&y8, m * n * sz, &st);
                 for kern in [LinKernel::Auto, LinKernel::NarrowThin, LinKernel::Wide] {
                     let mut yb = DevBuf::zeroed(m * n * sz).unwrap();
                     linear_with(&xd, k, &wd, &mut yb, n, m, k, n, out, kern, &st).unwrap();
                     same_bits(
-                        &format!("{out:?} m={m} k={k} n={n}: fp8 narrow == bf16 {kern:?}"),
+                        &format!("{out:?} m={m} k={k} n={n}: int8 narrow == bf16 {kern:?}"),
                         &got,
                         &dl_raw::<u8>(&yb, m * n * sz, &st),
                     );
@@ -343,9 +343,9 @@ fn dequant_cache_serves_prefill_rows_and_refills_between_weights() {
     let mut r = Rng(62);
     let (k, n) = (4608usize, 150usize);
     let mk = |r: &mut Rng| {
-        let p = mxfp8::quantize(&bits(&rand_bf16(r, n * k, 0.03)), n, k);
-        let host = mxfp8::dequantize(&p);
-        (Weight::Fp8(Fp8Linear::new(&p).unwrap()), up(&host), host)
+        let p = mxint8::quantize(&bits(&rand_bf16(r, n * k, 0.03)), n, k);
+        let host = mxint8::dequantize(&p);
+        (Weight::Int8(Int8Linear::new(&p).unwrap()), up(&host), host)
     };
     let ((wa, da, _), (wb, db, host_b)) = (mk(&mut r), mk(&mut r));
     let wbf = Weight::Bf16(up(&host_b));
@@ -1543,11 +1543,11 @@ fn bench_narrow_kernels() {
     }
 }
 
-/// [`bench_narrow_kernels`] with MXFP8 weights, rows 1 / 4 / 8: the FP8 narrow kernel against the bf16 thin kernel on the same weights (the dequantized
-/// ones), microseconds and GB/s of weight bytes each kernel reads (an FP8 weight is half the bytes plus 3% of scales).
+/// [`bench_narrow_kernels`] with MXINT8 weights, rows 1 / 4 / 8: the int8 narrow kernel against the bf16 thin kernel on the same weights (the dequantized
+/// ones), microseconds and GB/s of weight bytes each kernel reads (an int8 weight is half the bytes plus 3% of scales).
 #[test]
 #[ignore]
-fn bench_narrow_fp8_kernels() {
+fn bench_narrow_i8_kernels() {
     gpu!();
     let st = Stream::new().unwrap();
     let mut r = Rng(8);
@@ -1559,11 +1559,11 @@ fn bench_narrow_fp8_kernels() {
         ("w_o 4608x1536", 4608, 1536),
         ("q 1536x4608", 1536, 4608),
     ] {
-        let packed = mxfp8::quantize(&bits(&rand_bf16(&mut r, n * k, 0.02)), n, k);
+        let packed = mxint8::quantize(&bits(&rand_bf16(&mut r, n * k, 0.02)), n, k);
         let (bf_bytes, q_bytes) = (n * k * 2, n * k + n * k / 32);
         let copies = (400usize << 20).div_ceil(bf_bytes).max(2);
-        let bfs: Vec<DevBuf> = (0..copies).map(|_| up(&mxfp8::dequantize(&packed))).collect();
-        let qs: Vec<Fp8Linear> = (0..copies).map(|_| Fp8Linear::new(&packed).unwrap()).collect();
+        let bfs: Vec<DevBuf> = (0..copies).map(|_| up(&mxint8::dequantize(&packed))).collect();
+        let qs: Vec<Int8Linear> = (0..copies).map(|_| Int8Linear::new(&packed).unwrap()).collect();
         st.sync().unwrap();
         for m in [1usize, 4, 8] {
             let x = up_bf16(&rand_bf16(&mut r, m * k, 1.0));
@@ -1577,7 +1577,7 @@ fn bench_narrow_fp8_kernels() {
                     best_bf = best_bf.min(t.ms(0, 1).unwrap() as f64 * 1000.0);
                 }
                 t.record(0, &st).unwrap();
-                linear_fp8(&x, k, &qs[it % copies], &mut out, n, m, LinOut::F32, &st).unwrap();
+                linear_i8(&x, k, &qs[it % copies], &mut out, n, m, LinOut::F32, &st).unwrap();
                 t.record(1, &st).unwrap();
                 st.sync().unwrap();
                 if it > 0 {
@@ -1585,7 +1585,7 @@ fn bench_narrow_fp8_kernels() {
                 }
             }
             println!(
-                "narrow {name:20} m={m}: bf16 {best_bf:7.1} us {:5.0} GB/s | fp8 {best_q:7.1} us {:5.0} GB/s | x{:.2}",
+                "narrow {name:20} m={m}: bf16 {best_bf:7.1} us {:5.0} GB/s | int8 {best_q:7.1} us {:5.0} GB/s | x{:.2}",
                 bf_bytes as f64 / best_bf / 1e3,
                 q_bytes as f64 / best_q / 1e3,
                 best_bf / best_q

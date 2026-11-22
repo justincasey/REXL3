@@ -25,7 +25,7 @@ use common::{read_npy, Rng};
 use gb_cuda::attention::BlockTable;
 use gb_cuda::inkling2::dspark::*;
 use gb_cuda::inkling2::linear::Weight;
-use gb_cuda::inkling2::mxfp8;
+use gb_cuda::inkling2::mxint8;
 use gb_cuda::inkling2::{HIDDEN as H, VOCAB_PADDED, VOCAB_VALID};
 use gb_cuda::nccl::{sum_slots_f32, SumOperand};
 use gb_cuda::{device_available, CudaError, DevBuf, Stream};
@@ -238,9 +238,9 @@ fn tp_with<R: Send>(
                         }
                         _ => host,
                     };
-                    let fp8 = DraftFp8 { attn: mode == Wmode::Fp8, mlp: mode == Wmode::Fp8 };
-                    let w = DraftWeights::upload(&host, &unembed, fp8, &st).unwrap();
-                    if mode != Wmode::Fp8 {
+                    let int8 = DraftInt8 { attn: mode == Wmode::Int8, mlp: mode == Wmode::Int8 };
+                    let w = DraftWeights::upload(&host, &unembed, int8, &st).unwrap();
+                    if mode != Wmode::Int8 {
                         assert_eq!(w.bytes(), weight_bytes(&host), "rank {rank}: the weights' device bytes");
                     }
                     drop(host);
@@ -694,19 +694,19 @@ fn rows_invariant(plane: PlaneFmt) {
     eprintln!("{plane:?}: drafts of lengths {lens:?}: {:?}", got[0].0[0].0);
 }
 
-/// The weights the drafter's block projections are uploaded as: bf16; rounded through MXFP8 on the host and uploaded as bf16; MXFP8 on the device.
+/// The weights the drafter's block projections are uploaded as: bf16; rounded through MXINT8 on the host and uploaded as bf16; MXINT8 on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wmode {
     Bf16,
     Rounded,
-    Fp8,
+    Int8,
 }
 
 static WMODE: Mutex<Wmode> = Mutex::new(Wmode::Bf16);
 
-/// `v` (`[len / k][k]` bf16 bits) through MXFP8 and back.
+/// `v` (`[len / k][k]` bf16 bits) through MXINT8 and back.
 fn rounded(v: &[u16], k: usize) -> Vec<u16> {
-    mxfp8::dequantize(&mxfp8::quantize(v, v.len() / k, k))
+    mxint8::dequantize(&mxint8::quantize(v, v.len() / k, k))
 }
 
 /// The drafts and traces of four requests at four lengths with the block projections in `mode`, per rank.
@@ -728,17 +728,17 @@ fn drafts_with(mode: Wmode) -> Vec<(Vec<[u32; DRAFTS]>, Vec<Trace>)> {
     got
 }
 
-/// The drafter with MXFP8 block projections is the bf16 drafter on the dequantized weights, bit for bit (drafts and every traced intermediate, on every
+/// The drafter with MXINT8 block projections is the bf16 drafter on the dequantized weights, bit for bit (drafts and every traced intermediate, on every
 /// rank), and rounding the weights does change the drafter (so the equality is not vacuous).
 #[test]
-fn the_mxfp8_drafter_is_the_bf16_drafter_on_the_dequantized_weights() {
+fn the_mxint8_drafter_is_the_bf16_drafter_on_the_dequantized_weights() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     if pack().is_none() {
         return;
     }
-    let (plain, round, fp8) = (drafts_with(Wmode::Bf16), drafts_with(Wmode::Rounded), drafts_with(Wmode::Fp8));
+    let (plain, round, int8) = (drafts_with(Wmode::Bf16), drafts_with(Wmode::Rounded), drafts_with(Wmode::Int8));
     for rank in 0..4 {
-        same(&format!("rank {rank}: MXFP8 == rounded bf16"), &round[rank], &fp8[rank]);
+        same(&format!("rank {rank}: MXINT8 == rounded bf16"), &round[rank], &int8[rank]);
     }
     assert!(plain[0].1.iter().zip(&round[0].1).any(|(a, b)| a.hd != b.hd), "rounding the weights moved no bit of the drafter");
 }

@@ -339,7 +339,7 @@ struct Bufs {
     vb: DevBuf,
     ao: DevBuf,
     rec_pf: DevBuf,
-    /// Dequantized copies of the MXFP8 attention weights for the prefill's wide kernels (empty when those groups are served in bf16).
+    /// Dequantized copies of the MXINT8 attention weights for the prefill's wide kernels (empty when those groups are served in bf16).
     dq: DequantCache,
     part: DevBuf,
     aconv: DevBuf,

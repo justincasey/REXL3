@@ -325,7 +325,7 @@ __global__ void lab_spin_kernel(long long cycles) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// MXINT8 weights (Segment B1; layout and quantizer: src/inkling2/mxfp8.rs). A weight is an int8 code (two's complement, -127..127) times a power-of-two
+// MXINT8 weights (Segment B1; layout and quantizer: src/inkling2/mxint8.rs). A weight is an int8 code (two's complement, -127..127) times a power-of-two
 // scale (one scale byte, E8M0, for each 32 k of a row: 2^(e - 127), e in 27..134). The kernels turn the codes back into bf16 EXACTLY (a code has at most
 // 7 significant bits, the scaled value is inside bf16's normal range) and run the bf16 kernels' m16n8k16 chains on them in the same order, so every
 // output is the bf16 kernels' output on the dequantized weights, at every row count: only the bytes read from DRAM change.
@@ -359,10 +359,10 @@ __device__ __forceinline__ uint4 dq8(const uint2 q, u32 mult) {
     return make_uint4(a.x, a.y, b.x, b.y);
 }
 
-// The narrow kernel with FP8 weights: the same block / warp / chunk structure; a lane's 16-byte load now holds its 8 k of TWO chunks (a pair) and a
+// The narrow kernel with int8 weights: the same block / warp / chunk structure; a lane's 16-byte load now holds its 8 k of TWO chunks (a pair) and a
 // 2-byte load their scales, a chunk's B fragment is dequantized in registers right before its mma.
 template <int NT>
-__global__ void __launch_bounds__(256) lin_narrow_fp8_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const uint8_t* __restrict__ wq,
+__global__ void __launch_bounds__(256) lin_narrow_i8_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const uint8_t* __restrict__ wq,
                                                              const uint8_t* __restrict__ ws, int k, int seg, Epi e) {
     gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
     gbp_pdl::pdl_trigger();
@@ -426,7 +426,7 @@ __global__ void __launch_bounds__(256) lin_narrow_fp8_kernel(const __nv_bfloat16
 }
 
 // out [n][k] bf16 = the dequantized weights: one thread a (row, pair, lane t), the 16 codes it owns to its 8 k of each of the pair's two chunks.
-__global__ void __launch_bounds__(256) dequant_fp8_kernel(const uint8_t* __restrict__ wq, const uint8_t* __restrict__ ws, __nv_bfloat16* __restrict__ out,
+__global__ void __launch_bounds__(256) dequant_i8_kernel(const uint8_t* __restrict__ wq, const uint8_t* __restrict__ ws, __nv_bfloat16* __restrict__ out,
                                                           int n, int k) {
     const size_t pairs = (size_t)k / 64;
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -455,10 +455,10 @@ GB_EXPORT int gb_inkling2_lin_segments(int k) {
 }
 
 template <int NT>
-static void launch_narrow_fp8(const void* x, int ldx, const void* wq, const void* ws, int k, int seg, int S, int m, int n, const Epi& e,
+static void launch_narrow_i8(const void* x, int ldx, const void* wq, const void* ws, int k, int seg, int S, int m, int n, const Epi& e,
                               cudaStream_t st) {
     const dim3 grid((unsigned)((n + NT * 8 - 1) / (NT * 8)), (unsigned)((m + 15) / 16));
-    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), lin_narrow_fp8_kernel<NT>, grid, dim3(32 * S), 0, st, static_cast<const __nv_bfloat16*>(x), ldx,
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), lin_narrow_i8_kernel<NT>, grid, dim3(32 * S), 0, st, static_cast<const __nv_bfloat16*>(x), ldx,
                         static_cast<const uint8_t*>(wq), static_cast<const uint8_t*>(ws), k, seg, e);
 }
 
@@ -503,10 +503,10 @@ GB_EXPORT int gb_inkling2_lin(const void* x, int ldx, const void* w, void* y, in
     return GB_CHECK_LAUNCH();
 }
 
-// y = x @ w^T with MXFP8 weights (Segment B1): wq [n][k] e4m3 codes in the pair-interleaved layout and ws [n][k / 32] scale bytes of
-// src/inkling2/mxfp8.rs, narrow kernel for any m (a prefill chunk's rows use gb_inkling2_dequant_fp8 and the wide kernels). Needs k % 64 == 0 and the
+// y = x @ w^T with MXINT8 weights (Segment B1): wq [n][k] int8 codes in the pair-interleaved layout and ws [n][k / 32] scale bytes of
+// src/inkling2/mxint8.rs, narrow kernel for any m (a prefill chunk's rows use gb_inkling2_dequant_i8 and the wide kernels). Needs k % 64 == 0 and the
 // segment (k / S) % 64 == 0; wq 16-byte aligned, ws 2-byte aligned. Every output equals gb_inkling2_lin's on the dequantized bf16 weights, at every m.
-GB_EXPORT int gb_inkling2_lin_fp8(const void* x, int ldx, const void* wq, const void* ws, void* y, int ldy, int m, int k, int n, int mode,
+GB_EXPORT int gb_inkling2_lin_i8(const void* x, int ldx, const void* wq, const void* ws, void* y, int ldy, int m, int k, int n, int mode,
                                   float cap, int col_base, int valid, void* stream) {
     const int S = gb_inkling2_lin_segments(k);
     if (m < 0 || n <= 0 || S == 0 || k % 64 || (k / S) % 64 || ldx < k || ldx % 8 || ldy < n || mode < 0 || mode > 3 ||
@@ -515,17 +515,17 @@ GB_EXPORT int gb_inkling2_lin_fp8(const void* x, int ldx, const void* wq, const 
     if (m == 0) return 0;
     const Epi e{y, ldy, m, n, mode, cap, col_base, valid};
     cudaStream_t st = gb_stream(stream);
-    launch_narrow_fp8<NT_THIN>(x, ldx, wq, ws, k, k / S, S, m, n, e, st);
+    launch_narrow_i8<NT_THIN>(x, ldx, wq, ws, k, k / S, S, m, n, e, st);
     return GB_CHECK_LAUNCH();
 }
 
-// out [n][k] bf16 row-major = the dequantized weights (the values gb_inkling2_lin_fp8 reads): the prefill's wide kernels read these. k % 64 == 0; out
+// out [n][k] bf16 row-major = the dequantized weights (the values gb_inkling2_lin_i8 reads): the prefill's wide kernels read these. k % 64 == 0; out
 // and wq 16-byte aligned.
-GB_EXPORT int gb_inkling2_dequant_fp8(const void* wq, const void* ws, void* out, int n, int k, void* stream) {
+GB_EXPORT int gb_inkling2_dequant_i8(const void* wq, const void* ws, void* out, int n, int k, void* stream) {
     if (n <= 0 || k <= 0 || k % 64 || !wq || !ws || !out || ((uintptr_t)wq & 15) || ((uintptr_t)out & 15) || ((uintptr_t)ws & 1))
         return (int)cudaErrorInvalidValue;
     const size_t threads = (size_t)n * (k / 64) * 4;
-    dequant_fp8_kernel<<<(unsigned)((threads + 255) / 256), 256, 0, gb_stream(stream)>>>(
+    dequant_i8_kernel<<<(unsigned)((threads + 255) / 256), 256, 0, gb_stream(stream)>>>(
         static_cast<const uint8_t*>(wq), static_cast<const uint8_t*>(ws), static_cast<__nv_bfloat16*>(out), n, k);
     return GB_CHECK_LAUNCH();
 }

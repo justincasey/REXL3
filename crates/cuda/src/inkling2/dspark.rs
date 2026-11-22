@@ -67,8 +67,8 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use super::linear::{linear, Fp8Linear, LinOut, Weight};
-use super::mxfp8;
+use super::linear::{linear, Int8Linear, LinOut, Weight};
+use super::mxint8;
 use super::vocab::{self, Shard};
 use super::{check, HIDDEN as H, VOCAB_PADDED, VOCAB_VALID};
 use crate::attention::BlockTable;
@@ -416,10 +416,10 @@ struct DevLayer {
     w_d: Weight,
 }
 
-/// Which of the drafter's block projections are served in MXFP8 (`attn`: q, k, v and the output projection; `mlp`: gate, up and down), quantized at upload.
+/// Which of the drafter's block projections are served in MXINT8 (`attn`: q, k, v and the output projection; `mlp`: gate, up and down), quantized at upload.
 /// The context K/V projections run over a whole prefill chunk and stay bf16.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DraftFp8 {
+pub struct DraftInt8 {
     pub attn: bool,
     pub mlp: bool,
 }
@@ -452,7 +452,7 @@ fn cat(parts: &[&[u16]]) -> Vec<u16> {
 impl DraftWeights {
     /// Uploads `host` and folds the Markov head into `unembed` (the rank's shard of `model.llm.unembed.weight`, bf16
     /// `[shard.n][4608]`, the target's own buffer) in f64 on the device. Synchronises `st`.
-    pub fn upload(host: &HostDrafter, unembed: &DevBuf, fp8: DraftFp8, st: &Stream) -> Result<Self, DraftError> {
+    pub fn upload(host: &HostDrafter, unembed: &DevBuf, int8: DraftInt8, st: &Stream) -> Result<Self, DraftError> {
         host.check()?;
         let geo = host.geo;
         let shard = geo.shard();
@@ -465,12 +465,12 @@ impl DraftWeights {
             ));
         }
         let up = |v: &[u16]| DevBuf::from_slice(v);
-        // a block projection `[rows][k]` (a TP slice's contiguous rows or columns), MXFP8 or bf16
+        // a block projection `[rows][k]` (a TP slice's contiguous rows or columns), MXINT8 or bf16
         let wt = |v: &[u16], k: usize, on: bool| -> Result<Weight, DraftError> {
             if !on {
                 return Ok(Weight::Bf16(up(v)?));
             }
-            Ok(Weight::Fp8(Fp8Linear::new(&mxfp8::quantize(v, v.len() / k, k))?))
+            Ok(Weight::Int8(Int8Linear::new(&mxint8::quantize(v, v.len() / k, k))?))
         };
         let nq_cols = host.layers[0].o_proj.len() / H;
         let mut layers = Vec::with_capacity(LAYERS);
@@ -481,11 +481,11 @@ impl DraftWeights {
                 q_norm: up(&l.q_norm)?,
                 k_norm: up(&l.k_norm)?,
                 k_norm_ctx: up(&l.k_norm_ctx)?,
-                w_qkv: wt(&cat(&[&l.q_proj, &l.k_proj, &l.v_proj]), H, fp8.attn)?,
+                w_qkv: wt(&cat(&[&l.q_proj, &l.k_proj, &l.v_proj]), H, int8.attn)?,
                 w_kvctx: up(&cat(&[&l.k_proj_ctx, &l.v_proj_ctx]))?,
-                w_o: wt(&l.o_proj, nq_cols, fp8.attn)?,
-                w_gu: wt(&cat(&[&l.gate_proj, &l.up_proj]), H, fp8.mlp)?,
-                w_d: wt(&l.down_proj, l.down_proj.len() / H, fp8.mlp)?,
+                w_o: wt(&l.o_proj, nq_cols, int8.attn)?,
+                w_gu: wt(&cat(&[&l.gate_proj, &l.up_proj]), H, int8.mlp)?,
+                w_d: wt(&l.down_proj, l.down_proj.len() / H, int8.mlp)?,
             });
         }
         let mix: Vec<&[u16]> =
@@ -768,7 +768,7 @@ pub struct TargetTables<'a> {
     pub embed: &'a DevBuf,
     /// `model.llm.embed_norm.weight` bf16 `[4608]`
     pub embed_norm: &'a DevBuf,
-    /// the rank's rows of `model.llm.unembed.weight`, `[shard.n][4608]`, bf16 or MXFP8 (the values the weights were folded with)
+    /// the rank's rows of `model.llm.unembed.weight`, `[shard.n][4608]`, bf16 or MXINT8 (the values the weights were folded with)
     pub unembed: &'a Weight,
 }
 
