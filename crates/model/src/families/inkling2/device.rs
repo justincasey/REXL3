@@ -137,7 +137,7 @@ impl Reader<'_> {
     fn qbytes(&self, t: &Tensor, part: &str) -> Result<Vec<u8>, ModelError> {
         let mut b = self.bytes(t)?;
         if fake_mxfp8(part) {
-            mxfp8::roundtrip_bytes_with(&mut b, *t.local_shape().last().expect("a weight with a shape"), fake_elem());
+            mxfp8::roundtrip_bytes(&mut b, *t.local_shape().last().expect("a weight with a shape"));
         }
         Ok(b)
     }
@@ -152,7 +152,7 @@ impl Reader<'_> {
             return Ok(Weight::Fp8(f));
         }
         if fake_mxfp8(part) {
-            mxfp8::roundtrip_bytes_with(bytes, k, fake_elem());
+            mxfp8::roundtrip_bytes(bytes, k);
         }
         *total += bytes.len() as u64;
         Ok(Weight::Bf16(DevBuf::from_slice(bytes)?))
@@ -205,14 +205,6 @@ pub fn fuse_kv() -> bool {
 /// `attn_o`: the output projection; `unembed`: the rank's vocabulary shard; `drafter_attn` / `drafter_mlp`: the drafter's projections.
 fn fake_mxfp8(part: &str) -> bool {
     std::env::var("REXL3_INKLING2_FAKE_MXFP8").is_ok_and(|v| v.split(',').any(|p| p.trim() == part))
-}
-
-/// The 8-bit element the lab probe rounds through: `REXL3_INKLING2_FAKE_ELEM=int8` (default e4m3).
-fn fake_elem() -> mxfp8::Elem {
-    match std::env::var("REXL3_INKLING2_FAKE_ELEM").as_deref() {
-        Ok("int8") => mxfp8::Elem::Int8,
-        _ => mxfp8::Elem::E4m3,
-    }
 }
 
 /// Whether the weight group `part` is served in MXFP8 (`attn_qkv`, `attn_o`, `unembed`): `REXL3_INKLING2_FP8` names the groups, comma separated;
