@@ -17,6 +17,7 @@ use gb_cuda::inkling2::conv::ShortConv;
 use gb_cuda::inkling2::dspark::{self, DraftWeights, HostDrafter, HostLayer, HostMarkov};
 use gb_cuda::inkling2::mix::prescale_query;
 use gb_cuda::inkling2::moe::{dims as moe_dims, ownership};
+use gb_cuda::inkling2::mxfp8;
 use gb_cuda::inkling2::router::Router;
 use gb_cuda::moe::MoeExperts;
 use gb_cuda::DevBuf;
@@ -135,7 +136,7 @@ impl Reader<'_> {
     fn qbytes(&self, t: &Tensor, part: &str) -> Result<Vec<u8>, ModelError> {
         let mut b = self.bytes(t)?;
         if fake_mxfp8(part) {
-            mxfp8_roundtrip(&mut b, *t.local_shape().last().expect("a weight with a shape"));
+            mxfp8::roundtrip_bytes(&mut b, *t.local_shape().last().expect("a weight with a shape"));
         }
         Ok(b)
     }
@@ -144,6 +145,14 @@ impl Reader<'_> {
         let b = self.qbytes(t, part)?;
         *total += b.len() as u64;
         Ok(DevBuf::from_slice(&b)?)
+    }
+
+    /// Assembled bf16 rows of `k` uploaded, rounded through MXFP8 first when the probe asks for `part` (the bytes are counted by the caller).
+    fn probe_dev(&self, bytes: &mut [u8], k: usize, part: &str) -> Result<DevBuf, ModelError> {
+        if fake_mxfp8(part) {
+            mxfp8::roundtrip_bytes(bytes, k);
+        }
+        Ok(DevBuf::from_slice(bytes)?)
     }
 
     /// An f32 tensor pre-scaled as a residual query.
@@ -183,61 +192,13 @@ pub fn fuse_kv() -> bool {
     std::env::var("REXL3_INKLING2_FUSE_KV").map_or(true, |v| v != "0")
 }
 
-/// Lab probe, never a serving setting: `REXL3_INKLING2_FAKE_MXFP8=core,unembed` rounds those bf16 weights through MXFP8 (e4m3 values, one power-of-two
-/// scale for every 32 along K, nearest even, saturating at 448) and back to bf16 at load, so the unchanged bf16 kernels run on exactly the values an
-/// FP8 kernel would read: the fidelity cost of the format, measured before any FP8 kernel exists. `core`: the q, gate, k and v projections and the output
-/// projection of every layer (the r and sink rows, the router and the dynamic-conv taps stay bf16); `unembed`: the rank's vocabulary shard.
+/// Lab probe, never a serving setting: `REXL3_INKLING2_FAKE_MXFP8=attn_qkv,attn_o,unembed,drafter_attn,drafter_mlp` (any subset) rounds those bf16 weights
+/// through MXFP8 ([`mxfp8`]: e4m3 values, one power-of-two scale for every 32 along K) and back to bf16 at load, so the unchanged bf16 kernels run on
+/// exactly the values the FP8 kernels read (`mxfp8_linear_equals_the_bf16_linear_on_the_dequantized_weights`): the fidelity cost of the format.
+/// `attn_qkv`: each layer's whole fused `w_q` matrix (q, gate, r and sink rows, K and V of a local layer; a global layer's separate K and V stay bf16);
+/// `attn_o`: the output projection; `unembed`: the rank's vocabulary shard; `drafter_attn` / `drafter_mlp`: the drafter's projections.
 fn fake_mxfp8(part: &str) -> bool {
     std::env::var("REXL3_INKLING2_FAKE_MXFP8").is_ok_and(|v| v.split(',').any(|p| p.trim() == part))
-}
-
-/// `x` rounded to e4m3 (4 significant bits, exponent down to the subnormal step 2^-9), nearest even, saturating at +-448.
-fn e4m3_rtn(x: f32) -> f32 {
-    let a = x.abs();
-    if a == 0.0 || !a.is_finite() {
-        return x;
-    }
-    let e = (((a.to_bits() >> 23) & 0xFF) as i32 - 127).max(-6);
-    let step = f32::from_bits(((e - 3 + 127) as u32) << 23);
-    ((a / step).round_ties_even() * step).min(448.0).copysign(x)
-}
-
-/// Rounds bf16 weights `[rows, k]` (little-endian bytes, `k % 32 == 0`) through MXFP8 and back, in place: per row, per 32 consecutive k, one power-of-two
-/// scale and `e4m3_rtn(x / scale) * scale` for every element. The scale is the OCP MX rule `2^(floor(log2(amax)) - 8)` or twice that, whichever leaves the
-/// smaller squared error (the rule alone clips a block whose amax lands in 448..512 of its scale: up to 12.5% on that element; any scale is a valid MXFP8
-/// scale). The result is exactly representable in bf16.
-pub fn mxfp8_roundtrip(bytes: &mut [u8], k: usize) {
-    assert!(k % 32 == 0 && bytes.len() % (2 * k) == 0, "mxfp8_roundtrip: {} bytes of rows of {k}", bytes.len());
-    let rows = bytes.len() / (2 * k);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
-    let per = rows.div_ceil(threads).max(1);
-    std::thread::scope(|s| {
-        for chunk in bytes.chunks_mut(per * 2 * k) {
-            s.spawn(move || {
-                for blk in chunk.chunks_exact_mut(64) {
-                    let mut v = [0f32; 32];
-                    for (i, x) in v.iter_mut().enumerate() {
-                        *x = f32::from_bits((u16::from_le_bytes([blk[2 * i], blk[2 * i + 1]]) as u32) << 16);
-                    }
-                    let amax = v.iter().fold(0f32, |m, x| m.max(x.abs()));
-                    if amax == 0.0 || !amax.is_finite() {
-                        continue;
-                    }
-                    let se = ((amax.to_bits() >> 23) & 0xFF) as i32 - 127 - 8;
-                    let round = |scale: f32| {
-                        let q = v.map(|x| e4m3_rtn(x / scale) * scale);
-                        let err: f32 = v.iter().zip(&q).map(|(x, q)| (x - q) * (x - q)).sum();
-                        (err, q)
-                    };
-                    let (e0, q0) = round(f32::from_bits(((se + 127).clamp(1, 254) as u32) << 23));
-                    let (e1, q1) = round(f32::from_bits(((se + 128).clamp(1, 254) as u32) << 23));
-                    for (i, q) in (if e1 < e0 { q1 } else { q0 }).iter().enumerate() {
-                        blk[2 * i..2 * i + 2].copy_from_slice(&((q.to_bits() >> 16) as u16).to_le_bytes());
-                    }
-                }
-            });
-        }
-    });
 }
 
 fn u16s(b: &[u8]) -> Vec<u16> {
@@ -316,9 +277,8 @@ pub fn load(
         };
         let attn_query = if l == 0 { None } else { Some(rd.query(&w.attn_res.attn_queries[l - 1], h, &mut total)?) };
         let mut qside = Vec::new();
-        for (i, t) in [&a.wq, &a.gate, &a.wr, &a.sink].into_iter().enumerate() {
-            // the probe rounds q and gate; r (192 rows) and sink (12) stay bf16: tiny, and what the relative bias and the sink logit rest on
-            qside.extend(if i < 2 { rd.qbytes(t, "core")? } else { rd.bytes(t)? });
+        for t in [&a.wq, &a.gate, &a.wr, &a.sink] {
+            qside.extend(rd.bytes(t)?);
         }
         if qside.len() != QB_COLS * h * 2 {
             return Err(ModelError::Config(format!(
@@ -330,7 +290,7 @@ pub fn load(
         let (w_q, w_k, w_v, k_conv, v_conv, kv_cols) = match (&a.k_conv, &a.v_conv) {
             (KvConv::Static { weight: kw }, KvConv::Static { weight: vw }) if fuse_kv() => {
                 // the K and V rows follow the q-side rows after the zero rows that put K on a 16-byte boundary
-                let (kb, vb) = (rd.qbytes(&a.wk, "core")?, rd.qbytes(&a.wv, "core")?);
+                let (kb, vb) = (rd.bytes(&a.wk)?, rd.bytes(&a.wv)?);
                 total += (kb.len() + vb.len()) as u64;
                 qside.resize(QB_LD * h * 2, 0);
                 qside.extend(kb);
@@ -341,27 +301,27 @@ pub fn load(
                         qside.len()
                     )));
                 }
-                (DevBuf::from_slice(&qside)?, None, None, rd.dev(kw, &mut total)?, rd.dev(vw, &mut total)?, 256)
+                (rd.probe_dev(&mut qside, h, "attn_qkv")?, None, None, rd.dev(kw, &mut total)?, rd.dev(vw, &mut total)?, 256)
             }
             (KvConv::Static { weight: kw }, KvConv::Static { weight: vw }) => (
-                DevBuf::from_slice(&qside)?,
-                Some(rd.qdev(&a.wk, "core", &mut total)?),
-                Some(rd.qdev(&a.wv, "core", &mut total)?),
+                rd.probe_dev(&mut qside, h, "attn_qkv")?,
+                Some(rd.qdev(&a.wk, "attn_qkv", &mut total)?),
+                Some(rd.qdev(&a.wv, "attn_qkv", &mut total)?),
                 rd.dev(kw, &mut total)?,
                 rd.dev(vw, &mut total)?,
                 256,
             ),
             (KvConv::Dynamic { static_w: ks, weight_proj: kp }, KvConv::Dynamic { static_w: vs, weight_proj: vp }) => (
-                DevBuf::from_slice(&qside)?,
-                Some(rd.stacked(&[(&a.wk, Some("core")), (kp, None)], &mut total)?),
-                Some(rd.stacked(&[(&a.wv, Some("core")), (vp, None)], &mut total)?),
+                rd.probe_dev(&mut qside, h, "attn_qkv")?,
+                Some(rd.stacked(&[(&a.wk, None), (kp, None)], &mut total)?),
+                Some(rd.stacked(&[(&a.wv, None), (vp, None)], &mut total)?),
                 rd.dev(ks, &mut total)?,
                 rd.dev(vs, &mut total)?,
                 KB_LD,
             ),
             _ => return Err(ModelError::Config(format!("inkling2: layer {l}: the K and V convs are of different kinds"))),
         };
-        let w_o = rd.qdev(&a.wo, "core", &mut total)?;
+        let w_o = rd.qdev(&a.wo, "attn_o", &mut total)?;
         let q_scale = rd.dev(&a.q_scale, &mut total)?;
         let r_scale = rd.dev(&a.r_scale, &mut total)?;
         let rel_proj = rd.dev(&a.rel_proj, &mut total)?;
@@ -585,90 +545,4 @@ pub fn weight_bytes(cfg: &Inkling2Config, w: &Inkling2Weights) -> u64 {
     }
     let _ = cfg;
     t
-}
-
-#[cfg(test)]
-mod mxfp8_tests {
-    use super::*;
-
-    fn bf16_bytes(v: &[f32]) -> Vec<u8> {
-        v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect()
-    }
-
-    fn values(b: &[u8]) -> Vec<f32> {
-        b.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect()
-    }
-
-    fn lcg(seed: &mut u64) -> f32 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        // a sum of uniforms: roughly normal, weight-like
-        (0..4).map(|i| (((*seed >> (8 + 12 * i)) & 0xFFF) as f32 / 4096.0) - 0.5).sum::<f32>() * 0.05
-    }
-
-    #[test]
-    fn e4m3_values_are_the_format_s() {
-        assert_eq!(e4m3_rtn(1.0), 1.0);
-        assert_eq!(e4m3_rtn(448.0), 448.0);
-        assert_eq!(e4m3_rtn(1000.0), 448.0, "saturates");
-        assert_eq!(e4m3_rtn(-1000.0), -448.0);
-        assert_eq!(e4m3_rtn(1.0625), 1.0, "a tie rounds to even (1.0625 is halfway between 1.0 and 1.125)");
-        assert_eq!(e4m3_rtn(1.1875), 1.25, "a tie rounds to even (1.1875 is halfway between 1.125 and 1.25)");
-        assert_eq!(e4m3_rtn(2f32.powi(-9)), 2f32.powi(-9), "the smallest subnormal");
-        assert_eq!(e4m3_rtn(2f32.powi(-11)), 0.0, "below half the smallest subnormal");
-        assert!(e4m3_rtn(-0.0).is_sign_negative());
-    }
-
-    #[test]
-    fn roundtrip_is_idempotent_bounded_and_exact_in_bf16() {
-        let (rows, k) = (6, 128);
-        let mut seed = 7u64;
-        let mut v: Vec<f32> = (0..rows * k).map(|_| lcg(&mut seed)).collect();
-        v[5] = 0.0; // a zero among normals
-        v[k + 3] = -3.0 * v[k + 3]; // an outlier in a block
-        let orig = bf16_bytes(&v);
-        let mut q = orig.clone();
-        mxfp8_roundtrip(&mut q, k);
-        let (a, b) = (values(&orig), values(&q));
-        // a block's error is at most 1/8 of its largest element: half an e4m3 step is 16 scales in the top binade (2^-4 of amax at the least), twice that
-        // when the top element is clipped (448..512 of the scale) or the doubled scale is chosen; and the whole matrix's relative RMS error is bounded by
-        // the relative step 2^-3 (half of it, over sqrt(3) for a uniform error, in the best case)
-        let (mut se, mut sx) = (0f64, 0f64);
-        for blk in 0..rows * k / 32 {
-            let s = &a[blk * 32..blk * 32 + 32];
-            let amax = s.iter().fold(0f32, |m, x| m.max(x.abs()));
-            for i in 0..32 {
-                let err = (a[blk * 32 + i] - b[blk * 32 + i]).abs();
-                assert!(
-                    err <= amax / 8.0 * 1.0001,
-                    "block {blk} element {i}: {} -> {} (error {err}, amax {amax})",
-                    s[i],
-                    b[blk * 32 + i]
-                );
-                se += (err as f64) * (err as f64);
-                sx += (s[i] as f64) * (s[i] as f64);
-            }
-        }
-        assert!((se / sx).sqrt() < 0.04, "relative RMS error {}", (se / sx).sqrt());
-        let mut again = q.clone();
-        mxfp8_roundtrip(&mut again, k);
-        assert_eq!(again, q, "rounding twice changes nothing");
-        assert_eq!(b[5], 0.0);
-        // the values of a block are e4m3 values times one power of two: at most 4 significant bits
-        for x in &b {
-            assert_eq!(x.to_bits() & 0x0000_FFFF, 0, "representable in bf16");
-            let m = (x.to_bits() & 0x007F_FFFF) >> 16; // the 7 bf16 mantissa bits: an e4m3 value has only the top 3 set
-            assert_eq!(m & 0b1111, 0, "{x}: more than 3 mantissa bits");
-        }
-    }
-
-    #[test]
-    fn a_zero_block_and_a_saturating_block_survive() {
-        let mut v = vec![0f32; 64];
-        v[32] = 1.0e30; // a block whose amax scales to 2^8..: the outlier maps onto 448 after scaling and stays within a step
-        let mut q = bf16_bytes(&v);
-        mxfp8_roundtrip(&mut q, 64);
-        let b = values(&q);
-        assert!(b[..32].iter().all(|x| *x == 0.0));
-        assert!(((b[32] / 1.0e30) - 1.0).abs() < 0.07);
-    }
 }

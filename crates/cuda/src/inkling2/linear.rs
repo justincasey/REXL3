@@ -33,6 +33,23 @@ mod ffi {
             wide: i32,
             stream: *mut c_void,
         ) -> i32;
+        pub fn gb_inkling2_lin_fp8(
+            x: *const c_void,
+            ldx: i32,
+            wq: *const c_void,
+            ws: *const c_void,
+            y: *mut c_void,
+            ldy: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            mode: i32,
+            cap: f32,
+            col_base: i32,
+            valid: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_inkling2_dequant_fp8(wq: *const c_void, ws: *const c_void, out: *mut c_void, n: i32, k: i32, stream: *mut c_void) -> i32;
     }
 }
 
@@ -200,6 +217,92 @@ impl Bf16Linear {
     pub fn forward(&self, x: &DevBuf, y: &mut DevBuf, m: usize, out: LinOut, st: &Stream) -> Result<(), CudaError> {
         linear(x, self.k, &self.w, y, self.n, m, self.k, self.n, out, st)
     }
+}
+
+/// An MXFP8 linear's weight on the device ([`super::mxfp8`]: e4m3 codes in the pair-interleaved layout, one scale byte per 32 `k`): `n * k` bytes of codes
+/// and `n * k / 32` of scales, half the bf16 weight's bytes plus 3%.
+pub struct Fp8Linear {
+    pub q: DevBuf,
+    pub s: DevBuf,
+    pub n: usize,
+    pub k: usize,
+}
+
+impl Fp8Linear {
+    /// Uploads quantized weights; `k % 64 == 0` and its K segments a multiple of 64 (the narrow FP8 kernel's pairs).
+    pub fn new(p: &super::mxfp8::Packed) -> Result<Self, CudaError> {
+        let seg = segments(p.k);
+        if seg == 0 || p.k % 64 != 0 || (p.k / seg) % 64 != 0 || p.q.len() != p.n * p.k || p.s.len() != p.n * p.k / 32 {
+            return Err(INVALID);
+        }
+        Ok(Self { q: DevBuf::from_slice(&p.q)?, s: DevBuf::from_slice(&p.s)?, n: p.n, k: p.k })
+    }
+
+    /// Device bytes of the codes and the scales.
+    pub fn bytes(&self) -> usize {
+        self.n * self.k + self.n * self.k / 32
+    }
+}
+
+/// `y = x @ w^T` with MXFP8 weights: the narrow kernel at any row count; every output is [`linear`]'s on the dequantized weights (the bf16 bits
+/// [`super::mxfp8::dequantize`] gives), at every row count. Asynchronous on `st`. For a prefill chunk, [`dequantize_into`] and [`linear`] are faster.
+pub fn linear_fp8(
+    x: &DevBuf,
+    ldx: usize,
+    w: &Fp8Linear,
+    y: &mut DevBuf,
+    ldy: usize,
+    m: usize,
+    out: LinOut,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if m == 0 {
+        return Ok(());
+    }
+    let (n, k) = (w.n, w.k);
+    if ldx < k
+        || ldx % 8 != 0
+        || ldy < n
+        || x.bytes() < ((m - 1) * ldx + k) * 2
+        || w.q.bytes() < n * k
+        || w.s.bytes() < n * k / 32
+        || y.bytes() < ((m - 1) * ldy + n) * out.bytes()
+        || m > i32::MAX as usize / ldx.max(ldy)
+    {
+        return Err(INVALID);
+    }
+    let (mode, cap, col_base, valid) = match out {
+        LinOut::Bf16 => (0, 0.0, 0, 0),
+        LinOut::F32 => (1, 0.0, 0, 0),
+        LinOut::F32OfBf16 => (2, 0.0, 0, 0),
+        LinOut::F32Softcap { cap, col_base, valid } => (3, cap, col_base as i32, valid as i32),
+    };
+    unsafe {
+        check(ffi::gb_inkling2_lin_fp8(
+            x.ptr(),
+            ldx as i32,
+            w.q.ptr(),
+            w.s.ptr(),
+            y.ptr(),
+            ldy as i32,
+            m as i32,
+            k as i32,
+            n as i32,
+            mode,
+            cap,
+            col_base,
+            valid,
+            st.raw(),
+        ))
+    }
+}
+
+/// Writes the dequantized weights `[n, k]` bf16 row-major into `out` (at least `n * k * 2` bytes): the exact values [`linear_fp8`] reads.
+pub fn dequantize_into(w: &Fp8Linear, out: &mut DevBuf, st: &Stream) -> Result<(), CudaError> {
+    if out.bytes() < w.n * w.k * 2 {
+        return Err(INVALID);
+    }
+    unsafe { check(ffi::gb_inkling2_dequant_fp8(w.q.ptr(), w.s.ptr(), out.ptr(), w.n as i32, w.k as i32, st.raw())) }
 }
 
 /// LAB: a kernel that spins `cycles` SM clocks (stands in for a collective in timing tests).
