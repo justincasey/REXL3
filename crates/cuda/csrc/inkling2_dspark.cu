@@ -124,6 +124,8 @@ __global__ void __launch_bounds__(NT_ROW) mix_norm_kernel(const bf16* __restrict
                                                           const float* __restrict__ alpha, const bf16* __restrict__ norms, int mix0,
                                                           bf16* __restrict__ out, long long ld_out, long long mix_stride,
                                                           const int* __restrict__ dst_rows) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed (every path, early exits included)
+    gbp_pdl::pdl_trigger();
     __shared__ double sh[NT_ROW / 32 + 1];
     const int i = blockIdx.x, mix = mix0 + blockIdx.y;
     const long long src = src_rows ? src_rows[i] : i;
@@ -150,6 +152,8 @@ __global__ void __launch_bounds__(NT_ROW) mix_norm_kernel(const bf16* __restrict
 __global__ void __launch_bounds__(NT_ROW) block_input_kernel(const bf16* __restrict__ embed, const bf16* __restrict__ embed_norm,
                                                              const bf16* __restrict__ mask, const int* __restrict__ drafts,
                                                              const bf16* __restrict__ w0, bf16* __restrict__ h, bf16* __restrict__ x) {
+    gbp_pdl::pdl_wait();     // PDL: as in mix_norm_kernel
+    gbp_pdl::pdl_trigger();
     __shared__ double sh[NT_ROW / 32 + 1];
     const int row = blockIdx.x, b = row / BLK, r = row % BLK;
     bf16* hr = h + (size_t)row * H;
@@ -172,6 +176,8 @@ __global__ void __launch_bounds__(NT_ROW) block_input_kernel(const bf16* __restr
 // h' = bf16(h + sum) (one fp32 add), written back; x = rmsnorm_w(h', w).
 __global__ void __launch_bounds__(NT_ROW) add_norm_kernel(bf16* __restrict__ h, const float* __restrict__ sum, const bf16* __restrict__ w,
                                                           bf16* __restrict__ x) {
+    gbp_pdl::pdl_wait();     // PDL: as in mix_norm_kernel
+    gbp_pdl::pdl_trigger();
     __shared__ double sh[NT_ROW / 32 + 1];
     const size_t row = blockIdx.x;
     double m[PER];
@@ -213,6 +219,8 @@ __device__ bf16 head_norm_rope(float x, float w, int pos, double* sh, float* xs)
 __global__ void __launch_bounds__(D) block_prep_kernel(const bf16* __restrict__ qkv, int ldq, int nq, int nkv, const int* __restrict__ req_p,
                                                        const bf16* __restrict__ q_norm, const bf16* __restrict__ k_norm,
                                                        bf16* __restrict__ q_hat, bf16* __restrict__ kv) {
+    gbp_pdl::pdl_wait();     // PDL: as in mix_norm_kernel
+    gbp_pdl::pdl_trigger();
     __shared__ double sh[D / 32 + 1];
     __shared__ float xs[D];
     const int row = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
@@ -252,6 +260,8 @@ __global__ void __launch_bounds__(D) ctx_kv_kernel(const bf16* __restrict__ kvr,
                                                    const int* __restrict__ row_pos, const bf16* __restrict__ k_norm, int local,
                                                    bf16* __restrict__ dst, int ring_rows, const int* __restrict__ table, int max_blocks,
                                                    int plane8) {
+    gbp_pdl::pdl_wait();     // PDL: as in mix_norm_kernel
+    gbp_pdl::pdl_trigger();
     __shared__ double sh[D / 32 + 1];
     __shared__ float xs[D];
     __shared__ float mx[D / 32];
@@ -312,6 +322,8 @@ constexpr int ATT_SMEM = (QV * D + QV * TILE + 3 * QV) * 4 + TILE * 8 + TILE * 8
 
 // grid (max_parts, nkv, B), 256 threads. Partial `part` < groups: ctx tiles t0 + 16 part ..; part == groups: the block's 8 keys.
 __global__ void __launch_bounds__(ATT_THREADS) attn_part_kernel(AttnArgs a) {
+    gbp_pdl::pdl_wait();     // PDL: as in mix_norm_kernel
+    gbp_pdl::pdl_trigger();
     extern __shared__ __align__(16) unsigned char smem[];
     float* qs = reinterpret_cast<float*>(smem);   // [48][128]
     float* S = qs + QV * D;                        // [48][256]
@@ -452,6 +464,8 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_part_kernel(AttnArgs a) {
 
 // grid (B*8, nq), 128 threads: merge the partials of (row, head) in order.
 __global__ void __launch_bounds__(D) attn_merge_kernel(AttnArgs a) {
+    gbp_pdl::pdl_wait();     // PDL: as in mix_norm_kernel
+    gbp_pdl::pdl_trigger();
     const int row = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
     const int b = row / BLK, r = row % BLK;
     const int nq = GQA * a.nkv;
@@ -475,6 +489,8 @@ __global__ void __launch_bounds__(D) attn_merge_kernel(AttnArgs a) {
 
 // gu [rows][2n] (gate n | up n) -> a [rows][n].
 __global__ void silu_mul_kernel(const bf16* __restrict__ gu, int n, bf16* __restrict__ out) {
+    gbp_pdl::pdl_wait();     // PDL: as in mix_norm_kernel
+    gbp_pdl::pdl_trigger();
     const int row = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n) return;
     const double g = (double)bf(gu[(size_t)row * 2 * n + c]), u = (double)bf(gu[(size_t)row * 2 * n + n + c]);
@@ -486,6 +502,8 @@ __global__ void silu_mul_kernel(const bf16* __restrict__ gu, int n, bf16* __rest
 // out [(b*7 + i)][2H] = [hd row b*8 + 1 + i | f_rnn of the request's slot].
 __global__ void markov_concat_kernel(const bf16* __restrict__ hd, const bf16* __restrict__ frnn, const int* __restrict__ req_slot,
                                      bf16* __restrict__ out) {
+    gbp_pdl::pdl_wait();     // PDL: as in mix_norm_kernel
+    gbp_pdl::pdl_trigger();
     const int row = blockIdx.x, b = row / (BLK - 1), i = row % (BLK - 1);
     const uint4* s0 = reinterpret_cast<const uint4*>(hd + (size_t)(b * BLK + 1 + i) * H);
     const uint4* s1 = reinterpret_cast<const uint4*>(frnn + (size_t)req_slot[b] * H);
@@ -677,9 +695,9 @@ GB_EXPORT int gb_i2d_mix_norm(const void* taps, long long ld_tap, const int* src
                               int mix0, int nmix, void* out, long long ld_out, long long mix_stride, const int* dst_rows, void* stream) {
     if (rows < 0 || mix0 < 0 || nmix < 1 || mix0 + nmix > MIXES || !taps || !alpha || !norms || !out || ld_tap < TAPS * H) I2D_BAD();
     if (rows == 0) return 0;
-    mix_norm_kernel<<<dim3((unsigned)rows, (unsigned)nmix), NT_ROW, 0, gb_stream(stream)>>>(
-        static_cast<const bf16*>(taps), ld_tap, src_rows, alpha, static_cast<const bf16*>(norms), mix0, static_cast<bf16*>(out), ld_out,
-        mix_stride, dst_rows);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), mix_norm_kernel, dim3((unsigned)rows, (unsigned)nmix), dim3(NT_ROW), 0, gb_stream(stream),
+                        static_cast<const bf16*>(taps), ld_tap, src_rows, alpha, static_cast<const bf16*>(norms), mix0,
+                        static_cast<bf16*>(out), ld_out, mix_stride, dst_rows);
     return GB_CHECK_LAUNCH();
 }
 
@@ -687,17 +705,17 @@ GB_EXPORT int gb_i2d_block_input(const void* embed, const void* embed_norm, cons
                                  void* h, void* x, void* stream) {
     if (reqs < 0 || !embed || !embed_norm || !mask || !drafts || !w0 || !h || !x) I2D_BAD();
     if (reqs == 0) return 0;
-    block_input_kernel<<<(unsigned)(reqs * BLK), NT_ROW, 0, gb_stream(stream)>>>(
-        static_cast<const bf16*>(embed), static_cast<const bf16*>(embed_norm), static_cast<const bf16*>(mask), drafts,
-        static_cast<const bf16*>(w0), static_cast<bf16*>(h), static_cast<bf16*>(x));
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), block_input_kernel, dim3((unsigned)(reqs * BLK)), dim3(NT_ROW), 0, gb_stream(stream),
+                        static_cast<const bf16*>(embed), static_cast<const bf16*>(embed_norm), static_cast<const bf16*>(mask), drafts,
+                        static_cast<const bf16*>(w0), static_cast<bf16*>(h), static_cast<bf16*>(x));
     return GB_CHECK_LAUNCH();
 }
 
 GB_EXPORT int gb_i2d_add_norm(void* h, const float* sum, const void* w, void* x, int rows, void* stream) {
     if (rows < 0 || !h || !sum || !w || !x) I2D_BAD();
     if (rows == 0) return 0;
-    add_norm_kernel<<<(unsigned)rows, NT_ROW, 0, gb_stream(stream)>>>(static_cast<bf16*>(h), sum, static_cast<const bf16*>(w),
-                                                                       static_cast<bf16*>(x));
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), add_norm_kernel, dim3((unsigned)rows), dim3(NT_ROW), 0, gb_stream(stream),
+                        static_cast<bf16*>(h), sum, static_cast<const bf16*>(w), static_cast<bf16*>(x));
     return GB_CHECK_LAUNCH();
 }
 
@@ -706,9 +724,9 @@ GB_EXPORT int gb_i2d_block_prep(const void* qkv, int ldq, int nq, int nkv, const
     if (reqs < 0 || nkv < 1 || nq != GQA * nkv || ldq < (nq + 2 * nkv) * D || !qkv || !req_p || !q_norm || !k_norm || !q_hat || !kv)
         I2D_BAD();
     if (reqs == 0) return 0;
-    block_prep_kernel<<<dim3((unsigned)(reqs * BLK), (unsigned)(nq + 2 * nkv)), D, 0, gb_stream(stream)>>>(
-        static_cast<const bf16*>(qkv), ldq, nq, nkv, req_p, static_cast<const bf16*>(q_norm), static_cast<const bf16*>(k_norm),
-        static_cast<bf16*>(q_hat), static_cast<bf16*>(kv));
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), block_prep_kernel, dim3((unsigned)(reqs * BLK), (unsigned)(nq + 2 * nkv)), dim3(D), 0,
+                        gb_stream(stream), static_cast<const bf16*>(qkv), ldq, nq, nkv, req_p, static_cast<const bf16*>(q_norm),
+                        static_cast<const bf16*>(k_norm), static_cast<bf16*>(q_hat), static_cast<bf16*>(kv));
     return GB_CHECK_LAUNCH();
 }
 
@@ -718,9 +736,9 @@ GB_EXPORT int gb_i2d_ctx_kv(const void* kvr, int nkv, int rows, const int* row_s
         (!local && (!table || max_blocks < 1)))
         I2D_BAD();
     if (rows == 0) return 0;
-    ctx_kv_kernel<<<dim3((unsigned)rows, (unsigned)(2 * nkv)), D, 0, gb_stream(stream)>>>(
-        static_cast<const bf16*>(kvr), nkv, row_slot, row_pos, static_cast<const bf16*>(k_norm), local, static_cast<bf16*>(dst), ring_rows,
-        table, max_blocks, plane8);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), ctx_kv_kernel, dim3((unsigned)rows, (unsigned)(2 * nkv)), dim3(D), 0, gb_stream(stream),
+                        static_cast<const bf16*>(kvr), nkv, row_slot, row_pos, static_cast<const bf16*>(k_norm), local,
+                        static_cast<bf16*>(dst), ring_rows, table, max_blocks, plane8);
     return GB_CHECK_LAUNCH();
 }
 
@@ -750,27 +768,27 @@ GB_EXPORT int gb_i2d_attention(const void* q_hat, const void* kv_blk, const int*
                ring_rows, plane, table, max_blocks, local, plane8, nkv, max_parts, static_cast<float*>(part_ml),
                static_cast<float*>(part_o), static_cast<bf16*>(out)};
     cudaStream_t st = gb_stream(stream);
-    attn_part_kernel<<<dim3((unsigned)max_parts, (unsigned)nkv, (unsigned)reqs), ATT_THREADS, ATT_SMEM, st>>>(a);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), attn_part_kernel, dim3((unsigned)max_parts, (unsigned)nkv, (unsigned)reqs),
+                        dim3(ATT_THREADS), (size_t)ATT_SMEM, st, a);
     int rc = GB_CHECK_LAUNCH();
     if (rc) return rc;
-    attn_merge_kernel<<<dim3((unsigned)(reqs * BLK), (unsigned)(GQA * nkv)), D, 0, st>>>(a);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), attn_merge_kernel, dim3((unsigned)(reqs * BLK), (unsigned)(GQA * nkv)), dim3(D), 0, st, a);
     return GB_CHECK_LAUNCH();
 }
 
 GB_EXPORT int gb_i2d_silu_mul(const void* gu, int rows, int n, void* out, void* stream) {
     if (rows < 0 || n < 1 || !gu || !out) I2D_BAD();
     if (rows == 0) return 0;
-    silu_mul_kernel<<<dim3((unsigned)((n + 255) / 256), (unsigned)rows), 256, 0, gb_stream(stream)>>>(static_cast<const bf16*>(gu), n,
-                                                                                                    static_cast<bf16*>(out));
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), silu_mul_kernel, dim3((unsigned)((n + 255) / 256), (unsigned)rows), dim3(256), 0,
+                        gb_stream(stream), static_cast<const bf16*>(gu), n, static_cast<bf16*>(out));
     return GB_CHECK_LAUNCH();
 }
 
 GB_EXPORT int gb_i2d_markov_concat(const void* hd, const void* frnn, const int* req_slot, int reqs, void* out, void* stream) {
     if (reqs < 0 || !hd || !frnn || !req_slot || !out) I2D_BAD();
     if (reqs == 0) return 0;
-    markov_concat_kernel<<<(unsigned)(reqs * (BLK - 1)), 256, 0, gb_stream(stream)>>>(static_cast<const bf16*>(hd),
-                                                                                       static_cast<const bf16*>(frnn), req_slot,
-                                                                                       static_cast<bf16*>(out));
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), markov_concat_kernel, dim3((unsigned)(reqs * (BLK - 1))), dim3(256), 0, gb_stream(stream),
+                        static_cast<const bf16*>(hd), static_cast<const bf16*>(frnn), req_slot, static_cast<bf16*>(out));
     return GB_CHECK_LAUNCH();
 }
 
