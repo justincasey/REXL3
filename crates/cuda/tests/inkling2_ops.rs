@@ -282,13 +282,11 @@ fn mxfp8_dequantize_kernel_is_exact_for_every_code_at_every_scale() {
     let mut s = vec![0u8; n * k / 32];
     for row in 0..n {
         for kk in 0..k {
-            let c = kk as u8;
-            q[row * k + mxfp8::q_offset(kk)] = if c & 0x7F == 0x7F { c & 0xFE } else { c };
-            // the NaN codes are never stored
+            q[row * k + mxfp8::q_offset(kk)] = kk as u8; // every byte value, -128 included
         }
         s[row * k / 32..(row + 1) * k / 32].fill((mxfp8::E_MIN as usize + row) as u8);
     }
-    let p = mxfp8::Packed { q, s, n, k, elem: mxfp8::Elem::E4m3 };
+    let p = mxfp8::Packed { q, s, n, k, elem: mxfp8::Elem::Int8 };
     let w = Fp8Linear::new(&p).unwrap();
     let mut out = DevBuf::zeroed(n * k * 2).unwrap();
     dequantize_into(&w, &mut out, &st).unwrap();

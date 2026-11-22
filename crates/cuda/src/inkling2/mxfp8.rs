@@ -127,7 +127,7 @@ fn quantize_block(v: &[f32; 32], elem: Elem) -> (u8, [u8; 32]) {
 
 /// Quantizes bf16 bits `[n, k]` row-major (`k % 64 == 0`, finite weights) to e4m3, on every core of the host.
 pub fn quantize(w: &[u16], n: usize, k: usize) -> Packed {
-    quantize_with(w, n, k, Elem::E4m3)
+    quantize_with(w, n, k, Elem::Int8)
 }
 
 /// [`quantize`] to the element type `elem`.
@@ -184,7 +184,7 @@ pub fn roundtrip_bytes_with(bytes: &mut [u8], k: usize, elem: Elem) {
 
 /// [`roundtrip_bytes_with`] for e4m3.
 pub fn roundtrip_bytes(bytes: &mut [u8], k: usize) {
-    roundtrip_bytes_with(bytes, k, Elem::E4m3)
+    roundtrip_bytes_with(bytes, k, Elem::Int8)
 }
 
 #[cfg(test)]
