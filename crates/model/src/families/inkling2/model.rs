@@ -104,6 +104,9 @@ pub struct GroupComm {
     /// A rank partial of a large message (the reduce-scatter size) sends the bf16 halves in the reduce-scatter, [`NcclComm::rsag_sum_bf16_valued`]:
     /// the same bits (`REXL3_INKLING2_RS_BF16=0` turns it off). Needs `part_bf16`.
     rs_bf16: bool,
+    /// With `rs_bf16`, a large sum whose every consumer rounds it to bf16 on read (the target's convs) also gathers in bf16 and leaves `bf16(sum)` as f32
+    /// in the buffer, [`GroupComm::sum_part_rounded`] (`REXL3_INKLING2_AG_BF16=0` turns it off).
+    ag_bf16: bool,
     /// The RoCE mesh (`gb_cuda::roce_mesh`): the sums whose message fits its slots go over it instead of NCCL, the same bits (`None`: NCCL only).
     pub mesh: Option<RoceMesh>,
 }
@@ -118,6 +121,7 @@ impl GroupComm {
             part_bf16: flag("REXL3_INKLING2_PART_BF16", true),
             part_check: flag("REXL3_INKLING2_PART_CHECK", false),
             rs_bf16: flag("REXL3_INKLING2_RS_BF16", true),
+            ag_bf16: flag("REXL3_INKLING2_AG_BF16", true),
             mesh: None,
         }
     }
@@ -145,6 +149,27 @@ impl GroupComm {
             return self.comm.rsag_sum_bf16_valued(buf, 0, count, self.part_check, st);
         }
         self.sum(buf, count, st)
+    }
+
+    /// [`GroupComm::sum_part`] for a sum whose every consumer rounds it to bf16 when it reads it (the target's attention-output and MoE convs read
+    /// their input as `ConvIn::F32`, `__float2bfloat16_rn`): a large message also gathers in bf16, and `buf` holds `bf16(sum)` as f32, which those
+    /// consumers read as the very same bf16, so every downstream bit is unchanged. Not for the drafter's sums (its add+norm reads the f32 sum) nor for
+    /// `exact_f32` (an oracle dump of the f32 sum): those take [`GroupComm::sum_part`].
+    fn sum_part_rounded(&self, buf: &mut DevBuf, count: usize, exact_f32: bool, st: &Stream) -> Result<(), CudaError> {
+        let big = count * 4 >= RSAG_MIN_BYTES && self.comm.rsag_applies(count);
+        let on_mesh = self.mesh.as_ref().is_some_and(|m| count * 2 <= m.cap_bytes());
+        if self.ranks > 1
+            && count * 4 <= self.max_bytes
+            && big
+            && !on_mesh
+            && !exact_f32
+            && self.part_bf16
+            && self.rs_bf16
+            && self.ag_bf16
+        {
+            return self.comm.rsag_sum_bf16_valued_rounded(buf, 0, count, self.part_check, st);
+        }
+        self.sum_part(buf, count, st)
     }
 
     /// In-place sum of `count` f32 of `buf` across the ranks, on `st`.
@@ -1118,7 +1143,7 @@ impl Inkling2Rank {
                 graph::wait(&self.pf, &self.ev_pf)?;
                 l2_warm(&lw.router.gate, lw.router.gate.bytes() / 16 * 16, &self.pf)?;
             }
-            self.comm.sum_part(&mut b.part, n * h, st)?;
+            self.comm.sum_part_rounded(&mut b.part, n * h, dump_ops.is_some(), st)?;
             let rec = window.then(|| (&mut self.attn_rec[l], SLOT_WINDOW_ROWS));
             lw.attn_sconv.forward(
                 &b.part,
@@ -1196,7 +1221,7 @@ impl Inkling2Rank {
                 graph::wait(&self.pf, &self.ev_pf)?;
                 l2_warm(wq, warm_bytes.min(wq.bytes()) / 16 * 16, &self.pf)?;
             }
-            self.comm.sum_part(&mut b.part, n * h, st)?;
+            self.comm.sum_part_rounded(&mut b.part, n * h, dump_ops.is_some(), st)?;
             if let Some(o) = dump_ops.as_mut() {
                 grab_raw(st, &b.part, n * h * 4, &mut o.moe)?;
             }
@@ -1350,7 +1375,7 @@ impl Inkling2Rank {
     fn lane_reduce(&mut self, ln: &mut Lane) -> Result<(), ModelError> {
         self.ev_c.record(&self.st)?;
         graph::wait(&self.cs, &self.ev_c)?;
-        self.comm.sum_part(&mut ln.part, ln.n * self.cfg.hidden, &self.cs)?;
+        self.comm.sum_part_rounded(&mut ln.part, ln.n * self.cfg.hidden, false, &self.cs)?;
         self.ev_m[ln.which].record(&self.cs)?;
         Ok(())
     }

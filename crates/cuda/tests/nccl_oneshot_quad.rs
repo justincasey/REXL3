@@ -298,6 +298,70 @@ fn nccl_oneshot_quad_latency() {
         }
         eprintln!("nccl_oneshot_quad rank {rank}: (exactness) {cases} cases: bf16 reduce-scatter + f32 all-gather == f32 one-shot, bit for bit");
     }
+    // ---- exactness: the bf16 all-gather (`rsag_sum_bf16_valued_rounded`): every element is the f32 one-shot's sum rounded to nearest even bf16 and expanded
+    // (what the conv kernels read of an f32 sum), over bf16-valued operands ----
+    {
+        let rne = |x: f32| -> f32 {
+            let b = x.to_bits();
+            f32::from_bits(b.wrapping_add(0x7FFF + ((b >> 16) & 1)) & 0xFFFF_0000)
+        };
+        let mut cases = 0;
+        for (ci, &count) in [64usize, 4608, 36864, 73728, 589_824].iter().enumerate() {
+            for &off in &[0usize, 256] {
+                for seed in 0..2u64 {
+                    let mut x =
+                        0x2545_F491_4F6C_DD1Du64 ^ ((rank as u64 + 1) << 32) ^ (ci as u64) << 8 ^ seed << 4 ^ (off as u64);
+                    let pad = off / 4;
+                    let host: Vec<f32> = (0..pad + count)
+                        .map(|_| {
+                            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                            let mut z = x;
+                            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                            z ^= z >> 31;
+                            // finite bf16-valued operands (7-bit mantissa) within 8 binades of each other: their f32 sums carry low bits, the case the
+                            // rounding is for
+                            let (s, e, m) = (((z >> 63) as u32) & 1, 123 + ((z >> 8) as u32 % 9), ((z >> 20) as u32) & 0x7F);
+                            f32::from_bits((s << 31) | (e << 23) | (m << 16))
+                        })
+                        .collect();
+                    let mut a = ck(DevBuf::zeroed((pad + count) * 4 + 64), "alloc");
+                    let mut b = ck(DevBuf::zeroed((pad + count) * 4 + 64), "alloc");
+                    ck(a.upload(&host), "upload");
+                    ck(b.upload(&host), "upload");
+                    ck(comm.oneshot_sum_f32(&mut a, off, count, &st), "f32 one-shot");
+                    ck(comm.rsag_sum_bf16_valued_rounded(&mut b, off, count, true, &st), "bf16 all-gather");
+                    ck(st.sync(), "sync");
+                    let (ra, rb): (Vec<f32>, Vec<f32>) = (ck(a.to_vec(), "download"), ck(b.to_vec(), "download"));
+                    let mut inexact = 0usize;
+                    for i in 0..pad {
+                        assert_eq!(
+                            ra[i].to_bits(),
+                            rb[i].to_bits(),
+                            "rank {rank} ag count {count} off {off} seed {seed}: padding {i}"
+                        );
+                    }
+                    for i in pad..pad + count {
+                        if ra[i].to_bits() & 0xFFFF != 0 {
+                            inexact += 1;
+                        }
+                        assert_eq!(
+                            rne(ra[i]).to_bits(),
+                            rb[i].to_bits(),
+                            "rank {rank} ag count {count} off {off} seed {seed}: element {i} (f32 sum {:08x})",
+                            ra[i].to_bits()
+                        );
+                    }
+                    assert!(inexact > count / 4, "the sums must exercise the rounding (only {inexact} of {count} have low bits)");
+                    cases += 1;
+                    side.barrier();
+                }
+            }
+        }
+        eprintln!(
+            "nccl_oneshot_quad rank {rank}: (exactness) {cases} cases: bf16 all-gather == rne(f32 one-shot sum), bit for bit"
+        );
+    }
     if let Some(m) = mesh.as_ref() {
         let mut cases = 0;
         for (ci, &count) in [1usize, 7, 64, 1021, 4096, 4608, 36864, 73728, 4 * 4608 + 1, 131_072, 262_144].iter().enumerate() {
