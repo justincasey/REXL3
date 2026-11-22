@@ -68,7 +68,15 @@ fn quantize_block(v: &[f32; 32]) -> (u8, [u8; 32]) {
     let run = |e: i32| {
         let scale = f32::from_bits((e as u32) << 23); // 2^(e - 127)
         let codes = v.map(|x| e4m3_encode(x / scale));
-        let err: f32 = v.iter().zip(&codes).map(|(x, c)| (x - e4m3_decode(*c) * scale).powi(2)).sum();
+        // f64: the comparison of two scales must not depend on a f32 sum's order (oracle/mxfp8.py compares in f64 too)
+        let err: f64 = v
+            .iter()
+            .zip(&codes)
+            .map(|(x, c)| {
+                let d = *x as f64 - (e4m3_decode(*c) * scale) as f64;
+                d * d
+            })
+            .sum();
         (err, codes)
     };
     let (err0, codes0) = run(e0);
@@ -244,6 +252,47 @@ mod tests {
         let mut bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
         roundtrip_bytes(&mut bytes, k);
         assert_eq!(bytes, back.iter().flat_map(|b| b.to_le_bytes()).collect::<Vec<u8>>());
+    }
+
+    /// The deterministic weights `tests/test_mxfp8.py` of the recipe repo builds the same way (integer LCG, per-block magnitudes, a clipped block, an outlier, a
+    /// tiny block, zeros and -0): `[16][512]` bf16 bits.
+    pub fn golden_weights() -> Vec<u16> {
+        let (n, k) = (16usize, 512usize);
+        let mut s = 12345u64;
+        let mut w = Vec::with_capacity(n * k);
+        for i in 0..n * k {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let blk = i / 32;
+            let u = ((s >> 40) as i64 - (1 << 23)) as f32 * 2f32.powi(-23); // [-1, 1), exact
+            let mut x = u * 2f32.powi(((blk * 7919) % 14) as i32 - 10);
+            match (blk % 5, i % 32) {
+                (1, 3) => x *= 40.0,                            // an outlier in the block
+                (2, 0) => x = 0.0,                              // a zero among normals
+                (3, 7) => x = -0.0,                             // a negative zero
+                (4, _) if blk % 10 == 4 => x *= 2f32.powi(-14), // a block of tiny values
+                _ => {}
+            }
+            // bf16, round to nearest even
+            let b = x.to_bits();
+            w.push(((b + 0x7FFF + ((b >> 16) & 1)) >> 16) as u16);
+        }
+        w
+    }
+
+    fn fnv(bytes: impl Iterator<Item = u8>) -> u64 {
+        bytes.fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    }
+
+    #[test]
+    fn the_golden_weights_quantize_as_the_python_cross_check_expects() {
+        let p = quantize(&golden_weights(), 16, 512);
+        let deq = fnv(dequantize(&p).iter().flat_map(|b| b.to_le_bytes()));
+        let scales = fnv(p.s.iter().copied());
+        assert_eq!(
+            (deq, scales),
+            (13162351915896225148, 15951772806054347177),
+            "update GOLDEN in tests/test_mxfp8.py and here if the quantizer changed on purpose"
+        );
     }
 
     #[test]
