@@ -428,7 +428,8 @@ pub fn load(
             (_, Some(d)) => d,
             _ => unreachable!("a drafter on an FP8 unembed has the dequantized copy"),
         };
-        let dw = DraftWeights::upload(&host, fold_buf, &st)
+        let fp8 = dspark::DraftFp8 { attn: fp8_part("drafter_attn"), mlp: fp8_part("drafter_mlp") };
+        let dw = DraftWeights::upload(&host, fold_buf, fp8, &st)
             .map_err(|e| ModelError::Config(format!("inkling2 drafter upload: {e}")))?;
         drop(host);
         let embed_norm = rd.dev(&w.embed_norm, &mut total)?;
@@ -478,8 +479,8 @@ fn host_drafter(rd: &Reader<'_>, d: &BoundDrafter, geo: dspark::Geometry) -> Res
             o_proj: gq(&l.o_proj, "drafter_attn")?,
             q_norm: g(&l.q_norm)?,
             k_norm: g(&l.k_norm)?,
-            k_proj_ctx: gq(&l.k_proj_ctx, "drafter_attn")?,
-            v_proj_ctx: gq(&l.v_proj_ctx, "drafter_attn")?,
+            k_proj_ctx: g(&l.k_proj_ctx)?,
+            v_proj_ctx: g(&l.v_proj_ctx)?,
             k_norm_ctx: g(&l.k_norm_ctx)?,
             gate_proj: gq(&l.gate_proj, "drafter_mlp")?,
             up_proj: gq(&l.up_proj, "drafter_mlp")?,
@@ -513,26 +514,36 @@ fn host_drafter(rd: &Reader<'_>, d: &BoundDrafter, geo: dspark::Geometry) -> Res
 pub fn drafter_weight_bytes(cfg: &Inkling2Config, w: &Inkling2Weights) -> u64 {
     let d = &w.drafter;
     let mut t = 0u64;
+    // the block projections are MXFP8 when served so: the q|k|v and gate|up matrices are the concatenations, `[rows][k]` with the sum of their rows
+    let fp8 = |parts: &[&Tensor]| -> u64 {
+        let rows: usize = parts.iter().map(|t| t.local_shape()[0]).sum();
+        let k = *parts[0].local_shape().last().expect("a weight with a shape");
+        (rows * k + rows * k / 32) as u64
+    };
+    let (attn8, mlp8) = (fp8_part("drafter_attn"), fp8_part("drafter_mlp"));
     for l in &d.layers {
         for x in [
             &l.dflare_norm,
             &l.input_norm,
             &l.post_attention_norm,
-            &l.q_proj,
-            &l.k_proj,
-            &l.v_proj,
-            &l.o_proj,
             &l.q_norm,
             &l.k_norm,
             &l.k_proj_ctx,
             &l.v_proj_ctx,
             &l.k_norm_ctx,
-            &l.gate_proj,
-            &l.up_proj,
-            &l.down_proj,
         ] {
             t += x.local_bytes();
         }
+        t += if attn8 {
+            fp8(&[&l.q_proj, &l.k_proj, &l.v_proj]) + fp8(&[&l.o_proj])
+        } else {
+            [&l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj].iter().map(|x| x.local_bytes()).sum::<u64>()
+        };
+        t += if mlp8 {
+            fp8(&[&l.gate_proj, &l.up_proj]) + fp8(&[&l.down_proj])
+        } else {
+            [&l.gate_proj, &l.up_proj, &l.down_proj].iter().map(|x| x.local_bytes()).sum::<u64>()
+        };
     }
     let m = &d.markov;
     t += d.mask_embed.local_bytes() + d.norm.local_bytes();
