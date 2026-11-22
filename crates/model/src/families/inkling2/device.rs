@@ -207,10 +207,11 @@ fn fake_mxfp8(part: &str) -> bool {
     std::env::var("REXL3_INKLING2_FAKE_MXFP8").is_ok_and(|v| v.split(',').any(|p| p.trim() == part))
 }
 
-/// Whether the weight group `part` is served in MXFP8 (`attn_qkv`, `attn_o`, `unembed`): `REXL3_INKLING2_FP8` names the groups, comma separated;
-/// `1` names all of them, unset or `0` none. Read at load and by the memory plan, so every rank must run with the same value.
+/// Whether the weight group `part` is served in MXFP8: the groups are `attn_qkv`, `attn_o`, `unembed`, `drafter_attn` and `drafter_mlp`. Unset: all of them
+/// (Segment B); `REXL3_INKLING2_FP8=0` serves bf16 (the replies of the Segment A engine), `1` names all, or a comma list names some. Read at load and by the
+/// memory plan, so every rank must run with the same value.
 pub fn fp8_part(part: &str) -> bool {
-    std::env::var("REXL3_INKLING2_FP8").is_ok_and(|v| v == "1" || v.split(',').any(|p| p.trim() == part))
+    std::env::var("REXL3_INKLING2_FP8").map_or(true, |v| v == "1" || v.split(',').any(|p| p.trim() == part))
 }
 
 fn u16s(b: &[u8]) -> Vec<u16> {
