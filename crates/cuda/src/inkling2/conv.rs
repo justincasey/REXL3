@@ -53,6 +53,16 @@ mod ffi {
             c: i32,
             stream: *mut c_void,
         ) -> i32;
+        pub fn gb_inkling2_conv_commit_layers(
+            tab: *const c_void,
+            entries: i32,
+            src_f32: i32,
+            ld: i32,
+            desc: *const c_void,
+            n: i32,
+            c: i32,
+            stream: *mut c_void,
+        ) -> i32;
     }
 }
 
@@ -229,6 +239,58 @@ pub fn commit(
             ld as i32,
             desc.ptr(),
             state.ptr(),
+            n as i32,
+            channels as i32,
+            st.raw(),
+        ))
+    }
+}
+
+/// One entry of a [`commit_layers`] table, as the kernel reads it (device addresses).
+pub const LAYER_ENTRY_BYTES: usize = 16;
+
+/// The table of [`commit_layers`] from `(src, state)` buffer pairs: 16 bytes an entry, the two device addresses (the buffers must outlive the
+/// table and never move: device allocations do not).
+pub fn layer_table(pairs: &[(&DevBuf, &DevBuf)]) -> Result<DevBuf, CudaError> {
+    let mut b = Vec::with_capacity(pairs.len() * LAYER_ENTRY_BYTES);
+    for (src, state) in pairs {
+        b.extend((src.ptr() as usize as u64).to_le_bytes());
+        b.extend((state.ptr() as usize as u64).to_le_bytes());
+    }
+    DevBuf::from_slice(&b)
+}
+
+/// [`commit`] for `entries` convs in one launch: `tab` is a [`layer_table`] of their (window record, state) pairs; every entry is committed with the
+/// same `desc` (`n` entries), `ld` and `channels`, and gets what its own [`commit`] gives. Asynchronous on `st`.
+pub fn commit_layers(
+    tab: &DevBuf,
+    entries: usize,
+    src_in: ConvIn,
+    ld: usize,
+    desc: &DevBuf,
+    n: usize,
+    channels: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if n == 0 || entries == 0 {
+        return Ok(());
+    }
+    if channels == 0
+        || channels % 8 != 0
+        || ld < channels
+        || ld % 8 != 0
+        || desc.bytes() < n * 16
+        || tab.bytes() < entries * LAYER_ENTRY_BYTES
+    {
+        return Err(INVALID);
+    }
+    unsafe {
+        check(ffi::gb_inkling2_conv_commit_layers(
+            tab.ptr(),
+            entries as i32,
+            src_in.code(),
+            ld as i32,
+            desc.ptr(),
             n as i32,
             channels as i32,
             st.raw(),
