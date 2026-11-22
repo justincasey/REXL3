@@ -1015,7 +1015,7 @@ fn ops_equal_the_oracle_on_the_real_weights() {
     let w = pk::rows("model.llm.unembed.weight", sh.base, sh.base + sh.n);
     let w = w.as_slice();
     let mut lg = DevBuf::zeroed(rows * sh.n * 4).unwrap();
-    unembed(&up_bf16(&hv), &up_bf16(w), &mut lg, sh.n, rows, HIDDEN, sh, &st).unwrap();
+    unembed(&up_bf16(&hv), &Weight::Bf16(up_bf16(w)), &mut lg, sh.n, rows, HIDDEN, sh, &st).unwrap();
     let got = dl_f32(&lg, rows * sh.n, &st);
     let (_, abs) = lin_ref(&hv, w, rows, HIDDEN, sh.n);
     let mut worst = 0f64;

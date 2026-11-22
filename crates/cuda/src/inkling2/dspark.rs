@@ -67,7 +67,8 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use super::linear::{linear, LinOut, Weight};
+use super::linear::{linear, Fp8Linear, LinOut, Weight};
+use super::mxfp8;
 use super::vocab::{self, Shard};
 use super::{check, HIDDEN as H, VOCAB_PADDED, VOCAB_VALID};
 use crate::attention::BlockTable;
@@ -404,15 +405,23 @@ struct DevLayer {
     k_norm: DevBuf,
     k_norm_ctx: DevBuf,
     /// `[(nq + 2 nkv) * 128][4608]`: q rows, k rows, v rows
-    w_qkv: DevBuf,
-    /// `[2 nkv * 128][4608]`: k_ctx rows, v_ctx rows
+    w_qkv: Weight,
+    /// `[2 nkv * 128][4608]`: k_ctx rows, v_ctx rows (a commit runs it over a prefill chunk's rows: bf16 always)
     w_kvctx: DevBuf,
     /// `[4608][nq * 128]`
-    w_o: DevBuf,
+    w_o: Weight,
     /// `[2 inter][4608]`: gate rows, up rows
-    w_gu: DevBuf,
+    w_gu: Weight,
     /// `[4608][inter]`
-    w_d: DevBuf,
+    w_d: Weight,
+}
+
+/// Which of the drafter's block projections are served in MXFP8 (`attn`: q, k, v and the output projection; `mlp`: gate, up and down), quantized at upload.
+/// The context K/V projections run over a whole prefill chunk and stay bf16.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DraftFp8 {
+    pub attn: bool,
+    pub mlp: bool,
 }
 
 /// One rank's drafter on the device, with the Markov head's `hidden_out` folded into the rank's vocabulary shard of the unembed.
@@ -443,7 +452,7 @@ fn cat(parts: &[&[u16]]) -> Vec<u16> {
 impl DraftWeights {
     /// Uploads `host` and folds the Markov head into `unembed` (the rank's shard of `model.llm.unembed.weight`, bf16
     /// `[shard.n][4608]`, the target's own buffer) in f64 on the device. Synchronises `st`.
-    pub fn upload(host: &HostDrafter, unembed: &DevBuf, st: &Stream) -> Result<Self, DraftError> {
+    pub fn upload(host: &HostDrafter, unembed: &DevBuf, fp8: DraftFp8, st: &Stream) -> Result<Self, DraftError> {
         host.check()?;
         let geo = host.geo;
         let shard = geo.shard();
@@ -456,6 +465,14 @@ impl DraftWeights {
             ));
         }
         let up = |v: &[u16]| DevBuf::from_slice(v);
+        // a block projection `[rows][k]` (a TP slice's contiguous rows or columns), MXFP8 or bf16
+        let wt = |v: &[u16], k: usize, on: bool| -> Result<Weight, DraftError> {
+            if !on {
+                return Ok(Weight::Bf16(up(v)?));
+            }
+            Ok(Weight::Fp8(Fp8Linear::new(&mxfp8::quantize(v, v.len() / k, k))?))
+        };
+        let nq_cols = host.layers[0].o_proj.len() / H;
         let mut layers = Vec::with_capacity(LAYERS);
         for l in &host.layers {
             layers.push(DevLayer {
@@ -464,11 +481,11 @@ impl DraftWeights {
                 q_norm: up(&l.q_norm)?,
                 k_norm: up(&l.k_norm)?,
                 k_norm_ctx: up(&l.k_norm_ctx)?,
-                w_qkv: up(&cat(&[&l.q_proj, &l.k_proj, &l.v_proj]))?,
+                w_qkv: wt(&cat(&[&l.q_proj, &l.k_proj, &l.v_proj]), H, fp8.attn)?,
                 w_kvctx: up(&cat(&[&l.k_proj_ctx, &l.v_proj_ctx]))?,
-                w_o: up(&l.o_proj)?,
-                w_gu: up(&cat(&[&l.gate_proj, &l.up_proj]))?,
-                w_d: up(&l.down_proj)?,
+                w_o: wt(&l.o_proj, nq_cols, fp8.attn)?,
+                w_gu: wt(&cat(&[&l.gate_proj, &l.up_proj]), H, fp8.mlp)?,
+                w_d: wt(&l.down_proj, l.down_proj.len() / H, fp8.mlp)?,
             });
         }
         let mix: Vec<&[u16]> =
@@ -513,10 +530,11 @@ impl DraftWeights {
             .layers
             .iter()
             .map(|l| {
-                [&l.input_norm, &l.post_norm, &l.q_norm, &l.k_norm, &l.k_norm_ctx, &l.w_qkv, &l.w_kvctx, &l.w_o, &l.w_gu, &l.w_d]
+                [&l.input_norm, &l.post_norm, &l.q_norm, &l.k_norm, &l.k_norm_ctx, &l.w_kvctx]
                     .iter()
                     .map(|b| b.bytes())
                     .sum::<usize>()
+                    + [&l.w_qkv, &l.w_o, &l.w_gu, &l.w_d].iter().map(|w| w.bytes()).sum::<usize>()
             })
             .sum();
         let rest: usize = [
@@ -1296,7 +1314,7 @@ impl Drafter {
                     check(ffi::gb_i2d_add_norm(s.h.ptr(), s.sum.ptr(), dl.input_norm.ptr(), s.x.ptr(), rows as i32, st.raw()))?
                 };
             }
-            linear(&s.x, H, &dl.w_qkv, &mut s.qkv, qkv_n, rows, H, qkv_n, LinOut::Bf16, st)?;
+            dl.w_qkv.linear_narrow(&s.x, H, &mut s.qkv, qkv_n, rows, H, qkv_n, LinOut::Bf16, st)?;
             unsafe {
                 check(ffi::gb_i2d_block_prep(
                     s.qkv.ptr(),
@@ -1333,12 +1351,12 @@ impl Drafter {
                     st.raw(),
                 ))?;
             }
-            linear(&s.attn, nq * HEAD_DIM, &dl.w_o, &mut s.sum, H, rows, nq * HEAD_DIM, H, LinOut::F32OfBf16, st)?;
+            dl.w_o.linear_narrow(&s.attn, nq * HEAD_DIM, &mut s.sum, H, rows, nq * HEAD_DIM, H, LinOut::F32OfBf16, st)?;
             comm.allreduce_part_f32(&mut s.sum, rows * H, st)?;
             unsafe { check(ffi::gb_i2d_add_norm(s.h.ptr(), s.sum.ptr(), dl.post_norm.ptr(), s.x.ptr(), rows as i32, st.raw()))? };
-            linear(&s.x, H, &dl.w_gu, &mut s.gu, 2 * inter, rows, H, 2 * inter, LinOut::Bf16, st)?;
+            dl.w_gu.linear_narrow(&s.x, H, &mut s.gu, 2 * inter, rows, H, 2 * inter, LinOut::Bf16, st)?;
             unsafe { check(ffi::gb_i2d_silu_mul(s.gu.ptr(), rows as i32, inter as i32, s.act.ptr(), st.raw()))? };
-            linear(&s.act, inter, &dl.w_d, &mut s.sum, H, rows, inter, H, LinOut::F32OfBf16, st)?;
+            dl.w_d.linear_narrow(&s.act, inter, &mut s.sum, H, rows, inter, H, LinOut::F32OfBf16, st)?;
             comm.allreduce_part_f32(&mut s.sum, rows * H, st)?;
         }
         // hd = the final norm of the block's rows (in x)
