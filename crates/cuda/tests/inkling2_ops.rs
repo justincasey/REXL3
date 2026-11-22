@@ -226,6 +226,48 @@ fn linear_rows_are_invariant_across_row_counts_and_kernels() {
     }
 }
 
+/// Stacking weights changes no output column: the fused `[q-side (3,276) | 4 zero rows | k (256) | v (256)]` projection of a local layer
+/// (`REXL3_INKLING2_FUSE_KV`) equals its three separate launches, column for column, bit for bit, at decode and prefill row counts, in every
+/// kernel choice (the narrow and thin kernels at decode, the wide kernels in prefill, and the automatic pick, which differs between the two
+/// layouts because it depends on the column count).
+#[test]
+fn linear_columns_are_invariant_under_stacking() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut r = Rng(31);
+    let (k, nq, pad, nk) = (4608usize, 3276usize, 4usize, 256usize);
+    let ld_q = nq + pad;
+    let n_all = ld_q + 2 * nk;
+    let wq = rand_bf16(&mut r, nq * k, 0.03);
+    let wk = rand_bf16(&mut r, nk * k, 0.03);
+    let wv = rand_bf16(&mut r, nk * k, 0.03);
+    let mut all = wq.clone();
+    all.extend(std::iter::repeat(0.0).take(pad * k));
+    all.extend(wk.iter().copied());
+    all.extend(wv.iter().copied());
+    let (wq_d, wk_d, wv_d, all_d) = (up_bf16(&wq), up_bf16(&wk), up_bf16(&wv), up_bf16(&all));
+    for m in [1usize, 5, 8, 16, 17, 130, 1157] {
+        let xd = up_bf16(&rand_bf16(&mut r, m * k, 2.0));
+        for kern in [LinKernel::Auto, LinKernel::Narrow, LinKernel::NarrowThin, LinKernel::Wide, LinKernel::WideV1] {
+            let run = |w: &DevBuf, n: usize| -> Vec<u8> {
+                let mut y = DevBuf::zeroed(m * n * 2).unwrap();
+                linear_with(&xd, k, w, &mut y, n, m, k, n, LinOut::Bf16, kern, &st).unwrap();
+                dl_raw::<u8>(&y, m * n * 2, &st)
+            };
+            let (fused, yq, yk, yv) = (run(&all_d, n_all), run(&wq_d, nq), run(&wk_d, nk), run(&wv_d, nk));
+            for i in 0..m {
+                let row = &fused[i * n_all * 2..(i + 1) * n_all * 2];
+                assert!(row[..nq * 2] == yq[i * nq * 2..(i + 1) * nq * 2], "m={m} {kern:?} row {i}: q-side columns differ");
+                assert!(
+                    row[ld_q * 2..(ld_q + nk) * 2] == yk[i * nk * 2..(i + 1) * nk * 2],
+                    "m={m} {kern:?} row {i}: k columns differ"
+                );
+                assert!(row[(ld_q + nk) * 2..] == yv[i * nk * 2..(i + 1) * nk * 2], "m={m} {kern:?} row {i}: v columns differ");
+            }
+        }
+    }
+}
+
 #[test]
 fn linear_graph_replay_equals_eager() {
     gpu!();

@@ -11,7 +11,7 @@
 use super::bind::{AttnNorms, Cut, Drafter as BoundDrafter, Inkling2Weights, KvConv, Tensor};
 use super::config::Inkling2Config;
 use super::inventory::PackInventory;
-use super::memory::{KB_LD, QB_COLS};
+use super::memory::{KB_LD, QB_COLS, QB_LD, QKV_COLS};
 use crate::error::ModelError;
 use gb_cuda::inkling2::conv::ShortConv;
 use gb_cuda::inkling2::dspark::{self, DraftWeights, HostDrafter, HostLayer, HostMarkov};
@@ -35,11 +35,13 @@ pub struct DevLayer {
     pub attn_query: Option<DevBuf>,
     /// Layer 0 only: `attn_norm` as f32 for the plain RMSNorm (no mix in front of the first layer).
     pub attn_norm_f32: Option<DevBuf>,
-    /// `[q (1536) | gate (1536) | r (192) | sink (12)]` rows of the rank, `[QB_COLS, hidden]` bf16.
+    /// `[q (1536) | gate (1536) | r (192) | sink (12)]` rows of the rank, `[QB_COLS, hidden]` bf16. On a local layer with `REXL3_INKLING2_FUSE_KV`
+    /// on (the default) the K and V projections follow, so one launch makes all three (`[QKV_COLS, hidden]`: the q-side rows, 4 zero rows that
+    /// keep K 16-byte aligned, `wk` (256), `wv` (256)); every output column is the same dot product in the same order as in its own launch.
     pub w_q: DevBuf,
-    /// `[k (256) | dyn taps (8, global only)]` rows, `[256 or 264, hidden]` bf16; the same for v.
-    pub w_k: DevBuf,
-    pub w_v: DevBuf,
+    /// `[k (256) | dyn taps (8, global only)]` rows, `[256 or 264, hidden]` bf16; the same for v. `None` on a local layer whose K and V ride in `w_q`.
+    pub w_k: Option<DevBuf>,
+    pub w_v: Option<DevBuf>,
     pub kv_cols: usize,
     /// The rank's `wo` columns, contiguous: `[hidden, 1536]` bf16.
     pub w_o: DevBuf,
@@ -156,6 +158,12 @@ impl Reader<'_> {
     }
 }
 
+/// Whether a local layer's K and V projections ride in its `w_q` launch (`REXL3_INKLING2_FUSE_KV=0` keeps the three launches). Read at load, so
+/// every rank must run with the same value (the step buffers' layout does not depend on it).
+pub fn fuse_kv() -> bool {
+    std::env::var("REXL3_INKLING2_FUSE_KV").map_or(true, |v| v != "0")
+}
+
 fn u16s(b: &[u8]) -> Vec<u16> {
     b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
 }
@@ -231,20 +239,45 @@ pub fn load(
             _ => None,
         };
         let attn_query = if l == 0 { None } else { Some(rd.query(&w.attn_res.attn_queries[l - 1], h, &mut total)?) };
-        let w_q = rd.stacked(&[&a.wq, &a.gate, &a.wr, &a.sink], &mut total)?;
-        if w_q.bytes() != QB_COLS * h * 2 {
+        let mut qside = Vec::new();
+        for t in [&a.wq, &a.gate, &a.wr, &a.sink] {
+            qside.extend(rd.bytes(t)?);
+        }
+        if qside.len() != QB_COLS * h * 2 {
             return Err(ModelError::Config(format!(
                 "inkling2: layer {l}: the fused q-side projection is {} bytes, the step buffers expect {QB_COLS} rows",
-                w_q.bytes()
+                qside.len()
             )));
         }
-        let (w_k, w_v, k_conv, v_conv, kv_cols) = match (&a.k_conv, &a.v_conv) {
-            (KvConv::Static { weight: kw }, KvConv::Static { weight: vw }) => {
-                (rd.dev(&a.wk, &mut total)?, rd.dev(&a.wv, &mut total)?, rd.dev(kw, &mut total)?, rd.dev(vw, &mut total)?, 256)
+        total += qside.len() as u64;
+        let (w_q, w_k, w_v, k_conv, v_conv, kv_cols) = match (&a.k_conv, &a.v_conv) {
+            (KvConv::Static { weight: kw }, KvConv::Static { weight: vw }) if fuse_kv() => {
+                // the K and V rows follow the q-side rows after the zero rows that put K on a 16-byte boundary
+                let (kb, vb) = (rd.bytes(&a.wk)?, rd.bytes(&a.wv)?);
+                total += (kb.len() + vb.len()) as u64;
+                qside.resize(QB_LD * h * 2, 0);
+                qside.extend(kb);
+                qside.extend(vb);
+                if qside.len() != QKV_COLS * h * 2 {
+                    return Err(ModelError::Config(format!(
+                        "inkling2: layer {l}: the fused q/k/v projection is {} bytes, the step buffers expect {QKV_COLS} rows",
+                        qside.len()
+                    )));
+                }
+                (DevBuf::from_slice(&qside)?, None, None, rd.dev(kw, &mut total)?, rd.dev(vw, &mut total)?, 256)
             }
+            (KvConv::Static { weight: kw }, KvConv::Static { weight: vw }) => (
+                DevBuf::from_slice(&qside)?,
+                Some(rd.dev(&a.wk, &mut total)?),
+                Some(rd.dev(&a.wv, &mut total)?),
+                rd.dev(kw, &mut total)?,
+                rd.dev(vw, &mut total)?,
+                256,
+            ),
             (KvConv::Dynamic { static_w: ks, weight_proj: kp }, KvConv::Dynamic { static_w: vs, weight_proj: vp }) => (
-                rd.stacked(&[&a.wk, kp], &mut total)?,
-                rd.stacked(&[&a.wv, vp], &mut total)?,
+                DevBuf::from_slice(&qside)?,
+                Some(rd.stacked(&[&a.wk, kp], &mut total)?),
+                Some(rd.stacked(&[&a.wv, vp], &mut total)?),
                 rd.dev(ks, &mut total)?,
                 rd.dev(vs, &mut total)?,
                 KB_LD,

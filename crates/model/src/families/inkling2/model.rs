@@ -26,8 +26,8 @@
 //! rewritten before anything reads a rejected row's.
 
 use super::config::Inkling2Config;
-use super::device::DevWeights;
-use super::memory::{self, Tp, DRAFT_PLANE, KB_LD, MAX_CANDIDATES, QB_COLS, QB_LD, SLOT_WINDOW_ROWS};
+use super::device::{DevLayer, DevWeights};
+use super::memory::{self, Tp, DRAFT_PLANE, KB_LD, MAX_CANDIDATES, QB_COLS, QB_LD, QKV_COLS, QKV_LD, SLOT_WINDOW_ROWS};
 use super::vision::Inkling2Splice;
 use crate::error::ModelError;
 use crate::forward::Candidates;
@@ -362,6 +362,46 @@ fn warm_bytes() -> usize {
     (*MB.get_or_init(|| std::env::var("REXL3_INKLING2_WARM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(16))) << 20
 }
 
+/// One layer's q-side, K and V projections of `n` rows and the views the attention prologue takes. A local layer whose K and V ride in `w_q`
+/// (`REXL3_INKLING2_FUSE_KV`, the default) makes all of them in one launch: K and V are columns `QB_LD` and `QB_LD + 256` of the same output.
+/// Every output column is the same dot product, in the same order, in either layout (the linear kernels' per-column order does not depend on the
+/// other columns or on the column count: `linear_columns_are_invariant_under_stacking`), so the bits do not change.
+#[allow(clippy::too_many_arguments)]
+fn project_qkv<'a>(
+    lw: &DevLayer,
+    xq: &DevBuf,
+    xk: &DevBuf,
+    xv: &DevBuf,
+    qb: &'a mut DevBuf,
+    kb: &'a mut DevBuf,
+    vb: &'a mut DevBuf,
+    n: usize,
+    h: usize,
+    st: &Stream,
+) -> Result<Proj<'a>, CudaError> {
+    let qc = attn::Q_ROW;
+    let fused = lw.w_k.is_none();
+    match (lw.w_k.as_ref(), lw.w_v.as_ref()) {
+        (Some(wk), Some(wv)) => {
+            linear(xq, h, &lw.w_q, qb, QKV_LD, n, h, QB_COLS, LinOut::Bf16, st)?;
+            linear(xk, h, wk, kb, KB_LD, n, h, lw.kv_cols, LinOut::Bf16, st)?;
+            linear(xv, h, wv, vb, KB_LD, n, h, lw.kv_cols, LinOut::Bf16, st)?;
+        }
+        _ => linear(xq, h, &lw.w_q, qb, QKV_LD, n, h, QKV_COLS, LinOut::Bf16, st)?,
+    }
+    let (qb, kb, vb): (&'a DevBuf, &'a DevBuf, &'a DevBuf) = (qb, kb, vb);
+    Ok(Proj {
+        q: Mat::new(qb, 0, QKV_LD),
+        gate: Mat::new(qb, qc, QKV_LD),
+        r: Mat::new(qb, 2 * qc, QKV_LD),
+        sink: Mat::new(qb, 2 * qc + attn::N_Q_HEADS * attn::D_REL, QKV_LD),
+        k: if fused { Mat::new(qb, QB_LD, QKV_LD) } else { Mat::new(kb, 0, KB_LD) },
+        v: if fused { Mat::new(qb, QB_LD + 256, QKV_LD) } else { Mat::new(vb, 0, KB_LD) },
+        dyn_k: lw.global.then(|| Mat::new(kb, attn::KV_ROW / 2, KB_LD)),
+        dyn_v: lw.global.then(|| Mat::new(vb, attn::KV_ROW / 2, KB_LD)),
+    })
+}
+
 /// Whether a decode window also loads the layer's router gate through L2 during the attention all-reduce (`REXL3_INKLING2_WARM_ROUTER=0` turns it off).
 fn warm_router() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -481,7 +521,7 @@ impl Inkling2Rank {
             xk: alloc(r * hb * 2, &mut total)?,
             xv: alloc(r * hb * 2, &mut total)?,
             xm: alloc(r * hb * 2, &mut total)?,
-            qb: alloc(r * QB_LD as u64 * 2, &mut total)?,
+            qb: alloc(r * QKV_LD as u64 * 2, &mut total)?,
             kb: alloc(r * KB_LD as u64 * 2, &mut total)?,
             vb: alloc(r * KB_LD as u64 * 2, &mut total)?,
             ao: alloc(r * q_cols * 2, &mut total)?,
@@ -958,20 +998,8 @@ impl Inkling2Rank {
                 }
             }
             let (xk, xv) = if lw.global { (&b.xk, &b.xv) } else { (&b.xq, &b.xq) };
-            linear(&b.xq, h, &lw.w_q, &mut b.qb, QB_LD, n, h, QB_COLS, LinOut::Bf16, st)?;
-            linear(xk, h, &lw.w_k, &mut b.kb, KB_LD, n, h, lw.kv_cols, LinOut::Bf16, st)?;
-            linear(xv, h, &lw.w_v, &mut b.vb, KB_LD, n, h, lw.kv_cols, LinOut::Bf16, st)?;
             let qc = attn::Q_ROW;
-            let proj = Proj {
-                q: Mat::new(&b.qb, 0, QB_LD),
-                gate: Mat::new(&b.qb, qc, QB_LD),
-                r: Mat::new(&b.qb, 2 * qc, QB_LD),
-                sink: Mat::new(&b.qb, 2 * qc + attn::N_Q_HEADS * attn::D_REL, QB_LD),
-                k: Mat::new(&b.kb, 0, KB_LD),
-                v: Mat::new(&b.vb, 0, KB_LD),
-                dyn_k: lw.global.then(|| Mat::new(&b.kb, attn::KV_ROW / 2, KB_LD)),
-                dyn_v: lw.global.then(|| Mat::new(&b.vb, attn::KV_ROW / 2, KB_LD)),
-            };
+            let proj = project_qkv(lw, &b.xq, xk, xv, &mut b.qb, &mut b.kb, &mut b.vb, n, h, st)?;
             let kind = if lw.global { LayerKind::Global } else { LayerKind::Local };
             let aw = LayerWeights {
                 kind,
@@ -1178,7 +1206,7 @@ impl Inkling2Rank {
             xk: rows_of(&b.xk, h * 2),
             xv: rows_of(&b.xv, h * 2),
             xm: rows_of(&b.xm, h * 2),
-            qb: rows_of(&b.qb, QB_LD * 2),
+            qb: rows_of(&b.qb, QKV_LD * 2),
             kb: rows_of(&b.kb, KB_LD * 2),
             vb: rows_of(&b.vb, KB_LD * 2),
             ao: rows_of(&b.ao, q_cols * 2),
@@ -1273,20 +1301,8 @@ impl Inkling2Rank {
             }
         }
         let (xk, xv) = if lw.global { (&ln.xk, &ln.xv) } else { (&ln.xq, &ln.xq) };
-        linear(&ln.xq, h, &lw.w_q, &mut ln.qb, QB_LD, n, h, QB_COLS, LinOut::Bf16, st)?;
-        linear(xk, h, &lw.w_k, &mut ln.kb, KB_LD, n, h, lw.kv_cols, LinOut::Bf16, st)?;
-        linear(xv, h, &lw.w_v, &mut ln.vb, KB_LD, n, h, lw.kv_cols, LinOut::Bf16, st)?;
         let qc = attn::Q_ROW;
-        let proj = Proj {
-            q: Mat::new(&ln.qb, 0, QB_LD),
-            gate: Mat::new(&ln.qb, qc, QB_LD),
-            r: Mat::new(&ln.qb, 2 * qc, QB_LD),
-            sink: Mat::new(&ln.qb, 2 * qc + attn::N_Q_HEADS * attn::D_REL, QB_LD),
-            k: Mat::new(&ln.kb, 0, KB_LD),
-            v: Mat::new(&ln.vb, 0, KB_LD),
-            dyn_k: lw.global.then(|| Mat::new(&ln.kb, attn::KV_ROW / 2, KB_LD)),
-            dyn_v: lw.global.then(|| Mat::new(&ln.vb, attn::KV_ROW / 2, KB_LD)),
-        };
+        let proj = project_qkv(lw, &ln.xq, xk, xv, &mut ln.qb, &mut ln.kb, &mut ln.vb, n, h, st)?;
         let kind = if lw.global { LayerKind::Global } else { LayerKind::Local };
         let aw = LayerWeights {
             kind,
