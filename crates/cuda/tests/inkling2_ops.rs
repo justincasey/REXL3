@@ -346,11 +346,11 @@ fn dequant_cache_serves_prefill_rows_and_refills_between_weights() {
     let (k, n) = (4608usize, 150usize);
     let mk = |r: &mut Rng| {
         let p = mxfp8::quantize(&bits(&rand_bf16(r, n * k, 0.03)), n, k);
-        let deq = up(&mxfp8::dequantize(&p));
-        (Weight::Fp8(Fp8Linear::new(&p).unwrap()), deq)
+        let host = mxfp8::dequantize(&p);
+        (Weight::Fp8(Fp8Linear::new(&p).unwrap()), up(&host), host)
     };
-    let ((wa, da), (wb, db)) = (mk(&mut r), mk(&mut r));
-    let wbf = Weight::Bf16(db.subview(0, n * k * 2));
+    let ((wa, da, _), (wb, db, host_b)) = (mk(&mut r), mk(&mut r));
+    let wbf = Weight::Bf16(up(&host_b));
     let mut cache = DequantCache::new(&[n * k * 2, 64]).unwrap();
     assert_eq!(cache.bytes(), n * k * 2 + 64);
     for (m, w, deq, tag) in [

@@ -384,7 +384,7 @@ impl DequantCache {
                 s
             })
             .collect();
-        Ok(Self { buf: DevBuf::zeroed(at.max(16))?, tags: vec![0; slots.len()], slots })
+        Ok(Self { buf: DevBuf::zeroed_view(at.max(16))?, tags: vec![0; slots.len()], slots })
     }
 
     /// Device bytes of all the slots.
