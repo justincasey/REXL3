@@ -325,27 +325,31 @@ __global__ void lab_spin_kernel(long long cycles) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// MXFP8 weights (Segment B1; layout and quantizer: src/inkling2/mxfp8.rs). A weight is an e4m3 code times a power-of-two scale (one scale byte, E8M0, for
-// each 32 k of a row: 2^(e - 127), e in 27..134). The kernels turn the codes back into bf16 EXACTLY (an e4m3 value has 4 significant bits and the
-// scaled value is inside bf16's normal range) and run the bf16 kernels' m16n8k16 chains on them in the same order, so every output is the bf16 kernels'
-// output on the dequantized weights, at every row count: only the bytes read from DRAM change.
+// MXINT8 weights (Segment B1; layout and quantizer: src/inkling2/mxfp8.rs). A weight is an int8 code (two's complement, -127..127) times a power-of-two
+// scale (one scale byte, E8M0, for each 32 k of a row: 2^(e - 127), e in 27..134). The kernels turn the codes back into bf16 EXACTLY (a code has at most
+// 7 significant bits, the scaled value is inside bf16's normal range) and run the bf16 kernels' m16n8k16 chains on them in the same order, so every
+// output is the bf16 kernels' output on the dequantized weights, at every row count: only the bytes read from DRAM change.
 
-// The bf16x2 multiplier 2^(120 + e - 127) of a scale byte e, in both halves.
+// The bf16x2 multiplier 2^(e - 127) of a scale byte e, in both halves (the exponent field of a bf16 is its 8 bits above the 7 mantissa bits).
 __device__ __forceinline__ u32 scale_mult(u32 e) {
-    const u32 m = (e + 120u) << 7;
+    const u32 m = e << 7;
     return m | (m << 16);
 }
 
-// 4 e4m3 codes (the bytes of w) to two bf16x2 words scaled by `mult`. A code's bits s eeee mmm put at bf16's s | eeee mmm at bits 10..4 read as the bf16
-// 2^(E - 127) * 1.mmm (E >= 1) or the bf16 subnormal 0.mmm * 2^-126 (E = 0); times 2^(120 + e - 127) that is exactly 2^(E - 7) * 1.mmm * 2^(e - 127)
-// resp. 0.mmm * 2^-6 * 2^(e - 127): the code's value at scale e. The addend is -0 so that a code of -0 stays -0 and +0 stays +0.
+// 4 int8 codes (the bytes of w) to two bf16x2 words scaled by `mult`. A code c as the f32 2^23 + (c + 128) (the sign bit of the byte flipped, then put in
+// the low mantissa bits of 2^23) minus (2^23 + 128) is exactly c; two of them pack to a bf16x2 without rounding (|c| <= 127), and the product with the
+// power-of-two scale is exact. The addend of the fma is -0 so that a zero code stays +0.
 __device__ __forceinline__ uint2 dq4(u32 w, u32 mult) {
-    const u32 lo = __byte_perm(w, 0u, 0x4140), hi = __byte_perm(w, 0u, 0x4342);     // [b0 0 b1 0] and [b2 0 b3 0]
-    const u32 a = ((lo << 4) & 0x07F007F0u) | ((lo << 8) & 0x80008000u);
-    const u32 b = ((hi << 4) & 0x07F007F0u) | ((hi << 8) & 0x80008000u);
-    u32 ra, rb;
-    asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(ra) : "r"(a), "r"(mult), "r"(0x80008000u));
-    asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(rb) : "r"(b), "r"(mult), "r"(0x80008000u));
+    const u32 u = w ^ 0x80808080u;     // c + 128 in each byte
+    const float f0 = __uint_as_float(0x4B000000u | (u & 0xFFu)) - 8388736.f;
+    const float f1 = __uint_as_float(0x4B000000u | ((u >> 8) & 0xFFu)) - 8388736.f;
+    const float f2 = __uint_as_float(0x4B000000u | ((u >> 16) & 0xFFu)) - 8388736.f;
+    const float f3 = __uint_as_float(0x4B000000u | (u >> 24)) - 8388736.f;
+    u32 p01, p23, ra, rb;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(p01) : "f"(f1), "f"(f0));     // upper half first
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(p23) : "f"(f3), "f"(f2));
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(ra) : "r"(p01), "r"(mult), "r"(0x80008000u));
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(rb) : "r"(p23), "r"(mult), "r"(0x80008000u));
     return make_uint2(ra, rb);
 }
 
