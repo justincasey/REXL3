@@ -16,7 +16,7 @@ use inkling2_support as pk;
 
 use common::*;
 use gb_cuda::graph::Graph;
-use gb_cuda::inkling2::conv::{commit, row_descs, CommitDesc, ConvIn, Residual, RowDesc, ShortConv};
+use gb_cuda::inkling2::conv::{commit, commit_layers, layer_table, row_descs, CommitDesc, ConvIn, Residual, RowDesc, ShortConv};
 use gb_cuda::inkling2::linear::{linear, linear_with, segments, LinKernel, LinOut};
 use gb_cuda::inkling2::mix::{mix, prescale_query};
 use gb_cuda::inkling2::reference as rf;
@@ -1424,5 +1424,36 @@ fn bench_narrow_kernels() {
             line += &format!(" | {kname} {best:7.1} us {:5.0} GB/s", bytes as f64 / best / 1e3);
         }
         println!("{line}");
+    }
+}
+
+/// One launch over many convs commits each exactly as its own launch does: the same descriptors (slots with 8, 3, 1 and 0 rows accepted),
+/// different window records and states per conv.
+#[test]
+fn conv_commit_layers_equals_per_conv_commits() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut r = Rng(43);
+    let (c, slots, rec_rows, convs) = (HIDDEN, 4usize, 8usize, 6usize);
+    let desc: Vec<CommitDesc> = [(0usize, 8i32), (1, 3), (2, 1), (3, 0)]
+        .iter()
+        .map(|&(s, k)| CommitDesc { slot: s as i32, row0: (s * rec_rows) as i32, accepted: k, _pad: 0 })
+        .collect();
+    let dd = up(&desc);
+    let recs: Vec<DevBuf> = (0..convs).map(|_| up_bf16(&rand_bf16(&mut r, slots * rec_rows * c, 1.5))).collect();
+    let init: Vec<Vec<f64>> = (0..convs).map(|_| rand_bf16(&mut r, slots * 3 * c, 1.5)).collect();
+    let mut solo: Vec<DevBuf> = init.iter().map(|v| up_bf16(v)).collect();
+    let batched: Vec<DevBuf> = init.iter().map(|v| up_bf16(v)).collect();
+    for i in 0..convs {
+        commit(&recs[i], ConvIn::Bf16, c, &dd, &mut solo[i], desc.len(), c, &st).unwrap();
+    }
+    let pairs: Vec<(&DevBuf, &DevBuf)> = recs.iter().zip(batched.iter()).collect();
+    let tab = layer_table(&pairs).unwrap();
+    commit_layers(&tab, convs, ConvIn::Bf16, c, &dd, desc.len(), c, &st).unwrap();
+    let n = slots * 3 * c * 2;
+    for i in 0..convs {
+        assert!(dl_raw::<u8>(&solo[i], n, &st) == dl_raw::<u8>(&batched[i], n, &st), "conv {i}: the batched commit differs");
+        // and it moved something (the state is not the initial one) for the slots that accepted rows
+        assert!(dl_raw::<u8>(&batched[i], n, &st) != dl_raw::<u8>(&up_bf16(&init[i]), n, &st), "conv {i}: nothing committed");
     }
 }

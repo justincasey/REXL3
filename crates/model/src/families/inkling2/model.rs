@@ -277,6 +277,13 @@ struct Pending {
     keep: Vec<Option<usize>>,
 }
 
+/// The per-layer pointer tables of the batched commit (`REXL3_INKLING2_COMMIT_LAYERS=0` keeps one launch per layer and conv): the attention and
+/// MoE output convs' (window record, state) pairs, all attention entries then all MoE ones, and the KV convs'. Device addresses, built once.
+struct CommitTabs {
+    conv: DevBuf,
+    kv: attn::KvCommitTable,
+}
+
 /// One rank.
 pub struct Inkling2Rank {
     pub cfg: Inkling2Config,
@@ -298,6 +305,8 @@ pub struct Inkling2Rank {
     attn_rec: Vec<DevBuf>,
     mlp_rec: Vec<DevBuf>,
     kv_rec: Vec<DevBuf>,
+    /// `None`: commits go layer by layer.
+    commit_tabs: Option<CommitTabs>,
     keep: DevBuf,
     tables: KvTables,
     table: BlockTable,
@@ -504,6 +513,16 @@ impl Inkling2Rank {
                 total += Ring::bytes_for(slots, attn::RING_ROWS) as u64;
             }
         }
+        let commit_tabs = if std::env::var("REXL3_INKLING2_COMMIT_LAYERS").map_or(true, |v| v != "0") {
+            let pairs: Vec<(&DevBuf, &DevBuf)> = (0..cfg.layers)
+                .map(|l| (&attn_rec[l], &attn_state[l]))
+                .chain((0..cfg.layers).map(|l| (&mlp_rec[l], &mlp_state[l])))
+                .collect();
+            let kv_pairs: Vec<(&DevBuf, &ConvState)> = (0..cfg.layers).map(|l| (&kv_rec[l], &kv_conv[l])).collect();
+            Some(CommitTabs { conv: conv::layer_table(&pairs)?, kv: attn::KvCommitTable::new(&kv_pairs)? })
+        } else {
+            None
+        };
         let keep = alloc(wr * 4, &mut total)?;
         let max_blocks = memory::max_blocks(opts.max_context);
         let tables = KvTables::new(opts.kv_pages, slots, max_blocks);
@@ -649,6 +668,7 @@ impl Inkling2Rank {
             attn_rec,
             mlp_rec,
             kv_rec,
+            commit_tabs,
             keep,
             tables,
             table,
@@ -823,10 +843,15 @@ impl Inkling2Rank {
         let h = self.cfg.hidden;
         self.stage.upload(&mut self.keep, &keep, &self.st)?;
         self.stage.upload(&mut self.b.cdesc, &cds, &self.st)?;
-        for l in 0..self.cfg.layers {
-            attn::conv_commit(&self.rows, &self.kv_rec[l], Some(&self.keep), &mut self.kv_conv[l], &self.st)?;
-            conv::commit(&self.attn_rec[l], ConvIn::Bf16, h, &self.b.cdesc, &mut self.attn_state[l], cds.len(), h, &self.st)?;
-            conv::commit(&self.mlp_rec[l], ConvIn::Bf16, h, &self.b.cdesc, &mut self.mlp_state[l], cds.len(), h, &self.st)?;
+        if let Some(t) = &self.commit_tabs {
+            attn::conv_commit_layers(&self.rows, &t.kv, Some(&self.keep), &self.st)?;
+            conv::commit_layers(&t.conv, 2 * self.cfg.layers, ConvIn::Bf16, h, &self.b.cdesc, cds.len(), h, &self.st)?;
+        } else {
+            for l in 0..self.cfg.layers {
+                attn::conv_commit(&self.rows, &self.kv_rec[l], Some(&self.keep), &mut self.kv_conv[l], &self.st)?;
+                conv::commit(&self.attn_rec[l], ConvIn::Bf16, h, &self.b.cdesc, &mut self.attn_state[l], cds.len(), h, &self.st)?;
+                conv::commit(&self.mlp_rec[l], ConvIn::Bf16, h, &self.b.cdesc, &mut self.mlp_state[l], cds.len(), h, &self.st)?;
+            }
         }
         Ok(())
     }

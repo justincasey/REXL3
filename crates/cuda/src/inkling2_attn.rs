@@ -229,6 +229,7 @@ mod ffi {
         pub fn gb_i2_attn(a: *const c_void, rb: i32, block_bound: i32, s: *mut c_void) -> i32;
         pub fn gb_i2_ring_write(a: *const c_void, s: *mut c_void) -> i32;
         pub fn gb_i2_conv_commit(a: *const c_void, s: *mut c_void) -> i32;
+        pub fn gb_i2_conv_commit_layers(a: *const c_void, tab: *const c_void, layers: i32, s: *mut c_void) -> i32;
     }
 }
 
@@ -750,6 +751,44 @@ pub fn conv_commit(rows: &Rows, rec: &DevBuf, keep: Option<&DevBuf>, conv: &mut 
         a.keep = k.ptr();
     }
     CudaError::check(unsafe { ffi::gb_i2_conv_commit(&a as *const Args as *const c_void, st.raw()) })
+}
+
+/// The (window record, conv state) device addresses of every layer, for [`conv_commit_layers`]: 16 bytes a layer. The buffers must outlive it
+/// (device allocations never move).
+pub struct KvCommitTable {
+    tab: DevBuf,
+    layers: usize,
+    min_rec_bytes: usize,
+}
+
+impl KvCommitTable {
+    pub fn new(layers: &[(&DevBuf, &ConvState)]) -> Result<Self, CudaError> {
+        let mut b = Vec::with_capacity(layers.len() * 16);
+        for (rec, conv) in layers {
+            b.extend((rec.ptr() as usize as u64).to_le_bytes());
+            b.extend((conv.buf.ptr() as usize as u64).to_le_bytes());
+        }
+        Ok(Self {
+            tab: DevBuf::from_slice(&b)?,
+            layers: layers.len(),
+            min_rec_bytes: layers.iter().map(|(r, _)| r.bytes()).min().unwrap_or(0),
+        })
+    }
+}
+
+/// [`conv_commit`] for every layer of `table` in one launch (one row plan and one `keep` for all of them): each layer's conv state becomes what its
+/// own [`conv_commit`] gives.
+pub fn conv_commit_layers(rows: &Rows, table: &KvCommitTable, keep: Option<&DevBuf>, st: &Stream) -> Result<(), CudaError> {
+    assert!(table.min_rec_bytes >= rows.rows * KV_ROW * 2, "inkling2_attn conv_commit_layers: a record buffer is too small");
+    let mut a = Args::new(rows);
+    a.conv_ld = i(CONV_TAPS * KV_ROW);
+    if let Some(k) = keep {
+        assert!(k.bytes() >= rows.rows * 4, "inkling2_attn conv_commit_layers: keep holds fewer than one i32 a row");
+        a.keep = k.ptr();
+    }
+    CudaError::check(unsafe {
+        ffi::gb_i2_conv_commit_layers(&a as *const Args as *const c_void, table.tab.ptr(), table.layers as i32, st.raw())
+    })
 }
 
 #[cfg(test)]

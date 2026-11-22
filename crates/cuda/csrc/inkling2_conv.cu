@@ -131,11 +131,22 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(ConvArgs a) {
     }
 }
 
-// Block (slot entry, channel block): state[slot] = the last 3 rows of (state[slot] ++ src rows row0 .. row0 + n - 1).
+// One layer's commit operands: the conv input (a window record) and the state it advances.
+struct LayerPtr {
+    const void* src;
+    void* state;
+};
+
+// Block (slot entry, channel block[, layer entry]): state[slot] = the last 3 rows of (state[slot] ++ src rows row0 .. row0 + n - 1). With a
+// table (`tab`, blockIdx.z indexes it) src and state are the entry's; without, the arguments.
 __global__ void __launch_bounds__(kThreads) commit_kernel(const void* src, int src_f32, int ld, const int4* __restrict__ desc,
-                                                          __nv_bfloat16* state, int C) {
+                                                          __nv_bfloat16* state, const LayerPtr* __restrict__ tab, int C) {
     gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
     gbp_pdl::pdl_trigger();
+    if (tab) {
+        src = tab[blockIdx.z].src;
+        state = static_cast<__nv_bfloat16*>(tab[blockIdx.z].state);
+    }
     const int c = (blockIdx.y * kThreads + threadIdx.x) * 8;
     if (c >= C) return;
     const int4 d = desc[blockIdx.x];
@@ -185,6 +196,20 @@ GB_EXPORT int gb_inkling2_conv_commit(const void* src, int src_f32, int ld, cons
     if (n == 0) return 0;
     const dim3 grid((unsigned)n, (unsigned)((C / 8 + kThreads - 1) / kThreads));
     gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), commit_kernel, grid, dim3(kThreads), 0, gb_stream(stream), src, src_f32, ld,
-                        static_cast<const int4*>(desc), static_cast<__nv_bfloat16*>(state), C);
+                        static_cast<const int4*>(desc), static_cast<__nv_bfloat16*>(state), static_cast<const LayerPtr*>(nullptr), C);
+    return GB_CHECK_LAUNCH();
+}
+
+// [`gb_inkling2_conv_commit`] for `entries` convs at once: tab [entries] of {src, state} device pointers (a window record viewed as
+// [slots * rec_rows, C] and the state it advances), every entry committed with the same desc [n], ld and C. Each entry's result is
+// what its own gb_inkling2_conv_commit launch gives (the kernel is the same).
+GB_EXPORT int gb_inkling2_conv_commit_layers(const void* tab, int entries, int src_f32, int ld, const void* desc, int n, int C,
+                                             void* stream) {
+    if (n < 0 || entries < 0 || C <= 0 || C % 8 || ld < C || ld % 8 || !desc || (entries > 0 && !tab)) return (int)cudaErrorInvalidValue;
+    if (n == 0 || entries == 0) return 0;
+    const dim3 grid((unsigned)n, (unsigned)((C / 8 + kThreads - 1) / kThreads), (unsigned)entries);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), commit_kernel, grid, dim3(kThreads), 0, gb_stream(stream),
+                        static_cast<const void*>(nullptr), src_f32, ld, static_cast<const int4*>(desc),
+                        static_cast<__nv_bfloat16*>(nullptr), static_cast<const LayerPtr*>(tab), C);
     return GB_CHECK_LAUNCH();
 }

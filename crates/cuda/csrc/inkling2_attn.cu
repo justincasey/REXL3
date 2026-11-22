@@ -966,9 +966,16 @@ __global__ void __launch_bounds__(64) ring_write_kernel(Args a) {
     dst[threadIdx.x] = src[threadIdx.x];
 }
 
-// One CTA a segment (at its first row), one thread a channel: the conv state becomes the 3 raw inputs before position p0 + n
-// (n = rows kept): the last of the kept rows' records and, for a short segment, the older state.
-__global__ void __launch_bounds__(KVROW) conv_commit_kernel(Args a) {
+// One layer's operands of the KV conv commit: its window record and its conv state.
+struct KvLayer {
+    __nv_bfloat16* rec;
+    __nv_bfloat16* conv;
+};
+
+// One CTA a segment (at its first row)[, blockIdx.y a layer of `tab`: that entry's rec and conv instead of the arguments'], one thread a
+// channel: the conv state becomes the 3 raw inputs before position p0 + n (n = rows kept): the last of the kept rows' records and, for a
+// short segment, the older state.
+__global__ void __launch_bounds__(KVROW) conv_commit_kernel(Args a, const KvLayer* __restrict__ tab) {
     gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
     gbp_pdl::pdl_trigger();
     const int r = blockIdx.x;
@@ -976,12 +983,14 @@ __global__ void __launch_bounds__(KVROW) conv_commit_kernel(Args a) {
     const int len = seglen_at(a, r);
     const int n = a.keep ? min(max(a.keep[r], 0), len) : len;
     const int s = a.slot[r], ch = threadIdx.x;
-    __nv_bfloat16* st = a.conv + (size_t)s * a.conv_ld + ch;
+    const __nv_bfloat16* rec = tab ? tab[blockIdx.y].rec : a.rec;
+    __nv_bfloat16* conv = tab ? tab[blockIdx.y].conv : a.conv;
+    __nv_bfloat16* st = conv + (size_t)s * a.conv_ld + ch;
     __nv_bfloat16 v[3];
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
         const int j = n - 3 + i;  // the kept sequence's index: < 0 is the old state's tap 3 + j
-        v[i] = j >= 0 ? a.rec[(size_t)(r + j) * KVROW + ch] : st[(3 + j) * KVROW];
+        v[i] = j >= 0 ? rec[(size_t)(r + j) * KVROW + ch] : st[(3 + j) * KVROW];
     }
 #pragma unroll
     for (int i = 0; i < 3; ++i) st[i * KVROW] = v[i];
@@ -1043,6 +1052,16 @@ GB_EXPORT int gb_i2_ring_write(const Args* a, void* stream) {
 
 GB_EXPORT int gb_i2_conv_commit(const Args* a, void* stream) {
     if (a->rows <= 0) return 0;
-    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), conv_commit_kernel, dim3(a->rows), dim3(KVROW), 0, gb_stream(stream), *a);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), conv_commit_kernel, dim3(a->rows), dim3(KVROW), 0, gb_stream(stream), *a,
+                        static_cast<const KvLayer*>(nullptr));
+    return GB_CHECK_LAUNCH();
+}
+
+// gb_i2_conv_commit for `layers` layers at once: tab [layers] of {rec, conv} device pointers; `a` carries the row plan and keep (its own rec and
+// conv are not used). Each layer's result is what its own gb_i2_conv_commit launch gives (the same kernel).
+GB_EXPORT int gb_i2_conv_commit_layers(const Args* a, const void* tab, int layers, void* stream) {
+    if (a->rows <= 0 || layers <= 0 || !tab) return a->rows <= 0 || layers == 0 ? 0 : (int)cudaErrorInvalidValue;
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), conv_commit_kernel, dim3(a->rows, (unsigned)layers), dim3(KVROW), 0, gb_stream(stream),
+                        *a, static_cast<const KvLayer*>(tab));
     return GB_CHECK_LAUNCH();
 }
