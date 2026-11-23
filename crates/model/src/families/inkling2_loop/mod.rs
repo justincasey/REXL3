@@ -16,9 +16,11 @@
 pub mod backend;
 pub mod bind;
 pub mod config;
+pub mod device;
 pub mod dims;
 pub mod inventory;
 pub mod memory;
+pub mod model;
 pub mod schedule;
 pub mod weights;
 
