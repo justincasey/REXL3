@@ -1651,6 +1651,49 @@ mod mini_drafter {
         gb_cuda::exl3_linear::set_pdl_mask(0).unwrap();
     }
 
+    /// Golden hashes of one run on the pinned pack (`testdata/gpu/golden_inkling2_loop_dspark.txt`; `REXL3_GOLDEN_OUT=FILE` writes them
+    /// instead): the drafts, the block rows, the Markov state and latent, the logits and the global layer's K/V at 1,299, on both planes.
+    #[test]
+    fn mini_golden_hashes() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let taps = synth_taps(SYN, 31);
+        let toks = synth_tokens(SYN + 1, 32);
+        let lens = [1usize, 64, 1024, 1300];
+        let tables = interleaved(lens.len(), (SYN + BLOCK).div_ceil(PAGE_TOKENS));
+        let mut text = String::new();
+        for (plane, tag) in [(PlaneFmt::Bf16, ""), (PlaneFmt::Int8, "int8 ")] {
+            let mut r = Run::new(host, &w, plane, &tables, lens.len(), SYN + BLOCK, &taps);
+            let segs: Vec<CommitSeg> =
+                lens.iter().enumerate().map(|(s, &n)| CommitSeg { slot: s, pos0: 0, rows: n, tap_row0: 0 }).collect();
+            r.commit(&segs);
+            let reqs: Vec<ProposeReq> = lens.iter().enumerate().map(|(s, &n)| ProposeReq { slot: s, anchor: toks[n] }).collect();
+            let o = r.propose(&w, &reqs, &TRACE);
+            let trace = o.trace.unwrap();
+            let kv: Vec<u16> = (0..LAYERS).flat_map(|l| r.d.kv.read_position(l, 3, 1299, &r.tables[3], &r.st).unwrap()).collect();
+            let hd: Vec<u16> = trace.iter().flat_map(|t| t.hd.iter().copied()).collect();
+            let lg: Vec<f32> = trace.iter().flat_map(|t| t.logits.iter().copied()).collect();
+            let st: Vec<u16> = trace.iter().flat_map(|t| t.state.iter().chain(&t.latent).copied()).collect();
+            text += &format!(
+                "{tag}lengths {lens:?} drafts {:016x} hd {:016x} markov {:016x} logits {:016x} kv@1299 {:016x}\n",
+                fnv(bytes(&o.tokens)),
+                fnv(bytes(&hd)),
+                fnv(bytes(&st)),
+                fnv(bytes(&lg)),
+                fnv(bytes(&kv))
+            );
+        }
+        let path = crate::common::repo_root().join("testdata/gpu/golden_inkling2_loop_dspark.txt");
+        if let Ok(dst) = std::env::var("REXL3_GOLDEN_OUT") {
+            std::fs::write(&dst, &text).unwrap();
+            eprintln!("wrote {dst}:\n{text}");
+            return;
+        }
+        let want = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(text, want, "golden hashes differ from {}", path.display());
+        eprintln!("golden hashes equal {}", path.display());
+    }
+
     #[test]
     fn mini_propose_timing() {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
