@@ -53,6 +53,8 @@ use gb_cuda::moe::MoeScratch;
 use gb_cuda::moe_owned::OwnScratch;
 use gb_cuda::moe_prefill::PrefillScratch;
 use gb_cuda::rt::HostStage;
+use gb_cuda::graph::{fork, join, wait};
+use gb_cuda::rt::Event;
 use gb_cuda::{glue, CudaError, DevBuf, Stream};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -180,6 +182,25 @@ struct Bufs {
 }
 
 /// A window whose commits are not applied yet: its segments `(slot, first row, rows, first position)` and the rows each slot keeps.
+/// The two side streams of a window's attention inputs and the events that fork and join them.
+struct VisitLanes {
+    s: [Stream; 2],
+    fork: [Event; 2],
+    join: [Event; 2],
+    q_ready: Event,
+}
+
+impl VisitLanes {
+    fn new() -> Result<Self, CudaError> {
+        Ok(Self {
+            s: [Stream::new_nonblocking()?, Stream::new_nonblocking()?],
+            fork: [Event::new()?, Event::new()?],
+            join: [Event::new()?, Event::new()?],
+            q_ready: Event::new()?,
+        })
+    }
+}
+
 struct Pending {
     segs: Vec<(usize, usize, usize, usize)>,
     keep: Vec<Option<usize>>,
@@ -241,6 +262,10 @@ pub struct Inkling2LoopRank {
     own_dec: Vec<OwnScratch>,
     band_out: Vec<DevBuf>,
     lanes: BandLanes,
+    /// The window's side streams (lane 0: the K branch, lane 1: the V branch and the gate), their workspaces and controller scratches.
+    vlanes: VisitLanes,
+    lane_ws: Vec<DevBuf>,
+    lane_ctl: Vec<CtlScratch>,
     /// Whether independent chains run on side streams (on unless `REXL3_INKLING2_LOOP_OVERLAP=0`).
     overlap: bool,
     moe_pf: PrefillScratch,
@@ -326,6 +351,16 @@ impl Inkling2LoopRank {
         for n in [opts.window_rows, 1] {
             ws_bytes = ws_bytes.max(exl3_workspace_bytes(&w.unembed, n));
         }
+        // the side streams' dense EXL3 workspaces (window rows only: the lanes run in windows) and controller scratches
+        let mut lane_ws_bytes = 0usize;
+        for l in &w.layers {
+            for x in [&l.gate, &l.wk, &l.wv] {
+                lane_ws_bytes = lane_ws_bytes.max(exl3_workspace_bytes(x, opts.window_rows));
+            }
+        }
+        let lane_ws: Vec<DevBuf> = (0..2).map(|_| alloc(lane_ws_bytes as u64, &mut total)).collect::<Result<_, _>>()?;
+        let lane_ctl: Vec<CtlScratch> = (0..2).map(|_| CtlScratch::new(opts.window_rows, h)).collect::<Result<_, _>>()?;
+        total += 2 * CtlScratch::bytes(opts.window_rows, h) as u64;
         let vocab_cols = vocab::EXL3_COLUMNS;
         let b = Bufs {
             ids: alloc(r * 4, &mut total)?,
@@ -415,6 +450,9 @@ impl Inkling2LoopRank {
             own_dec,
             band_out,
             lanes,
+            vlanes: VisitLanes::new()?,
+            lane_ws,
+            lane_ctl,
             overlap: !matches!(std::env::var(graphs::ENV_OVERLAP).as_deref(), Ok("0" | "off" | "false" | "no")),
             moe_pf,
             own,
@@ -698,6 +736,8 @@ impl Inkling2LoopRank {
         let core_start = c.loop_cfg.core_start;
         let core_end = core_start + c.loop_cfg.core_layers();
         let passes = c.loop_cfg.passes;
+        let par = window && self.overlap;
+        let (vl, lctl, lws) = (&self.vlanes, &mut self.lane_ctl, &mut self.lane_ws);
         let mut planes = dump_ops.map(|_| Planes::default());
         let ops = dump_ops == Some(true);
         // SAFETY: every pointer is a live device buffer of at least `n` rows of the sizes given
@@ -780,13 +820,30 @@ impl Inkling2LoopRank {
                     } else {
                         mix_raw(&srcs, None, q, &mut [&mut b.dest[0]], n, h, h, h, st)?;
                     }
-                    for (j, out) in [&mut b.xq, &mut b.xk, &mut b.xv].into_iter().enumerate() {
-                        let (dest, gamma) = if vis.global { (&b.dest[j], &lw.attn_gammas[j]) } else { (&b.dest[0], &lw.attn_gammas[0]) };
-                        lp.controllers[j].forward(dest, &b.msg[j], gamma, out, None, n, h, &mut self.ctl, st)?;
-                    }
                 }
             }
             let distinct = vis.global || vis.messages;
+            // the side streams of a window: lane 0 takes the K branch, lane 1 the V branch (and the gate), forked after the mix
+            if par {
+                fork(st, &vl.s[0], &vl.fork[0])?;
+                fork(st, &vl.s[1], &vl.fork[1])?;
+            }
+            if vis.messages {
+                // the controllers of the q, k and v inputs: independent chains over the same mix, one a lane in a window
+                let lp = lw.looped.as_ref().expect("a core layer has its controllers");
+                for (j, out) in [&mut b.xq, &mut b.xk, &mut b.xv].into_iter().enumerate() {
+                    let (dest, gamma) = if vis.global { (&b.dest[j], &lw.attn_gammas[j]) } else { (&b.dest[0], &lw.attn_gammas[0]) };
+                    let (scratch, stream): (&mut CtlScratch, &Stream) = match (par, j) {
+                        (true, 1) => (&mut lctl[0], &vl.s[0]),
+                        (true, 2) => (&mut lctl[1], &vl.s[1]),
+                        _ => (&mut self.ctl, st),
+                    };
+                    lp.controllers[j].forward(dest, &b.msg[j], gamma, out, None, n, h, scratch, stream)?;
+                }
+            }
+            if par {
+                vl.q_ready.record(st)?;
+            }
             if vis.messages && ops {
                 let pl = planes.as_mut().unwrap();
                 for x in [&b.xq, &b.xk, &b.xv] {
@@ -794,12 +851,30 @@ impl Inkling2LoopRank {
                 }
             }
             // the projections: q, gate, r (from the q input), k, v, the sink, and a global layer's dynamic conv taps
-            exl3_project(&lw.wq, &b.xq, &mut b.qb, n, Exl3Out::Bf16, &mut b.ws, st)?;
-            exl3_project(&lw.gate, &b.xq, &mut b.gb, n, Exl3Out::Bf16, &mut b.ws, st)?;
-            exl3_project(&lw.wr, &b.xq, &mut b.rb, n, Exl3Out::Bf16, &mut b.ws, st)?;
-            linear(&b.xq, h, &lw.sink, &mut b.sb, nh, n, h, nh, LinOut::Bf16, st)?;
-            {
-                let (xk, xv) = if distinct { (&b.xk, &b.xv) } else { (&b.xq, &b.xq) };
+            let (xk, xv) = if distinct { (&b.xk, &b.xv) } else { (&b.xq, &b.xq) };
+            if par {
+                // q and r on the rank's stream; k and its taps on lane 0; v and its taps, then the gate and the sink, on lane 1 (each with its own
+                // workspace); the lanes join before the prologue reads their outputs
+                let (s0, s1) = (&vl.s[0], &vl.s[1]);
+                let [ws0, ws1] = &mut lws[..] else { unreachable!("two lane workspaces") };
+                exl3_project(&lw.wq, &b.xq, &mut b.qb, n, Exl3Out::Bf16, &mut b.ws, st)?;
+                exl3_project(&lw.wk, xk, &mut b.kb, n, Exl3Out::Bf16, ws0, s0)?;
+                exl3_project(&lw.wv, xv, &mut b.vb, n, Exl3Out::Bf16, ws1, s1)?;
+                if let (Some(dk), Some(dv)) = (&lw.dyn_k, &lw.dyn_v) {
+                    linear(xk, h, dk, &mut b.dk, dyn_cols, n, h, dyn_cols, LinOut::Bf16, s0)?;
+                    linear(xv, h, dv, &mut b.dv, dyn_cols, n, h, dyn_cols, LinOut::Bf16, s1)?;
+                }
+                exl3_project(&lw.wr, &b.xq, &mut b.rb, n, Exl3Out::Bf16, &mut b.ws, st)?;
+                wait(s1, &vl.q_ready)?;
+                exl3_project(&lw.gate, &b.xq, &mut b.gb, n, Exl3Out::Bf16, ws1, s1)?;
+                linear(&b.xq, h, &lw.sink, &mut b.sb, nh, n, h, nh, LinOut::Bf16, s1)?;
+                join(st, s0, &vl.join[0])?;
+                join(st, s1, &vl.join[1])?;
+            } else {
+                exl3_project(&lw.wq, &b.xq, &mut b.qb, n, Exl3Out::Bf16, &mut b.ws, st)?;
+                exl3_project(&lw.gate, &b.xq, &mut b.gb, n, Exl3Out::Bf16, &mut b.ws, st)?;
+                exl3_project(&lw.wr, &b.xq, &mut b.rb, n, Exl3Out::Bf16, &mut b.ws, st)?;
+                linear(&b.xq, h, &lw.sink, &mut b.sb, nh, n, h, nh, LinOut::Bf16, st)?;
                 exl3_project(&lw.wk, xk, &mut b.kb, n, Exl3Out::Bf16, &mut b.ws, st)?;
                 exl3_project(&lw.wv, xv, &mut b.vb, n, Exl3Out::Bf16, &mut b.ws, st)?;
                 if let (Some(dk), Some(dv)) = (&lw.dyn_k, &lw.dyn_v) {
