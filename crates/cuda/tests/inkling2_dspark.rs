@@ -1314,10 +1314,18 @@ mod mini_drafter {
             }
         }
         let tot = p_count * DRAFTS;
+        // the leading drafts that equal the tokens the target went on to produce (meaningful on a real-feature case only)
+        let accepted: Vec<usize> = (0..p_count)
+            .map(|i| {
+                let p = c.anchors[i];
+                let truth = &c.tokens[(p + 1).min(c.tokens.len())..(p + 1 + DRAFTS).min(c.tokens.len())];
+                truth.iter().zip(&r.tokens[i]).take_while(|(a, b)| **a as u32 == **b).count()
+            })
+            .collect();
         eprintln!(
             "{name} (anchors {:?}):\n  ctx K/V {kv}\n  f_rnn {frnn}\n  hd {hd}\n  Markov state {markov}\n  Markov latent {latent}\n  logits max |d| {lg_max} mean {:.2e}\n  \
              drafts {agree}/{tot} equal (first divergence per anchor {first_div:?}); teacher-forced picks {forced_agree}/{tot} equal ({flips} flips, \
-             worst reference gap {worst_gap})",
+             worst reference gap {worst_gap})\n  drafts equal to the target's next tokens (greedy prefix, of at most {DRAFTS}): {accepted:?}",
             c.anchors,
             lg_sum / lg_n.max(1) as f64,
         );
@@ -1334,12 +1342,14 @@ mod mini_drafter {
             eprintln!("REXL3_INKLING2_LOOP_DIR / REXL3_INKLING2_LOOP_DSPARK_ORACLE unset: not run");
             return;
         };
+        // every case the folder holds (`C_meta.json`), the synthetic `long` first, then the real-feature cases by name
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix("_meta.json").map(String::from))
+            .collect();
+        names.sort_by_key(|n| (n != "long", n.clone()));
         let mut ran = 0;
-        for name in ["long", "real_raw-counting", "real_chat-sky-effort0.9"] {
-            if !dir.join(format!("{name}_meta.json")).exists() {
-                eprintln!("{name}: no fixture in {}", dir.display());
-                continue;
-            }
+        for name in &names {
             let c = load_case(&dir, name);
             for plane in [PlaneFmt::Bf16, PlaneFmt::Int8] {
                 let r = run_case(host, &w, plane, &c);
@@ -1486,6 +1496,45 @@ mod mini_drafter {
         let b = r.propose(&w, &[ProposeReq { slot: 1, anchor: toks[1250] }], &TRACE);
         same("restored slot", &(a.tokens, a.trace.unwrap()), &(b.tokens, b.trace.unwrap()));
         eprintln!("a slot restored from its snapshot and plane pages proposes the same bits");
+    }
+
+    /// The norm rows at the Mini's width: a row of 2,304 is 9 columns on each of 256 threads (the Small's 4,608 is the same 9 on 512), summed in
+    /// double by the warp shfl_xor tree and then the 8 warps in order, where this reference sums the 2,304 squares front to back. The two
+    /// double sums differ by rounding at 2^-53, which moves a bf16 output only when a value sits that close to a rounding tie, so over
+    /// 5.5 million outputs (2,400 rows x 2,304; f_rnn is the Markov head's mix: `bf16(rmsnorm_w(sum_t alpha[3][t] F_t, dflare_norm))`) none may differ.
+    #[test]
+    fn mini_norm_rows_equal_the_float64_reference() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        const SLOTS: usize = 48;
+        const ROUNDS: usize = 50;
+        let n = SLOTS * ROUNDS;
+        let taps = synth_taps(n, 71);
+        let tables = interleaved(SLOTS, 1);
+        let mut r = Run::new(host, &w, PlaneFmt::Bf16, &tables, 1, 64, &taps);
+        let alpha = fuse_alpha(&host.fuse_weight);
+        let a = &alpha[(MIXES - 1) * TAPS..MIXES * TAPS];
+        let nw = &host.markov.dflare_norm;
+        let (mut diff, mut total, mut worst) = (0usize, 0usize, 0f64);
+        for round in 0..ROUNDS {
+            for s in 0..SLOTS {
+                r.d.reset_slot(s);
+                let row = round * SLOTS + s;
+                r.commit(&[CommitSeg { slot: s, pos0: 0, rows: 1, tap_row0: row }]);
+                let f = &taps[row * TAP_ROW..(row + 1) * TAP_ROW];
+                let m: Vec<f64> = (0..H).map(|c| (0..TAPS).fold(0.0f64, |acc, t| acc + a[t] as f64 * bf16(f[t * H + c]) as f64)).collect();
+                let inv = 1.0 / (m.iter().map(|x| x * x).sum::<f64>() / H as f64 + 1e-6).sqrt();
+                let want: Vec<u16> = m.iter().enumerate().map(|(c, x)| to_bf(((x * inv) * bf16(nw[c]) as f64) as f32)).collect();
+                let got = r.d.kv.read_frnn(s, &r.st).unwrap();
+                for (g, x) in got.iter().zip(&want) {
+                    diff += (g != x) as usize;
+                    worst = worst.max((bf16(*g) as f64 - bf16(*x) as f64).abs() / (bf16(*x) as f64).abs().max(1e-30));
+                }
+                total += H;
+            }
+        }
+        eprintln!("norm rows at 2,304 (256 threads of 9 columns) vs the float64 reference: {diff} of {total} bf16 outputs differ (worst relative {worst:.2e})");
+        assert_eq!(diff, 0, "{diff} of {total} norm outputs differ from the float64 reference");
     }
 
     #[test]
