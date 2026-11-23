@@ -20,6 +20,7 @@
 
 pub mod backend;
 pub mod bind;
+pub mod bootmem;
 pub mod config;
 pub mod device;
 pub mod dims;

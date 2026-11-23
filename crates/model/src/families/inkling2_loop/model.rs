@@ -342,8 +342,10 @@ impl Inkling2LoopRank {
         let mut total = 0u64;
         let kinds: Vec<LayerKind> =
             sched.visits().iter().map(|v| if v.global { LayerKind::Global } else { LayerKind::Local }).collect();
+        super::bootmem::stage("rank_start");
         let vs = VisitState::new(shape, &kinds, slots, d.ring_rows, opts.kv_pages, opts.window_rows)?;
         total += VisitState::bytes_for(shape, &kinds, slots, d.ring_rows, opts.kv_pages, opts.window_rows) as u64;
+        super::bootmem::stage("visit_state_kv_pool_rings");
         let (mut attn_state, mut mlp_state, mut attn_rec, mut mlp_rec) = (vec![], vec![], vec![], vec![]);
         for _ in 0..visits {
             attn_state.push(alloc((slots * conv::STATE_ROWS) as u64 * hb * 2, &mut total)?);
@@ -361,6 +363,7 @@ impl Inkling2LoopRank {
         let tables = KvTables::new(opts.kv_pages, slots, max_blocks);
         let table = BlockTable::from_host(&vec![Vec::new(); slots], max_blocks)?;
         total += (slots * max_blocks * 4) as u64;
+        super::bootmem::stage("slot_state_conv_tables");
         // the step
         let nres = cfg.layers / cfg.attn_res.block + memory::RESIDUAL_EXTRA as usize;
         let res = (0..nres).map(|_| alloc(r * hb * 2, &mut total)).collect::<Result<Vec<_>, _>>()?;
@@ -388,6 +391,7 @@ impl Inkling2LoopRank {
         let lane_ws: Vec<DevBuf> = (0..2).map(|_| alloc(lane_ws_bytes as u64, &mut total)).collect::<Result<_, _>>()?;
         let lane_ctl: Vec<CtlScratch> = (0..2).map(|_| CtlScratch::new(opts.window_rows, h)).collect::<Result<_, _>>()?;
         total += 2 * CtlScratch::bytes(opts.window_rows, h) as u64;
+        super::bootmem::stage("lane_scratch");
         let vocab_cols = vocab::EXL3_COLUMNS;
         let b = Bufs {
             ids: alloc(r * 4, &mut total)?,
@@ -423,6 +427,7 @@ impl Inkling2LoopRank {
             tids: alloc(wr * MAX_CANDIDATES as u64 * 4, &mut total)?,
             ws: alloc(ws_bytes as u64, &mut total)?,
         };
+        super::bootmem::stage("step_buffers");
         let rows_plan = Rows::with_capacity(rows)?;
         total += (rows * 8 + Rows::plan_bytes(rows)) as u64;
         let cap = Scratch::partials_for(opts.window_rows.min(128), opts.max_context);
@@ -430,6 +435,7 @@ impl Inkling2LoopRank {
         total += Scratch::bytes_for_shape(shape, rows, cap) as u64;
         let ctl = CtlScratch::new(rows, h)?;
         total += CtlScratch::bytes(rows, h) as u64;
+        super::bootmem::stage("attention_and_controller_scratch");
         let moe = d.moe_dims(cfg.route_scale);
         let max_bands = w.layers.iter().map(|l| l.experts.band_count()).max().unwrap_or(1).max(1);
         let dec_rows = opts.window_rows.min(128);
@@ -445,6 +451,7 @@ impl Inkling2LoopRank {
         total += moe_pf.bytes() as u64;
         let own = OwnScratch::new(&moe, rows)?;
         total += OwnScratch::bytes_for(&moe, rows) as u64;
+        super::bootmem::stage("moe_scratch_decode_prefill_owned");
         let opts_max_context = opts.max_context;
         let ops = std::env::var(DUMP_OPS_ENV).is_ok_and(|v| !v.is_empty() && v != "0");
         let dump = std::env::var_os(DUMP_ENV).map(|dir| Dump { dir: PathBuf::from(dir), chunk: 0, ops });
@@ -499,6 +506,7 @@ impl Inkling2LoopRank {
             let (dir, ops) = (dp.dir, dp.ops);
             rank.set_dump(Some((dir, ops)))?;
         }
+        super::bootmem::stage("rank_ready");
         gb_cuda::rt::device_sync()?;
         Ok(rank)
     }
@@ -1223,6 +1231,7 @@ impl Inkling2LoopRank {
                             g.nodes(),
                             t.elapsed().as_secs_f64() * 1e3
                         );
+                        super::bootmem::stage("graph_captured");
                         self.graphs.mark_ready(key, g);
                         self.launch_graph(key)
                     }

@@ -24,3 +24,7 @@
   the loader says by how much.
 - The Inkling 2 Mini declares its own reasoning levels: each level carries the number the template renders, and no level suppresses
   reasoning (`none` is short reasoning, as the model card says); the Small's declaration is unchanged.
+- The Inkling 2 Mini boot logs the device's free memory after each allocation stage (`event=mem_stage`: the context, the weights, the KV
+  pool and rings, the slot state, the step buffers, the scratches, the tower, the cache arena, each graph capture), so the memory plan can
+  be priced from measured figures. The server raises the Mini's request, prefill, decision and queue timeouts to 14,400 s at a window above
+  524,288 tokens, as it does for the Small.

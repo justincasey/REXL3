@@ -435,6 +435,7 @@ impl LoopRank for Inkling2LoopRank {
 pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> Result<Box<dyn ServeEngine>, ModelError> {
     let o = ctx.options;
     refuse_unsupported(o)?;
+    super::bootmem::stage("boot_start");
     let (ck, inv) = inventory::scan(&fam.dir).map_err(ModelError::Config)?;
     refuse_images_without_tower(o, &inv)?;
     let w = bind::bind(cfg, &inv).map_err(|e| ModelError::Config(e.to_string()))?;
@@ -444,6 +445,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
         super::draft::DraftGeometry::from_config(cfg).map_err(ModelError::Config)?;
     }
     let sp = plan_rank(cfg, &bits, o)?;
+    super::bootmem::stage("planned");
     if sp.model.slots < sp.requested_slots {
         eprintln!("rexl3 event=slots_shrunk requested={} granted={}", sp.requested_slots, sp.model.slots);
     }
@@ -490,6 +492,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
         );
     }
     boot::mark("weights_loaded", Some(gib(dw.bytes)));
+    super::bootmem::stage("weights_loaded");
     let mut rank = Inkling2LoopRank::new(cfg.clone(), dw, sp.model.clone())?;
     if sp.drafter {
         let t = std::time::Instant::now();
@@ -530,10 +533,12 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
         }
         None => None,
     };
+    super::bootmem::stage("vision_tower");
     let mut backend = Inkling2LoopBackend::new(rank, sp.model.prefill_rows, sp.model.slots, sp.model.window_rows)?;
     if cache.enabled() {
         backend = backend.with_prefix_cache(prefix_namespace(&crate::fingerprint::fingerprint(&ck), sp.drafter), cache)?;
     }
+    super::bootmem::stage("prefix_cache_arena");
     let admission = sp
         .plan
         .admission(ModelMemory::from_profile(&sp.profile, 0, 0), sp.model.slots, sp.model.max_context)
@@ -552,6 +557,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     };
     let engine = Engine::new(backend, admission, EngineConfig { max_rows: window, max_drafts, cost, drafting }, make);
     let engine = if cache.enabled() { engine.with_prefix_cache(interactive_prefix_config_from_env()?) } else { engine };
+    super::bootmem::stage("engine_ready");
     let policy = spec_policy()?;
     let learn = !matches!(std::env::var(ENV_SPEC_LEARN).as_deref(), Ok("0" | "off" | "false" | "no"));
     let engine = match policy {
