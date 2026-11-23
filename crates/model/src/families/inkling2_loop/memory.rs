@@ -123,14 +123,21 @@ pub fn draft_fold_bytes(cfg: &Inkling2LoopConfig) -> u64 {
     (cfg.vocab.next_multiple_of(128) * (cfg.mtp.markov_rank + 1)) as u64 * BF16
 }
 
+/// Bytes of DraftSlim's proxy of the fold (always priced, also when `REXL3_INKLING2_LOOP_DRAFT_SLIM=0` leaves it unbuilt): the rank-16 table
+/// `[201,088][16]` bf16 and the principal axes `[16][256]` f32.
+pub fn draft_slim_bytes() -> u64 {
+    use gb_cuda::inkling2::dspark::{mini as m, MARKOV_RANK};
+    (m::VOCAB_COLS * m::SLIM_RANK * 2 + m::SLIM_RANK * MARKOV_RANK * 4) as u64
+}
+
 /// The drafter's resident weights: the pack's tensors ([`super::weights::weight_bytes`]), less the 4-byte codebook marker each of its
 /// EXL3 groups carries on disk (nine linears a draft layer, `rnn_proj` and `hidden_out`), plus the mixing weights widened from bf16 to f32
-/// (`alpha`, the softmax of `fuse_weight`), plus the fold ([`draft_fold_bytes`]).
+/// (`alpha`, the softmax of `fuse_weight`), plus the fold ([`draft_fold_bytes`]) and its proxy ([`draft_slim_bytes`]).
 pub fn draft_weight_bytes(cfg: &Inkling2LoopConfig, bits: &super::weights::PackBits) -> u64 {
     let m = &cfg.mtp;
     let groups = (m.layers * 9 + 2) as u64;
     let widened = ((m.layers + 1) * m.target_layer_ids.len()) as u64 * (F32 - BF16);
-    super::weights::weight_bytes(cfg, bits).drafter - 4 * groups + widened + draft_fold_bytes(cfg)
+    super::weights::weight_bytes(cfg, bits).drafter - 4 * groups + widened + draft_fold_bytes(cfg) + draft_slim_bytes()
 }
 
 /// The drafter's scratch for [`DRAFT_MAX_REQS`] proposals at `max_context` (`gb_cuda::inkling2::dspark::mini::planned_bytes` less its state):
@@ -534,8 +541,12 @@ mod tests {
         let state = 4 * draft_slot_bytes(&c) + 4100 * page + taps + draft_scratch_bytes(262_144);
         // 2,335,736,192 before the drafter's draft pick moved onto the split top-k: its candidate buffer is 784 bytes a request, the exchange
         // buffer's was 8 (4 requests: + 3,104 bytes; `state_and_taps_bytes` 216,461,696 -> 216,464,800 in the boot log)
-        assert_eq!(state, 2_335_739_296);
-        assert_eq!(draft_weight_bytes(&c, &shipped_bits()), 339_917_888);
+        // DraftSlim: 2,335,739,296 before. The attention partial buffers at 262,144 positions shrink from 65 to 33 partials a request (the
+        // global layer's group grows with the context: 12.6 MB at 4 requests) and the scratch adds the scan's scores, block bests, key and
+        // counter (3.2 MB at 4 requests): -9,555,760 bytes
+        assert_eq!(state, 2_326_183_536);
+        // 339,917,888 before, plus the proxy of the fold: [201,088][16] bf16 and [16][256] f32 (6,451,200 bytes)
+        assert_eq!(draft_weight_bytes(&c, &shipped_bits()), 346_369_088);
     }
 
     #[test]
