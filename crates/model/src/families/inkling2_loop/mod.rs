@@ -13,6 +13,7 @@
 //! (each moves into `family::BUILT_COMPONENTS` in the commit that lands it, with its oracle comparison), and `build` refuses by name
 //! until they all do.
 
+pub mod backend;
 pub mod bind;
 pub mod config;
 pub mod dims;
