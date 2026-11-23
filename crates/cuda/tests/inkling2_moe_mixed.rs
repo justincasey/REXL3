@@ -7,18 +7,19 @@
 //!   single-band chain), and the layer's output is the fp32 `fmaf` chain of those pairs in slot order, rounded once to bf16;
 //! - a poisoned scratch: every pick's `y_pairs` row is written, by exactly one band (no filler at TP1);
 //! - graph replay == eager over bands;
-//! - the Mini's shape (2304 x 1152, 128 experts, top 8) on REAL tensors of layers 12 and 23 against the oracle's expert FFN
-//!   (`REXL3_INKLING2_DIR` = the Mini pack; goldens `testdata/inkling2_loop/gpu/moe_layer{12,23}.safetensors`, see its README);
-//! - `bench_` (ignored): the cost of a decode token over bands.
+//! - the Mini's shape (2304 x 1152, 128 experts, top 8) on REAL tensors of layers 12, 22 and 23 against the oracle's expert FFN
+//!   (`REXL3_INKLING2_LOOP_DIR` or `REXL3_INKLING2_DIR` = the Mini pack; goldens `testdata/inkling2_loop/gpu/moe_layer{12,22,23}.safetensors`,
+//!   see its README);
+//! - `bench_` (needs `REXL3_MOE_BENCH=1`): the cost of a decode token over bands.
 //!
 //! ```text
 //! cargo test --release -p gb-cuda --test inkling2_moe_mixed -- --test-threads=1
-//! REXL3_INKLING2_DIR=<mini pack> cargo test --release -p gb-cuda --test inkling2_moe_mixed -- --ignored --nocapture bench_
+//! REXL3_MOE_BENCH=1 REXL3_INKLING2_DIR=<mini pack> cargo test --release -p gb-cuda --test inkling2_moe_mixed -- --nocapture bench_
 //! ```
 #![cfg(not(gb_no_cuda))]
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 mod common;
-mod inkling2_support;
+
 
 use common::exl3_synth::synth_group;
 use common::*;
@@ -32,7 +33,25 @@ use gb_cuda::num::{bf16_to_f32, f32_to_bf16};
 use gb_cuda::{device_available, DevBuf, Stream};
 use gb_exl3::checkpoint::LoadedGroup;
 use gb_exl3::Codebook;
-use inkling2_support as pk;
+
+/// The Mini pack: `REXL3_INKLING2_LOOP_DIR` (the node scripts set it) or `REXL3_INKLING2_DIR`, scanned once.
+mod pk {
+    use gb_exl3::checkpoint::{scan_indexed, Checkpoint};
+    use std::sync::LazyLock;
+
+    static CK: LazyLock<Option<Checkpoint>> = LazyLock::new(|| {
+        let dir = std::env::var_os("REXL3_INKLING2_LOOP_DIR")
+            .into_iter()
+            .chain(std::env::var_os("REXL3_INKLING2_DIR"))
+            .map(std::path::PathBuf::from)
+            .find(|p| p.join("model.safetensors.index.json").is_file())?;
+        Some(scan_indexed(&dir, true).expect("scan the Mini pack"))
+    });
+
+    pub fn pack() -> Option<&'static Checkpoint> {
+        CK.as_ref()
+    }
+}
 
 macro_rules! gpu {
     () => {
@@ -533,7 +552,7 @@ fn bands_entries_refuse_what_they_do_not_run() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// the real pack (REXL3_INKLING2_DIR = the Mini pack): layers 12 and 23 against the oracle's expert FFN
+// the real pack (REXL3_INKLING2_LOOP_DIR or REXL3_INKLING2_DIR = the Mini pack): layers 12, 22 and 23 against the oracle's expert FFN
 
 /// A golden file of `testdata/inkling2_loop/gpu/` (safetensors written by a lab record).
 struct Golden {
@@ -612,20 +631,20 @@ fn real_bank(layer: usize, ktab: Option<&[i32]>) -> MoeExperts {
     MoeExperts::from_groups(&g, &u, &dn, d).unwrap()
 }
 
-/// Layers 12 (three bands) and 23 (an all-5-bit class and a 5-bit down beside 4-bit gate and up) of the real pack, at the Mini's shape:
-/// decode and prefill over bands against the oracle's expert FFN on the golden's inputs and route (cosine >= 0.9999 and max error <= 3% of the row
-/// RMS, the Small's gate), the unweighted pairs of three rows too; decode == prefill bit for bit; and a row of the 300-row batch cycling the
-/// golden's rows equals the same row alone.
+/// Layers 12 (three bands: 107, 17 and 4 experts), 22 (three: 125, 2 and a 1-expert all-5-bit band) and 23 (two: 127 and a 1-expert band with
+/// a 5-bit down beside 4-bit gate and up) of the real pack, at the Mini's shape: decode and prefill over bands against the oracle's expert FFN
+/// on the golden's inputs and route (cosine >= 0.9999 and max error <= 3% of the row RMS, the Small's gate), the unweighted pairs of three rows
+/// too; decode == prefill bit for bit; and a row of the 300-row batch cycling the golden's rows equals the same row alone.
 #[test]
 fn real_mini_layers_equal_the_oracle() {
     gpu!();
     if pk::pack().is_none() {
-        eprintln!("REXL3_INKLING2_DIR unset: not run");
+        eprintln!("REXL3_INKLING2_LOOP_DIR and REXL3_INKLING2_DIR unset (or no pack there): not run");
         return;
     }
     let st = Stream::new().unwrap();
     let d = mini_dims();
-    for layer in [12usize, 23] {
+    for layer in [12usize, 22, 23] {
         let g = golden(layer);
         assert_eq!(g.ktab.len(), d.experts * 3);
         let ex = real_bank(layer, Some(&g.ktab));
@@ -687,9 +706,12 @@ fn median(v: &mut [f64]) -> f64 {
 /// different random routing, eager and as a graph replay. Layers: synthetic at the Mini's shape (one band: every expert (4, 4); three bands: the
 /// Mini's classes in layer 12's mix) and, with the pack, the real layers 0 (one band), 23 (two) and 12 (three) with the real weights.
 #[test]
-#[ignore]
 fn bench_decode_cost_of_bands() {
     gpu!();
+    if std::env::var_os("REXL3_MOE_BENCH").is_none() {
+        eprintln!("REXL3_MOE_BENCH unset: not run");
+        return;
+    }
     let st = Stream::new().unwrap();
     let d = mini_dims();
     let flush = DevBuf::zeroed(256 << 20).unwrap();
