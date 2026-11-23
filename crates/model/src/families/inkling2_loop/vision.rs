@@ -244,7 +244,9 @@ impl LoopEncoder {
                 tower.max_rows()
             )));
         }
-        Ok(Self { tower, st: Stream::new()?, budget, preprocessing_key: preprocessing_key(preprocessing_id), max_tokens })
+        // non-blocking: the tower's copies are stream-ordered (never the legacy default stream), so an encode on a blocking-pool thread cannot stall the
+        // engine thread's decode windows (inkling2_loop_stall.rs: 2.9 s of one window during a 3.2 s encode with a blocking stream)
+        Ok(Self { tower, st: Stream::new_nonblocking()?, budget, preprocessing_key: preprocessing_key(preprocessing_id), max_tokens })
     }
 
     /// Load the tower from the pack and wrap it: the preprocessing of `o` names the cache key, `o.max_image_tokens` sizes the scratch.

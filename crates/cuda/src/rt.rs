@@ -117,6 +117,8 @@ mod ffi {
         pub fn cudaMemsetAsync(p: *mut c_void, v: i32, bytes: usize, stream: *mut c_void) -> i32;
         pub fn cudaStreamCreate(s: *mut *mut c_void) -> i32;
         pub fn cudaStreamCreateWithFlags(s: *mut *mut c_void, flags: u32) -> i32;
+        pub fn cudaStreamCreateWithPriority(s: *mut *mut c_void, flags: u32, priority: i32) -> i32;
+        pub fn cudaDeviceGetStreamPriorityRange(least: *mut i32, greatest: *mut i32) -> i32;
         pub fn cudaEventCreateWithFlags(e: *mut *mut c_void, flags: u32) -> i32;
         pub fn cudaEventRecord(e: *mut c_void, stream: *mut c_void) -> i32;
         pub fn cudaEventCreate(e: *mut *mut c_void) -> i32;
@@ -929,6 +931,24 @@ impl Stream {
         }
         #[cfg(gb_no_cuda)]
         Err(CudaError(-1))
+    }
+    /// A stream of the greatest priority the device offers (`nonblocking`: as [`Stream::new_nonblocking`], else as [`Stream::new`]): when kernels of
+    /// several streams wait for the multiprocessors, its blocks are placed first as others retire. Everything else (the other work of the process
+    /// is of the default, lowest priority) is unchanged: a priority moves no bit and no ordering, only who waits for whom on a busy device.
+    pub fn new_high_priority(nonblocking: bool) -> Result<Self, CudaError> {
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            let (mut least, mut greatest) = (0i32, 0i32);
+            CudaError::check(ffi::cudaDeviceGetStreamPriorityRange(&mut least, &mut greatest))?;
+            let mut s = core::ptr::null_mut();
+            CudaError::check(ffi::cudaStreamCreateWithPriority(&mut s, nonblocking as u32, greatest))?;
+            Ok(Self(s))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = nonblocking;
+            Err(CudaError(-1))
+        }
     }
     /// Queue a host-to-device copy of `bytes` bytes from `src` to the device address `dst`. For pageable `src` the call
     /// returns once the driver has taken the bytes, but `src` must stay untouched until the stream (or an event recorded

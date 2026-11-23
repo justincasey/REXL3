@@ -29,7 +29,7 @@
 use super::check;
 use super::linear::{exl3_project, exl3_workspace_bytes, linear, Exl3Out, LinOut};
 use crate::exl3_linear::{Exl3Weights, MAX_DECODE_ROWS};
-use crate::rt::{CudaError, DevBuf, Stream};
+use crate::rt::{CudaError, DevBuf, HostStage, Stream};
 use gb_exl3::checkpoint::LoadedGroup;
 
 mod ffi {
@@ -232,6 +232,8 @@ pub struct Inkling2VisionTower {
     /// fp32 values the projection scratch `acc` holds: a projection of width `n` runs over `acc_floats / n` rows at a time.
     acc_floats: usize,
     s: Scratch,
+    /// The host copies of a batch's inputs, queued on the caller's stream and kept until its next [`Inkling2VisionTower::stage`].
+    hs: HostStage,
 }
 
 struct Scratch {
@@ -621,6 +623,7 @@ impl Inkling2VisionTower {
             max_rows: r,
             acc_floats,
             s,
+            hs: HostStage::new(),
         })
     }
 
@@ -670,12 +673,14 @@ impl Inkling2VisionTower {
                 at += 1;
             }
         }
-        st.sync()?;
+        // the copies are stream-ordered (never the legacy default stream, whose synchronisation with every blocking stream would stall a
+        // decode window running beside an encode): the stage waits for the previous batch's work, then queues this batch's inputs on `st`
+        self.hs.sync(st)?;
         let s = &mut self.s;
-        s.patches.upload(&padded)?;
-        s.meta.upload(&plan.meta)?;
-        s.prow.upload(&plan.prow)?;
-        s.cu.upload(&plan.cu)?;
+        self.hs.upload(&mut s.patches, &padded, st)?;
+        self.hs.upload(&mut s.meta, &plan.meta, st)?;
+        self.hs.upload(&mut s.prow, &plan.prow, st)?;
+        self.hs.upload(&mut s.cu, &plan.cu, st)?;
         Ok(Staged {
             rows,
             tokens,
@@ -828,9 +833,16 @@ impl Inkling2VisionTower {
     /// [`Self::encode`] and the feature rows on the host (bf16 bits `[tokens, out_hidden]`); synchronises `st`.
     pub fn encode_host(&mut self, images: &[TowerImage<'_>], st: &Stream) -> Result<Vec<u16>, CudaError> {
         let tokens = self.encode(images, st)?;
+        // the device finishes first: a pageable `cudaMemcpyAsync` returns only when its copy has completed, and a thread parked inside the
+        // call for the whole tower run holds up the other threads' calls (a decode window stalled for the encode's length)
         st.sync()?;
         let mut out = vec![0u16; tokens * self.out_hidden];
-        self.s.feats.download(&mut out)?;
+        // stream-ordered like the uploads: a legacy `cudaMemcpy` would wait for every blocking stream (the engine's) and hold them
+        let bytes = out.len() * 2;
+        assert!(bytes <= self.s.feats.bytes(), "the feature rows fit the scratch");
+        // SAFETY: `out` is `bytes` writable bytes (pageable: the call returns once the copy has completed) and `feats` holds them on the device
+        unsafe { st.memcpy_d2h_async(out.as_mut_ptr() as *mut u8, self.s.feats.ptr(), bytes)? };
+        st.sync()?;
         Ok(out)
     }
 }
