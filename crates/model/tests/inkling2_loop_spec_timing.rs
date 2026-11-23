@@ -9,6 +9,8 @@
 //!   commits, and with the drafter attached feeds it: both are in the time). The context drifts by one position a window.
 //! * `propose ctx=C requests=B ms=M`: the median over 20 calls of the drafter's seven drafts for B slots at position C.
 //!
+//! `LOOP_TIMING_ONLY=propose` skips the windows (and the plain rank): only the proposals are timed (the target of `nsys profile` for the drafter).
+//!
 //! The ids are `LOOP_LONG_IDS_FILE` cycled (a synthetic list: the experts a row touches are the file's, not a real text's, so read the rows
 //! as a shape, not as the served mix). `LOOP_TIMING_CTX` (default `1024,4096,32768`) lists the contexts.
 
@@ -96,6 +98,9 @@ fn round_cost_table() {
             let (w, st) = rank.attach_drafter(&host, SLOTS).unwrap();
             println!("LOOP_TIMING drafter attached weights_bytes={w} state_and_taps_bytes={st}");
         }
+        if drafter == 0 && std::env::var("LOOP_TIMING_ONLY").as_deref() == Ok("propose") {
+            continue;
+        }
         for &ctx in &ctxs {
             for s in 0..SLOTS {
                 rank.end_slot(s);
@@ -125,6 +130,9 @@ fn round_cost_table() {
                     }
                     println!("LOOP_TIMING propose ctx={ctx} requests={b} ms={:.3}", median(samples));
                 }
+            }
+            if std::env::var("LOOP_TIMING_ONLY").as_deref() == Ok("propose") {
+                continue;
             }
             let shapes: Vec<(usize, usize)> = if drafter == 0 {
                 [1usize, 2, 4].iter().flat_map(|&s| (1..=8).map(move |r| (s, r))).collect()

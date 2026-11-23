@@ -40,7 +40,7 @@ use super::{
 use crate::attention::BlockTable;
 use crate::exl3_linear::{Dtype, Exl3Weights};
 use crate::inkling2::linear::{exl3_project, exl3_workspace_bytes, Exl3Out};
-use crate::inkling2::vocab::{self, Shard};
+use crate::inkling2::vocab;
 use crate::inkling2::{check, VOCAB_VALID};
 use crate::rt::{Block, CudaError, DevBuf, HostStage, Stream};
 use gb_exl3::checkpoint::LoadedGroup;
@@ -553,7 +553,7 @@ pub fn scratch_bytes_per_req(max_context: usize) -> u64 {
         + mp * HEADS * BLOCK * (2 + HEAD_DIM) * 4 // part_ml, part_o
         + rows * VOCAB_COLS * 2 // base
         + VOCAB_COLS * 4 // logits
-        + vocab::exch_bytes(1, 1, 1) // exch
+        + vocab::split_part_bytes(1, VOCAB_COLS, 1) // part (the split top-1's candidates)
         + 2 * 4 // vals, ids
         + DRAFTS * RNN_IN * 2 // rctx
         + RNN_IN * 2 // rin
@@ -646,7 +646,7 @@ struct Scratch {
     part_o: DevBuf,
     base: DevBuf,
     logits: DevBuf,
-    exch: DevBuf,
+    part: DevBuf,
     vals: DevBuf,
     ids: DevBuf,
     /// `[max_reqs * 7][5120]`, zero outside the columns `[hidden | f_rnn]` hold
@@ -712,7 +712,7 @@ impl Scratch {
             part_o: al(r * max_parts * HEADS * BLOCK * HEAD_DIM * 4)?,
             base: al(rows * VOCAB_COLS * 2)?,
             logits: al(r * VOCAB_COLS * 4)?,
-            exch: al(vocab::exch_bytes(1, r, 1))?,
+            part: al(vocab::split_part_bytes(r, VOCAB_COLS, 1))?,
             vals: al(r * 4)?,
             ids: al(r * 4)?,
             rctx: zeroed(r * DRAFTS * RNN_IN * 2)?,
@@ -1276,7 +1276,6 @@ impl MiniDrafter {
                 kv.frnn.download_range(slots[i] * H * 2, &mut tr.frnn)?;
             }
         }
-        let shard = Shard { base: 0, n: VOCAB_COLS };
         for step in 1..BLOCK {
             unsafe {
                 check(ffi::gb_i2d_markov_in(
@@ -1341,8 +1340,7 @@ impl MiniDrafter {
                     ))?;
                 }
             }
-            vocab::topk_local(&s.logits, VOCAB_COLS, shard, 1, 0, 1, b, true, &mut s.exch, st)?;
-            vocab::topk_merge(&s.exch, 1, b, 1, &mut s.vals, &mut s.ids, st)?;
+            vocab::topk_split(&s.logits, VOCAB_COLS, VOCAB_COLS, 1, b, &mut s.part, &mut s.vals, &mut s.ids, st)?;
             let dst = if forced { &mut s.picked } else { &mut s.drafts };
             dst.copy_2d_from(step * 4, BLOCK * 4, &s.ids, 0, 4, 4, b, st)?;
             if let Some(v) = trace.as_deref_mut() {
