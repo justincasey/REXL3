@@ -37,7 +37,7 @@ use crate::memory::{MemoryOptions, VisionOptions};
 use crate::plan::{choose_slots, plan_memory_cached_windowed, CacheRequest, MemoryPlan};
 use crate::rows::RowBatch;
 use crate::serve::{gib, interactive_prefix_config_from_env, FeatureBudget, PrefixCacheOption, ServeOptions};
-use gb_engine::{boot, BudgetPolicy, Drafter, Engine, EngineConfig, NoDrafts, ServeEngine};
+use gb_engine::{boot, BudgetPolicy, CopyHybrid, Drafter, Engine, EngineConfig, NoDrafts, ServeEngine};
 use gb_spec::mode::SpecMode;
 use gb_sched::{CostModel, DraftCost, MemoryProfile, ModelMemory, RoundCost, StepCost};
 use std::sync::Arc;
@@ -93,6 +93,29 @@ fn spec_relax_from(var: &dyn Fn(&str) -> Option<String>) -> Result<f64, ModelErr
             Ok(f) if f > 0.0 && f <= 1.0 => Ok(f),
             _ => Err(ModelError::Config(format!("{ENV_SPEC_RELAX}={v:?}: a number in (0, 1]"))),
         },
+    }
+}
+
+/// Whether a round may draft a stream from a copy of its own text instead of the block drafter's proposal ([`gb_engine::CopyHybrid`]): `off`
+/// (`on` and `1|true|yes` are the default: per round and stream, by expected tokens per millisecond of the whole round; only with the `plan`
+/// budget and the block drafter) or `off` (`0|false|no`: the block drafter alone). Replies are the same bytes either way.
+pub const ENV_SPEC_COPY: &str = "REXL3_INKLING2_LOOP_SPEC_COPY";
+/// The shortest match of the stream's own text that makes a copy draft (tokens; default 16).
+pub const ENV_SPEC_COPY_MATCH: &str = "REXL3_INKLING2_LOOP_SPEC_COPY_MATCH";
+
+fn spec_copy_from(var: &dyn Fn(&str) -> Option<String>) -> Result<Option<CopyHybrid>, ModelError> {
+    let min_match = match var(ENV_SPEC_COPY_MATCH) {
+        None => 16,
+        Some(v) if v.is_empty() => 16,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n >= 1 => n,
+            _ => return Err(ModelError::Config(format!("{ENV_SPEC_COPY_MATCH}={v:?}: a number of tokens, 1 or more"))),
+        },
+    };
+    match var(ENV_SPEC_COPY).as_deref() {
+        Some("0" | "off" | "false" | "no") => Ok(None),
+        None | Some("" | "1" | "on" | "true" | "yes") => Ok(Some(CopyHybrid { min_match })),
+        Some(v) => Err(ModelError::Config(format!("{ENV_SPEC_COPY}={v:?}: on, off, 1, 0, true, false, yes or no"))),
     }
 }
 
@@ -285,6 +308,7 @@ pub fn refuse_unsupported_with(o: &ServeOptions, var: &dyn Fn(&str) -> Option<St
     spec_tokens_from(var)?;
     spec_policy_from(var)?;
     spec_learn_from(var)?;
+    spec_copy_from(var)?;
     crate::serve::interactive_prefix_config_from(var)?;
     if o.draft_dir.is_some() {
         return Err(ModelError::Config(
@@ -698,6 +722,11 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     let relax = spec_relax_from(&|n| std::env::var(n).ok())?;
     let engine = match policy {
         Some(p) if drafting => engine.with_budget(p, round_cost(sp.drafter)).with_learning(learn).with_idle_relax(relax),
+        _ => engine,
+    };
+    // the copy hybrid needs the plan budget (it prices a copy draft against the block drafter's) and the block drafter to choose against
+    let engine = match (spec_copy_from(&|n| std::env::var(n).ok())?, policy) {
+        (Some(h), Some(BudgetPolicy::Plan)) if sp.drafter => engine.with_copy_hybrid(h),
         _ => engine,
     };
     boot::fact(

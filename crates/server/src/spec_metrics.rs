@@ -55,6 +55,24 @@ pub fn render(s: &SpecStats) -> String {
         }
         emit(&mut out, &format!("rexl3_spec_position_{name}_total"), help, rows);
     }
+    // the copy hybrid's rounds (a draft copied from the stream's own text): per position, by mode
+    for (name, help, col) in cols {
+        let mut rows = Vec::new();
+        for mode in Mode::ALL {
+            for (j, &v) in col(&s.copy[mode as usize]).iter().enumerate() {
+                if v > 0 {
+                    rows.push((format!("mode=\"{}\",position=\"{}\"", mode.name(), j + 1), v.to_string()));
+                }
+            }
+        }
+        emit(&mut out, &format!("rexl3_spec_copy_position_{name}_total"), help, rows);
+    }
+    let rows = Mode::ALL
+        .iter()
+        .filter(|m| s.copy[**m as usize].rounds > 0)
+        .map(|m| (format!("mode=\"{}\"", m.name()), s.copy[*m as usize].rounds.to_string()))
+        .collect();
+    emit(&mut out, "rexl3_spec_copy_rounds_total", "Sequence-rounds whose draft was a copy of the stream's own text.", rows);
     let mut rows = Vec::new();
     for mode in Mode::ALL {
         for multi in 0..2 {
@@ -236,6 +254,19 @@ mod tests {
         let t = render(&SpecStats::default());
         assert!(t.contains("# TYPE rexl3_spec_position_accepted_total counter"));
         assert!(!t.lines().any(|l| !l.starts_with('#')), "no sample lines before traffic: {t}");
+    }
+
+    #[test]
+    fn the_copy_hybrids_rounds_have_series_of_their_own() {
+        let mut s = SpecStats::default();
+        s.copy[Mode::Greedy as usize].record(7, 7, 3);
+        let t = render(&s);
+        assert!(t.contains("rexl3_spec_copy_rounds_total{mode=\"greedy\"} 1"), "{t}");
+        assert!(t.contains("rexl3_spec_copy_position_accepted_total{mode=\"greedy\",position=\"3\"} 1"), "{t}");
+        assert!(t.contains("rexl3_spec_copy_position_reached_total{mode=\"greedy\",position=\"4\"} 1"), "{t}");
+        assert!(!t.contains("rexl3_spec_copy_position_reached_total{mode=\"greedy\",position=\"5\"}"), "{t}");
+        // the block drafter's own series stay empty: a copy round is not its round
+        assert!(!t.lines().any(|l| l.starts_with("rexl3_spec_position_") && !l.starts_with('#')), "{t}");
     }
 
     #[test]

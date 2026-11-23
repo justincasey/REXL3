@@ -645,6 +645,9 @@ pub struct SpecStats {
     /// What the budget's class prior is read from, by mode: the lifetime counters of `by`, except that a round that verified no drafts
     /// fades them (`ClassCounts`). `by` is telemetry and never fades.
     pub class: [ClassCounts; 2],
+    /// The rounds whose draft was a copy of the stream's own text (the engine's copy hybrid), by mode: offered and verified are the copy's
+    /// drafts that rode the window. These rounds are not in `by`, which stays the block drafter's.
+    pub copy: [PositionStats; 2],
 }
 
 impl Default for SpecStats {
@@ -656,6 +659,7 @@ impl Default for SpecStats {
             phases: PhaseStats::default(),
             trees: Default::default(),
             class: Default::default(),
+            copy: Default::default(),
         }
     }
 }

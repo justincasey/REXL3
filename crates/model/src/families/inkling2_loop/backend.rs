@@ -478,7 +478,10 @@ impl<R: LoopRank> Backend for Inkling2LoopBackend<R> {
             })
             .collect();
         // a window the regular path would refuse is the regular path's to refuse (it says why)
-        if reqs.iter().any(|r| r.tokens.len() != 1) || self.check_window(&ext, candidates).is_err() {
+        // (a stream that is not asked has the drafts the host holds for it, whatever their number: the window runs them as they are)
+        if reqs.iter().zip(draft_max).any(|(r, &k)| r.tokens.is_empty() || (k > 0 && r.tokens.len() != 1))
+            || self.check_window(&ext, candidates).is_err()
+        {
             return None;
         }
         let asks: Vec<(usize, u32, usize, usize)> = reqs
