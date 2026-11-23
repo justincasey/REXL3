@@ -20,6 +20,7 @@
 //! [`reference`] holds the float64 CPU references of every op (the oracle's formulas, the Python reference oracle) the tests compare with.
 
 pub mod conv;
+pub mod dense_pipe;
 pub mod dspark;
 pub mod linear;
 pub mod loop_ctl;
