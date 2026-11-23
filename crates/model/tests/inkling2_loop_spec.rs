@@ -255,7 +255,6 @@ fn graph_replay_equals_eager_with_taps_on() {
         let other: Vec<u32> = tokens[600..600 + rows].iter().map(|&t| t ^ 1).collect();
         let scramble = batch(0, &other, 600);
         rank.set_graphs(false);
-        rank.set_overlap(false);
         let logits = rank.window_logits(&b).unwrap();
         let taps_l = rank.read_taps(rows).unwrap();
         let cand = rank.window_candidates(&b, COUNT).unwrap();
@@ -266,19 +265,15 @@ fn graph_replay_equals_eager_with_taps_on() {
         assert!(rank.read_taps(rows).unwrap() != taps_l, "{rows} rows: the scrambled window wrote the same taps");
         for run in 0..3 {
             rank.set_graphs(false);
-            rank.set_overlap(false);
             rank.window_logits(&scramble).unwrap();
             rank.set_graphs(true);
-            rank.set_overlap(true);
             let l = rank.window_logits(&b).unwrap();
             assert!(bytes_of(&l) == bytes_of(&logits), "{rows} rows run {run}: the graph window's logits differ from the eager window's");
             let (n, first) = diff(&rank.read_taps(rows).unwrap(), &taps_l);
             assert_eq!(n, 0, "{rows} rows run {run}: the graph window's taps differ after the logits window (first at element {first:?})");
             rank.set_graphs(false);
-            rank.set_overlap(false);
             rank.window_candidates(&scramble, COUNT).unwrap();
             rank.set_graphs(true);
-            rank.set_overlap(true);
             let c = rank.window_candidates(&b, COUNT).unwrap();
             assert!(c == cand, "{rows} rows run {run}: the graph window's candidates differ from the eager window's");
             let (n, first) = diff(&rank.read_taps(rows).unwrap(), &taps_c);

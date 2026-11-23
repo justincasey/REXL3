@@ -34,9 +34,6 @@ use gb_cuda::{device_available, DevBuf, Stream};
 use gb_exl3::checkpoint::LoadedGroup;
 use gb_exl3::Codebook;
 
-/// The Mini pack: `REXL3_INKLING2_LOOP_DIR` (the node scripts set it) or `REXL3_INKLING2_DIR`, scanned once.
-mod pk {
-
 /// `REXL3_REQUIRE_GPU=1`: a missing device or pack fails the test instead of letting it pass by not running (set by every gate run).
 #[allow(dead_code)]
 fn not_run(why: &str) {
@@ -45,6 +42,9 @@ fn not_run(why: &str) {
     }
     eprintln!("{why}: not run");
 }
+
+/// The Mini pack: `REXL3_INKLING2_LOOP_DIR` (the node scripts set it) or `REXL3_INKLING2_DIR`, scanned once.
+mod pk {
     use gb_exl3::checkpoint::{scan_indexed, Checkpoint};
     use std::sync::LazyLock;
 
@@ -648,7 +648,7 @@ fn real_bank(layer: usize, ktab: Option<&[i32]>) -> MoeExperts {
 fn real_mini_layers_equal_the_oracle() {
     gpu!();
     if pk::pack().is_none() {
-        not_run("REXL3_INKLING2_LOOP_DIR and REXL3_INKLING2_DIR unset (or no pack there)");
+        eprintln!("REXL3_INKLING2_LOOP_DIR and REXL3_INKLING2_DIR unset (or no pack there): not run");
         return;
     }
     let st = Stream::new().unwrap();

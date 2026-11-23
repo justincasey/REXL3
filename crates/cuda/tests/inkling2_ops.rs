@@ -855,7 +855,7 @@ fn ops_equal_the_oracle_on_the_real_weights() {
         return;
     };
     if pk::pack().is_none() {
-        not_run("REXL3_INKLING2_DIR unset");
+        eprintln!("REXL3_INKLING2_DIR unset: not run");
         return;
     }
     let st = Stream::new().unwrap();

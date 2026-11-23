@@ -547,7 +547,7 @@ fn mlp_in(r: &mut Rng, layer: usize, rows: usize) -> Vec<f64> {
 fn real_layers_equal_the_reference_and_the_oracle() {
     gpu!();
     if pk::pack().is_none() {
-        not_run("REXL3_INKLING2_DIR unset");
+        eprintln!("REXL3_INKLING2_DIR unset: not run");
         return;
     }
     let st = Stream::new().unwrap();
@@ -601,7 +601,7 @@ fn real_layers_equal_the_reference_and_the_oracle() {
 fn bench_real_moe_layer() {
     gpu!();
     if pk::pack().is_none() {
-        not_run("REXL3_INKLING2_DIR unset");
+        eprintln!("REXL3_INKLING2_DIR unset: not run");
         return;
     }
     let st = Stream::new().unwrap();

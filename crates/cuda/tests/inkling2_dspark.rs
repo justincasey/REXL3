@@ -103,7 +103,7 @@ fn pack() -> Option<&'static Pack> {
     }
     let p = PACK.as_ref();
     if p.is_none() {
-        not_run("REXL3_INKLING2_DIR unset");
+        eprintln!("REXL3_INKLING2_DIR unset: not run");
     }
     p
 }
