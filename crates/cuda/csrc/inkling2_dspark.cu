@@ -492,6 +492,223 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_part_kernel(AttnArgs a) {
     }
 }
 
+
+// The Mini's attention partial (GQA 3, 24 query vectors a KV head): the arithmetic of attn_part_kernel<3>, every sum in the same order, with the
+// work laid out for the memory system and the shared-memory pipe instead of one thread a key and a thread (d, half) in the P V loop:
+//   * scores: thread = key as before; the query vectors are read as float4 (one shared load for four consecutive d of one query vector), the
+//     chain of each score (d ascending, one fmaf each) is unchanged;
+//   * P V: a thread owns 4 consecutive columns d0.. and 3 query vectors q0.. (12 accumulators, as before); the V rows of the tile are staged in
+//     shared memory by cp.async in chunks of 64 keys, double buffered, the first chunk requested before the scores are computed; each accumulator
+//     is the same fmaf chain over the keys in ascending order, from the same start (scaled by the tile's correction), so no bit moves.
+constexpr int MV_QV = 24;                    // 3 query heads x 8 rows
+constexpr int MV_CHUNK = 64;                 // keys a V stage
+constexpr int MV_ROWB = D * 2;               // bytes of a staged V row (the bf16 row; the int8 row uses half)
+constexpr int MV_STAGE = MV_CHUNK * MV_ROWB; // bytes of one stage buffer
+constexpr int MV_SMEM = (MV_QV * D + MV_QV * TILE + 3 * MV_QV) * 4 + TILE * 8 + TILE * 8 + 2 * MV_STAGE;
+
+__device__ __forceinline__ void cp_async_8(void* dst, const void* src) {
+    const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(d), "l"(src));
+}
+__device__ __forceinline__ void cp_async_16(void* dst, const void* src) {
+    const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src));
+}
+
+__global__ void __launch_bounds__(ATT_THREADS) attn_part_mini_kernel(AttnArgs a) {
+    gbp_pdl::pdl_wait();     // PDL: as in mix_norm_kernel
+    gbp_pdl::pdl_trigger();
+    extern __shared__ __align__(16) unsigned char smem[];
+    float* qs = reinterpret_cast<float*>(smem);   // [24][128]
+    float* S = qs + MV_QV * D;                     // [24][256]
+    float* sm = S + MV_QV * TILE;                  // [24]
+    float* sl = sm + MV_QV;
+    float* sc = sl + MV_QV;
+    long long* koff = reinterpret_cast<long long*>(sc + MV_QV);
+    float* ksc = reinterpret_cast<float*>(koff + TILE);
+    float* vsc = ksc + TILE;
+    unsigned char* vst = reinterpret_cast<unsigned char*>(vsc + TILE);   // two stages of MV_CHUNK rows
+    const int part = blockIdx.x, g = blockIdx.y, b = blockIdx.z, tid = threadIdx.x;
+    const int p = a.req_p[b], slot = a.req_slot[b];
+    const bool local = a.local != 0;
+    int lo, t0, groups;
+    ctx_span(local, p, lo, t0, groups);
+    if (part > groups) return;
+    const int nq = 3 * a.nkv, kvrow = 2 * a.nkv * D;
+    for (int idx = tid; idx < MV_QV * D; idx += ATT_THREADS) {
+        const int qv = idx / D, d = idx % D;
+        const int j = qv / BLK, r = qv % BLK;
+        qs[idx] = bf(a.q_hat[(size_t)(b * BLK + r) * nq * D + (size_t)(g * 3 + j) * D + d]);
+    }
+    if (tid < MV_QV) {
+        sm[tid] = __int_as_float(0xff800000);
+        sl[tid] = 0.f;
+    }
+    const int dq = tid & 31, qg = tid >> 5;       // P V: columns 4 dq .. 4 dq + 3, query vectors 3 qg .. 3 qg + 2
+    float acc[3][4];
+#pragma unroll
+    for (int i = 0; i < 3; ++i)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[i][e] = 0.f;
+    const bool blk = part == groups;
+    const bool q8 = !blk && !local && a.plane8 != 0;
+    const bf16* base = blk ? a.kv_blk : (local ? a.ring : static_cast<const bf16*>(a.plane));
+    const uint8_t* base8 = static_cast<const uint8_t*>(a.plane);
+    const int tiles = blk ? 1 : min(GROUP, (p - 1) / TILE - t0 - part * GROUP + 1);
+    const int kofs = g * D, vofs = (a.nkv + g) * D;
+    const int piece = q8 ? 8 : 16, rowb = q8 ? D : MV_ROWB, per_row = rowb / piece;   // 16 pieces a staged row either way
+    // requests the V rows of keys [j0, j0 + n) of the tile into stage `buf` (a cp.async group)
+    auto stage = [&](int j0, int n, int buf) {
+        unsigned char* dst0 = vst + buf * MV_STAGE;
+        for (int idx = tid; idx < n * per_row; idx += ATT_THREADS) {
+            const int jj = idx / per_row, pc = idx % per_row;
+            const int j = j0 + jj;
+            if (q8)
+                cp_async_8(dst0 + jj * rowb + pc * 8, base8 + koff[j] + vofs + pc * 8);
+            else
+                cp_async_16(dst0 + jj * rowb + pc * 16, reinterpret_cast<const unsigned char*>(base + koff[j] + vofs) + pc * 16);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    __syncthreads();
+    for (int ti = 0; ti < tiles; ++ti) {
+        int kstart, nk;
+        if (blk) {
+            kstart = 0;
+            nk = BLK;
+        } else {
+            const int t = t0 + part * GROUP + ti;
+            kstart = max(lo, t * TILE);
+            nk = min(p, (t + 1) * TILE) - kstart;
+        }
+        if (tid < nk) {
+            if (q8) {
+                const int key = kstart + tid;
+                const int page = a.table[(size_t)slot * a.max_blocks + key / TILE], t = key % TILE;
+                koff[tid] = page8_row(page, t, a.nkv);
+                const uint8_t* ex = base8 + page8_exp(page, t, a.nkv);
+                ksc[tid] = kv8::pow2((int)(int8_t)ex[g]);
+                vsc[tid] = kv8::pow2((int)(int8_t)ex[a.nkv + g]);
+            } else {
+                koff[tid] = blk ? (long long)(b * BLK + tid) * kvrow
+                                : kv_row_offset(local, slot, kstart + tid, a.ring_rows, a.table, a.max_blocks, kvrow);
+            }
+        }
+        __syncthreads();
+        const int nchunks = (nk + MV_CHUNK - 1) / MV_CHUNK;
+        stage(0, min(nk, MV_CHUNK), 0);              // the first V chunk travels while the scores are computed
+        // scores: thread = key
+        if (tid < nk) {
+            float s[MV_QV];
+#pragma unroll
+            for (int q = 0; q < MV_QV; ++q) s[q] = 0.f;
+            for (int d8 = 0; d8 < D; d8 += 8) {
+                float kf8[8];
+                if (q8) {
+                    const uint2 u = *reinterpret_cast<const uint2*>(base8 + koff[tid] + kofs + d8);
+                    const int8_t* kb = reinterpret_cast<const int8_t*>(&u);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) kf8[e] = __fmul_rn((float)kb[e], ksc[tid]);
+                } else {
+                    const uint4 u = *reinterpret_cast<const uint4*>(base + koff[tid] + kofs + d8);
+                    const bf16* kb = reinterpret_cast<const bf16*>(&u);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) kf8[e] = bf(kb[e]);
+                }
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                    for (int q = 0; q < MV_QV; ++q) {
+                        const float4 qv = *reinterpret_cast<const float4*>(&qs[q * D + d8 + 4 * h]);
+                        s[q] = __fmaf_rn(qv.x, kf8[4 * h], s[q]);
+                        s[q] = __fmaf_rn(qv.y, kf8[4 * h + 1], s[q]);
+                        s[q] = __fmaf_rn(qv.z, kf8[4 * h + 2], s[q]);
+                        s[q] = __fmaf_rn(qv.w, kf8[4 * h + 3], s[q]);
+                    }
+                }
+            }
+            const float scale = 0.08838834764831845f;
+#pragma unroll
+            for (int q = 0; q < MV_QV; ++q) S[q * TILE + tid] = __fmul_rn(s[q], scale);
+        }
+        __syncthreads();
+        // softmax bookkeeping: warp w takes query vectors w, w + 8, ... (as in attn_part_kernel)
+        {
+            const int w = tid >> 5, lane = tid & 31;
+            for (int q = w; q < MV_QV; q += ATT_THREADS / 32) {
+                float mx = __int_as_float(0xff800000);
+                for (int j = lane; j < nk; j += 32) mx = fmaxf(mx, S[q * TILE + j]);
+                mx = warp_max_f(mx);
+                const float mold = sm[q];
+                const float mnew = fmaxf(mold, mx);
+                float sum = 0.f;
+                for (int j = lane; j < nk; j += 32) {
+                    const float e = expf(__fsub_rn(S[q * TILE + j], mnew));
+                    S[q * TILE + j] = e;
+                    sum = __fadd_rn(sum, e);
+                }
+                sum = warp_sum_f(sum);
+                if (lane == 0) {
+                    const float c = expf(__fsub_rn(mold, mnew));
+                    sl[q] = __fadd_rn(__fmul_rn(sl[q], c), sum);
+                    sm[q] = mnew;
+                    sc[q] = c;
+                }
+            }
+        }
+        __syncthreads();
+        // P V: each accumulator is the chain over the keys in ascending order, after the tile's correction
+#pragma unroll
+        for (int i = 0; i < 3; ++i)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][e] = __fmul_rn(acc[i][e], sc[3 * qg + i]);
+        for (int c = 0; c < nchunks; ++c) {
+            const int j0 = c * MV_CHUNK, n = min(MV_CHUNK, nk - j0);
+            if (c + 1 < nchunks) {
+                stage(j0 + MV_CHUNK, min(MV_CHUNK, nk - j0 - MV_CHUNK), (c + 1) & 1);
+                asm volatile("cp.async.wait_group 1;\n" ::);
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::);
+            }
+            __syncthreads();                          // chunk c's rows (every thread's copies) are in shared memory
+            const unsigned char* vb = vst + (c & 1) * MV_STAGE;
+            for (int jj = 0; jj < n; ++jj) {
+                const int j = j0 + jj;
+                float v[4];
+                if (q8) {
+                    const unsigned w4 = *reinterpret_cast<const unsigned*>(vb + jj * D + 4 * dq);
+                    const float scl = vsc[j];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) v[e] = __fmul_rn((float)(int8_t)((w4 >> (8 * e)) & 0xffu), scl);
+                } else {
+                    const uint2 u = *reinterpret_cast<const uint2*>(vb + jj * MV_ROWB + 8 * dq);
+                    const bf16* vp = reinterpret_cast<const bf16*>(&u);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) v[e] = bf(vp[e]);
+                }
+#pragma unroll
+                for (int i = 0; i < 3; ++i) {
+                    const float sv = S[(3 * qg + i) * TILE + j];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) acc[i][e] = __fmaf_rn(sv, v[e], acc[i][e]);
+                }
+            }
+            __syncthreads();                          // the stage is free for the copies of chunk c + 2
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int q = 3 * qg + i;
+        const int j = q / BLK, r = q % BLK;
+        const size_t idx = (((size_t)b * a.max_parts + part) * nq + (size_t)(g * 3 + j)) * BLK + r;
+        *reinterpret_cast<float4*>(&a.part_o[idx * D + 4 * dq]) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+        if (dq == 0) {
+            a.part_ml[idx * 2] = sm[q];
+            a.part_ml[idx * 2 + 1] = sl[q];
+        }
+    }
+}
+
 // grid (B*8, nq), 128 threads: merge the partials of (row, head) in order.
 template <int GQA>
 __global__ void __launch_bounds__(D) attn_merge_kernel(AttnArgs a) {
@@ -868,14 +1085,20 @@ GB_EXPORT int gb_i2d_attn_parts(int local, int p) {
 template <int GQA>
 static int attention_launch(const AttnArgs& a, int reqs, void* stream) {
     static bool attr = false;
+    constexpr int smem = GQA == 3 ? MV_SMEM : AttG<GQA>::SMEM;
     if (!attr) {
-        const cudaError_t e = cudaFuncSetAttribute(attn_part_kernel<GQA>, cudaFuncAttributeMaxDynamicSharedMemorySize, AttG<GQA>::SMEM);
+        const cudaError_t e = GQA == 3 ? cudaFuncSetAttribute(attn_part_mini_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)
+                                       : cudaFuncSetAttribute(attn_part_kernel<GQA>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         if (e != cudaSuccess) return (int)e;
         attr = true;
     }
     cudaStream_t st = gb_stream(stream);
-    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), attn_part_kernel<GQA>, dim3((unsigned)a.max_parts, (unsigned)a.nkv, (unsigned)reqs),
-                        dim3(ATT_THREADS), (size_t)AttG<GQA>::SMEM, st, a);
+    if constexpr (GQA == 3)
+        gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), attn_part_mini_kernel, dim3((unsigned)a.max_parts, (unsigned)a.nkv, (unsigned)reqs),
+                            dim3(ATT_THREADS), (size_t)smem, st, a);
+    else
+        gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), attn_part_kernel<GQA>, dim3((unsigned)a.max_parts, (unsigned)a.nkv, (unsigned)reqs),
+                            dim3(ATT_THREADS), (size_t)smem, st, a);
     int rc = GB_CHECK_LAUNCH();
     if (rc) return rc;
     gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), attn_merge_kernel<GQA>, dim3((unsigned)(reqs * BLK), (unsigned)(GQA * a.nkv)), dim3(D), 0, st, a);
