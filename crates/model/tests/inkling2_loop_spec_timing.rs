@@ -11,6 +11,8 @@
 //!
 //! `LOOP_TIMING_ONLY=propose` skips the windows (and the plain rank): only the proposals are timed (the target of `nsys profile` for the drafter).
 //!
+//! `LOOP_REAL_IDS_FILE` (a JSON list of token lists, one text a slot) replaces the synthetic prompts and rows by real texts.
+//!
 //! The ids are `LOOP_LONG_IDS_FILE` cycled (a synthetic list: the experts a row touches are the file's, not a real text's, so read the rows
 //! as a shape, not as the served mix). `LOOP_TIMING_CTX` (default `1024,4096,32768`) lists the contexts.
 
@@ -40,11 +42,29 @@ fn req(slot: usize, tokens: Vec<u32>, first: usize) -> RowRequest {
     RowRequest { slot, tokens, first_position: first as u64 }
 }
 
-fn window_ms(rank: &mut Inkling2LoopRank, ids: &[u32], pos: &mut [usize; SLOTS], streams: usize, rows: usize) -> f64 {
+/// The rows of slot `s` at `pos`: with real texts (`LOOP_REAL_IDS_FILE`) the slot's own text, consecutive tokens (a verify window's shape);
+/// else the cycled synthetic list.
+fn window_tokens(ids: &[u32], real: Option<&[Vec<u32>]>, s: usize, pos: usize, rows: usize) -> Vec<u32> {
+    match real {
+        Some(r) => {
+            let t = &r[s % r.len()];
+            (0..rows).map(|k| t[(pos + k) % t.len()]).collect()
+        }
+        None => (0..rows).map(|k| ids[(pos * 3 + k * 5 + s) % ids.len()]).collect(),
+    }
+}
+
+fn window_ms(
+    rank: &mut Inkling2LoopRank,
+    ids: &[u32],
+    real: Option<&[Vec<u32>]>,
+    pos: &mut [usize; SLOTS],
+    streams: usize,
+    rows: usize,
+) -> f64 {
     let mut samples = Vec::new();
     for it in 0..WARM + ITERS {
-        let reqs: Vec<RowRequest> =
-            (0..streams).map(|s| req(s, (0..rows).map(|r| ids[(pos[s] * 3 + r * 5 + s) % ids.len()]).collect(), pos[s])).collect();
+        let reqs: Vec<RowRequest> = (0..streams).map(|s| req(s, window_tokens(ids, real, s, pos[s], rows), pos[s])).collect();
         let b = RowBatch::from_requests(&reqs);
         let t = Instant::now();
         rank.window_candidates(&b, 1).unwrap();
@@ -77,6 +97,11 @@ fn round_cost_table() {
         return;
     };
     let ids: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    // `LOOP_REAL_IDS_FILE`: a JSON list of token lists, one text a slot (cycled): the prompts and the windows' rows are those texts, so the
+    // experts a window touches are a real text's, not the synthetic list's
+    let real: Option<Vec<Vec<u32>>> =
+        std::env::var_os("LOOP_REAL_IDS_FILE").map(|f| serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap());
+    let real = real.as_deref();
     let ctxs: Vec<usize> = std::env::var("LOOP_TIMING_CTX")
         .unwrap_or_else(|_| "1024,4096,32768".into())
         .split(',')
@@ -105,7 +130,10 @@ fn round_cost_table() {
             for s in 0..SLOTS {
                 rank.end_slot(s);
                 rank.begin_slot(s).unwrap();
-                let p = prompt(&ids, s, ctx);
+                let p = match real {
+                    Some(r) => (0..ctx).map(|i| r[s % r.len()][i % r[s % r.len()].len()]).collect(),
+                    None => prompt(&ids, s, ctx),
+                };
                 let mut at = 0;
                 while at < ctx {
                     let end = (at + 4096).min(ctx);
@@ -140,7 +168,7 @@ fn round_cost_table() {
                 [1usize, 2, 4].iter().flat_map(|&s| [1usize, 3, 8].map(move |r| (s, r))).collect()
             };
             for (streams, rows) in shapes {
-                let ms = window_ms(&mut rank, &ids, &mut pos, streams, rows);
+                let ms = window_ms(&mut rank, &ids, real, &mut pos, streams, rows);
                 println!("LOOP_TIMING window ctx={ctx} streams={streams} rows={rows} drafter={drafter} ms={ms:.3}");
             }
         }
