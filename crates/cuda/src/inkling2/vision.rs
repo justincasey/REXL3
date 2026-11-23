@@ -11,6 +11,9 @@
 //!
 //! * every projection is [`super::linear::linear`] (bf16 x bf16, fp32 accumulate in the K order fixed by `k`, row-invariant); a bias is
 //!   added to the fp32 sum before the one rounding to bf16 (`nn.Linear`); the patch embedding's K = 1,200 is zero-padded to 1,216 (exact);
+//!   the Mini's tower ([`Inkling2VisionTower::load_exl3`]) runs the same stages with its 6-bit EXL3 groups in place of the bf16 matrices
+//!   (one [`super::linear::exl3_project`] launch per tensor, fp32 out, so q, k and v are three launches into three fp32 matrices that
+//!   `qkv_post3` rotates and packs) and its biases per [`BiasMode`];
 //! * position embedding: the 32 x 32 grid bilinearly resized (align_corners=False, clamped, V's `_lerp` FMA order) to the native grid;
 //!   `hidden = bf16(patch + bf16(lerp))`, CLS `bf16(class + cls_position)`, then `ln_pre` (the residual, bf16);
 //! * LayerNorm eps 1e-5 with bias, fp32 statistics, `fma(w, (x - mean) * rstd, b)`, bf16 out;
@@ -18,14 +21,16 @@
 //!   `(y + 1) * inv_freq[p - 16]`, `inv_freq[i] = f32(10000^(-4i/64))` from f64, CLS by 0; `(e, o) -> (fma(e, c, -o s), fma(o, c, e s))`;
 //! * attention scale 1/8, fp32 online softmax over the image's rows in row order, bf16 out;
 //! * residual `h = bf16(h + bf16(u * gamma))` with `u` the bf16 projection; MLP `c_proj(bf16(gelu_erf(c_fc)))`;
-//! * projector `proj_out(bf16(gelu_erf(proj_in(four rows))))`, no bias, bf16 `[tokens, 4608]` out.
+//! * projector `proj_out(bf16(gelu_erf(proj_in(four rows))))`, no bias, bf16 `[tokens, out_hidden]` out (4,608 for the Small, the Mini's 2,304).
 //!
 //! A row's bits are a function of its image alone: an image encodes to the same bits alone or in any batch (tested).
 #![allow(clippy::too_many_arguments)]
 
 use super::check;
-use super::linear::{linear, LinOut};
+use super::linear::{exl3_project, exl3_workspace_bytes, linear, Exl3Out, LinOut};
+use crate::exl3_linear::{Exl3Weights, MAX_DECODE_ROWS};
 use crate::rt::{CudaError, DevBuf, Stream};
+use gb_exl3::checkpoint::LoadedGroup;
 
 mod ffi {
     use core::ffi::c_void;
@@ -49,6 +54,19 @@ mod ffi {
         ) -> i32;
         pub fn gb_inkling2_vis_qkv_post(
             acc: *const c_void,
+            bias: *const c_void,
+            meta: *const c_void,
+            inv_freq: *const c_void,
+            qkv: *mut c_void,
+            row0: i32,
+            rows: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_inkling2_vis_qkv_post3(
+            accq: *const c_void,
+            acck: *const c_void,
+            accv: *const c_void,
+            lda: i32,
             bias: *const c_void,
             meta: *const c_void,
             inv_freq: *const c_void,
@@ -166,19 +184,34 @@ impl BatchPlan {
     }
 }
 
+/// One projection's weight: bf16 `[n, k]` (the Small's tower) or a dense EXL3 group (the Mini's 6-bit linears).
+enum Lin {
+    Bf16(DevBuf),
+    Exl3(Exl3Weights),
+}
+
+/// A block's attention input projection: the Small's fused bf16 `[3 * WIDTH, WIDTH]` matrix, or the Mini's three EXL3 groups (q, k, v: each
+/// has its own scales, so each is one launch).
+enum Qkv {
+    Fused(DevBuf),
+    Split(Box<[Exl3Weights; 3]>),
+}
+
+/// A block's weights. A `b*` bias is the bf16 vector the post kernels add in fp32 before their one rounding; `None` when the EXL3
+/// projection's epilogue adds it ([`BiasMode::Epilogue`]).
 struct Layer {
     ln1: (DevBuf, DevBuf),
     ln2: (DevBuf, DevBuf),
-    wqkv: DevBuf,
-    bqkv: DevBuf,
-    wo: DevBuf,
-    bo: DevBuf,
+    qkv: Qkv,
+    bqkv: Option<DevBuf>,
+    wo: Lin,
+    bo: Option<DevBuf>,
     ls1: DevBuf,
     ls2: DevBuf,
-    wfc: DevBuf,
-    bfc: DevBuf,
-    wproj: DevBuf,
-    bproj: DevBuf,
+    wfc: Lin,
+    bfc: Option<DevBuf>,
+    wproj: Lin,
+    bproj: Option<DevBuf>,
 }
 
 /// The tower's weights on the device and the scratch of its largest batch.
@@ -189,11 +222,15 @@ pub struct Inkling2VisionTower {
     cls_pos: DevBuf,
     ln_pre: (DevBuf, DevBuf),
     layers: Vec<Layer>,
-    proj_in: DevBuf,
-    proj_out: DevBuf,
+    proj_in: Lin,
+    proj_out: Lin,
     inv_freq: DevBuf,
+    /// Width of a feature row (the language model's hidden size).
+    out_hidden: usize,
     /// Tower rows the scratch holds (CLS rows included).
     max_rows: usize,
+    /// fp32 values the projection scratch `acc` holds: a projection of width `n` runs over `acc_floats / n` rows at a time.
+    acc_floats: usize,
     s: Scratch,
 }
 
@@ -209,17 +246,126 @@ struct Scratch {
     mlp: DevBuf,
     acc: DevBuf,
     feats: DevBuf,
+    /// The EXL3 projections' workspace (a 16-byte view for the bf16 tower).
+    ws: DevBuf,
 }
 
 /// A weight reader: the checkpoint tensor `name` of `shape` as bf16 bits (`Pack::bf16`, or a test's synthetic table).
 pub type Load<'a> = dyn FnMut(&str, &[usize]) -> Result<Vec<u16>, String> + 'a;
 
+/// An EXL3 group reader: the group of prefix `name` (without `.trellis`) as `Pack::group` reads it, or a test's.
+pub type LoadGroup<'a> = dyn FnMut(&str) -> Result<LoadedGroup, String> + 'a;
+
+/// How the Mini tower's biases reach the activations (the port spec 5: BF16 biases stored inside the EXL3 groups).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BiasMode {
+    /// The bf16 biases are uploaded exactly as stored and the post kernels add them in fp32 to the unrounded fp32 projection: every
+    /// bias value is exact. The EXL3 projections run without an epilogue bias.
+    Exact,
+    /// The EXL3 epilogue adds the bias as `Exl3Weights::from_loaded` uploads it, fp16 (3 of the pack's 211,968 values are not exact there:
+    /// worst absolute error 2.98e-8). The post kernels add nothing.
+    Epilogue,
+}
+
+/// Where [`Inkling2VisionTower::load_from`] gets its projections.
+enum Source<'a, 'b> {
+    Bf16,
+    Exl3 { group: &'a mut LoadGroup<'b>, bias: BiasMode },
+}
+
 fn up(v: &[u16]) -> Result<DevBuf, String> {
     DevBuf::from_slice(v).map_err(|e| format!("vision weight upload: {e:?}"))
 }
 
+fn up_opt(v: Option<Vec<u16>>) -> Result<Option<DevBuf>, String> {
+    v.map(|v| up(&v)).transpose()
+}
+
 fn view(bytes: usize) -> Result<DevBuf, String> {
     DevBuf::zeroed_view(bytes.max(16)).map_err(|e| format!("vision scratch of {bytes} B: {e:?}"))
+}
+
+/// The projection `name` `[n, k]` with its bias (when `bias`): the bf16 matrix of the Small's pack, or an EXL3 group of the Mini's. The
+/// bias comes back as bf16 bits when the post kernels are to add it (always for the bf16 tower, [`BiasMode::Exact`] for EXL3).
+fn lin_from(
+    get: &mut Load<'_>,
+    src: &mut Source<'_, '_>,
+    name: &str,
+    n: usize,
+    k: usize,
+    bias: bool,
+) -> Result<(Lin, Option<Vec<u16>>), String> {
+    match src {
+        Source::Bf16 => {
+            let w = get(&format!("{name}.weight"), &[n, k])?;
+            let b = if bias { Some(get(&format!("{name}.bias"), &[n])?) } else { None };
+            Ok((Lin::Bf16(up(&w)?), b))
+        }
+        Source::Exl3 { group, bias: mode } => {
+            let mut lg = group(name)?;
+            if (lg.group.k, lg.group.n) != (k, n) {
+                return Err(format!("`{name}`: an EXL3 group of {} x {}, the tower wants {k} x {n}", lg.group.k, lg.group.n));
+            }
+            if lg.bias.is_some() != bias {
+                return Err(format!("`{name}`: the group {} a bias, the tower expects it {}", if lg.bias.is_some() { "has" } else { "has no" }, if bias { "to" } else { "not to" }));
+            }
+            let bits = match (*mode, lg.bias.take()) {
+                (BiasMode::Exact, Some(b)) => {
+                    let mut bits = Vec::with_capacity(b.len());
+                    for v in &b {
+                        let f = *v as f32;
+                        if f64::from(f) != *v || f.to_bits() & 0xffff != 0 {
+                            return Err(format!("`{name}.bias` holds {v}, which is not a bf16 value"));
+                        }
+                        bits.push((f.to_bits() >> 16) as u16);
+                    }
+                    Some(bits)
+                }
+                (BiasMode::Epilogue, b) => {
+                    lg.bias = b;
+                    None
+                }
+                (BiasMode::Exact, None) => None,
+            };
+            Ok((Lin::Exl3(Exl3Weights::from_loaded(&lg).map_err(|e| format!("`{name}`: {e:?}"))?), bits))
+        }
+    }
+}
+
+/// The EXL3 workspace the largest call over `rows` rows of any of `ws` needs.
+fn workspace_for<'a>(ws: impl Iterator<Item = &'a Exl3Weights>, rows: usize) -> usize {
+    ws.map(|w| exl3_workspace_bytes(w, rows).max(exl3_workspace_bytes(w, rows.min(MAX_DECODE_ROWS)))).max().unwrap_or(0)
+}
+
+/// `y = x @ w^T` of whichever kind `w` is; `out` is [`LinOut::F32`] or [`LinOut::Bf16`] (an EXL3 projection takes contiguous `x` and `y`:
+/// `ldx == k`, `ldy == n`).
+fn project(
+    w: &Lin,
+    x: &DevBuf,
+    ldx: usize,
+    y: &mut DevBuf,
+    ldy: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    out: LinOut,
+    ws: &mut DevBuf,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    match w {
+        Lin::Bf16(w) => linear(x, ldx, w, y, ldy, m, k, n, out, st),
+        Lin::Exl3(w) => {
+            let out = match out {
+                LinOut::F32 => Exl3Out::F32,
+                LinOut::Bf16 => Exl3Out::Bf16,
+                _ => return Err(super::INVALID),
+            };
+            if (w.k, w.n) != (k, n) || ldx != k || ldy != n {
+                return Err(super::INVALID);
+            }
+            exl3_project(w, x, y, m, out, ws, st)
+        }
+    }
 }
 
 impl Inkling2VisionTower {
@@ -228,16 +374,36 @@ impl Inkling2VisionTower {
         MERGE * MERGE * tokens + images
     }
 
-    /// Scratch bytes for `max_rows` tower rows: patches (padded), the residual, the norm, q/k/v, attention, the MLP, one fp32 projection
-    /// chunk of `max_rows x 1024` and the feature rows.
+    /// Scratch bytes of the Small's bf16 tower for `max_rows` tower rows: patches (padded), the residual, the norm, q/k/v, attention, the
+    /// MLP, one fp32 projection chunk of `max_rows x 1024` and the feature rows. [`Self::scratch_allocated`] is the figure of a loaded
+    /// tower of either kind.
     pub fn scratch_bytes(max_rows: usize) -> usize {
         let tokens = max_rows / (MERGE * MERGE);
         max_rows * (PATCH_K_PAD * 2 + 16 + 4 + 4 + (WIDTH * 3 + 3 * WIDTH + MLP) * 2 + WIDTH * 4) + 4 + tokens * OUT_HIDDEN * 2
     }
 
-    /// Load the tower's `layers` layers through `load` (checkpoint names under [`PREFIX`]) and allocate the scratch of a batch of up to
-    /// `max_rows` tower rows ([`Self::rows_for`]).
+    /// Load the Small's tower (bf16 projections) through `load` (checkpoint names under [`PREFIX`]), `layers` layers, with the scratch of a
+    /// batch of up to `max_rows` tower rows ([`Self::rows_for`]); its feature rows are [`OUT_HIDDEN`] wide.
     pub fn load(load: &mut Load<'_>, layers: usize, max_rows: usize) -> Result<Self, String> {
+        Self::load_from(load, &mut Source::Bf16, layers, max_rows, OUT_HIDDEN)
+    }
+
+    /// Load the Mini's tower: plain tensors (the patch embedding, positions, norms, layer scales) through `load`, every projection (the
+    /// block's q, k, v, out, c_fc, c_proj with their biases, and the projector's two without) as the dense EXL3 group `group` reads, the
+    /// biases per `bias`. The feature rows are `out_hidden` wide (the text width, 2,304). The scratch holds `max_rows` tower rows and the
+    /// largest EXL3 workspace of a call over that many.
+    pub fn load_exl3(
+        load: &mut Load<'_>,
+        group: &mut LoadGroup<'_>,
+        layers: usize,
+        max_rows: usize,
+        out_hidden: usize,
+        bias: BiasMode,
+    ) -> Result<Self, String> {
+        Self::load_from(load, &mut Source::Exl3 { group, bias }, layers, max_rows, out_hidden)
+    }
+
+    fn load_from(load: &mut Load<'_>, src: &mut Source<'_, '_>, layers: usize, max_rows: usize, out_hidden: usize) -> Result<Self, String> {
         let p = format!("{PREFIX}backbone.");
         let w = WIDTH;
         let mut get = |name: &str, shape: &[usize]| -> Result<Vec<u16>, String> {
@@ -267,30 +433,69 @@ impl Inkling2VisionTower {
             let q = format!("{p}layers.{l}.");
             let ln1 = pair(&mut get, &format!("{q}ln_1"))?;
             let ln2 = pair(&mut get, &format!("{q}ln_2"))?;
-            let (mut wqkv, mut bqkv) = (Vec::with_capacity(3 * w * w), Vec::with_capacity(3 * w));
-            for proj in ["q_proj", "k_proj", "v_proj"] {
-                wqkv.extend(get(&format!("{q}self_attn.{proj}.weight"), &[w, w])?);
-                bqkv.extend(get(&format!("{q}self_attn.{proj}.bias"), &[w])?);
-            }
+            let (qkv, bqkv) = match src {
+                Source::Bf16 => {
+                    let (mut wqkv, mut bqkv) = (Vec::with_capacity(3 * w * w), Vec::with_capacity(3 * w));
+                    for proj in ["q_proj", "k_proj", "v_proj"] {
+                        wqkv.extend(get(&format!("{q}self_attn.{proj}.weight"), &[w, w])?);
+                        bqkv.extend(get(&format!("{q}self_attn.{proj}.bias"), &[w])?);
+                    }
+                    (Qkv::Fused(up(&wqkv)?), Some(up(&bqkv)?))
+                }
+                Source::Exl3 { .. } => {
+                    let mut parts = Vec::with_capacity(3);
+                    let mut bias = Some(Vec::with_capacity(3 * w));
+                    for proj in ["q_proj", "k_proj", "v_proj"] {
+                        let (lin, b) = lin_from(&mut get, src, &format!("{q}self_attn.{proj}"), w, w, true)?;
+                        let Lin::Exl3(lin) = lin else { unreachable!("an EXL3 source gives EXL3 weights") };
+                        parts.push(lin);
+                        match (&mut bias, b) {
+                            (Some(all), Some(b)) => all.extend(b),
+                            _ => bias = None,
+                        }
+                    }
+                    let Ok(parts) = <[Exl3Weights; 3]>::try_from(parts) else { unreachable!("three projections") };
+                    (Qkv::Split(Box::new(parts)), up_opt(bias)?)
+                }
+            };
+            let (wo, bo) = lin_from(&mut get, src, &format!("{q}self_attn.out_proj"), w, w, true)?;
+            let (wfc, bfc) = lin_from(&mut get, src, &format!("{q}mlp.c_fc"), MLP, w, true)?;
+            let (wproj, bproj) = lin_from(&mut get, src, &format!("{q}mlp.c_proj"), w, MLP, true)?;
             ls.push(Layer {
                 ln1,
                 ln2,
-                wqkv: up(&wqkv)?,
-                bqkv: up(&bqkv)?,
-                wo: up(&get(&format!("{q}self_attn.out_proj.weight"), &[w, w])?)?,
-                bo: up(&get(&format!("{q}self_attn.out_proj.bias"), &[w])?)?,
+                qkv,
+                bqkv,
+                wo,
+                bo: up_opt(bo)?,
                 ls1: up(&get(&format!("{q}ls_1.gamma"), &[w])?)?,
                 ls2: up(&get(&format!("{q}ls_2.gamma"), &[w])?)?,
-                wfc: up(&get(&format!("{q}mlp.c_fc.weight"), &[MLP, w])?)?,
-                bfc: up(&get(&format!("{q}mlp.c_fc.bias"), &[MLP])?)?,
-                wproj: up(&get(&format!("{q}mlp.c_proj.weight"), &[w, MLP])?)?,
-                bproj: up(&get(&format!("{q}mlp.c_proj.bias"), &[w])?)?,
+                wfc,
+                bfc: up_opt(bfc)?,
+                wproj,
+                bproj: up_opt(bproj)?,
             });
         }
-        let proj_in = up(&get(&format!("{PREFIX}proj_in.weight"), &[PROJ_HIDDEN, MERGED])?)?;
-        let proj_out = up(&get(&format!("{PREFIX}proj_out.weight"), &[OUT_HIDDEN, PROJ_HIDDEN])?)?;
+        let (proj_in, _) = lin_from(&mut get, src, &format!("{PREFIX}proj_in"), PROJ_HIDDEN, MERGED, false)?;
+        let (proj_out, _) = lin_from(&mut get, src, &format!("{PREFIX}proj_out"), out_hidden, PROJ_HIDDEN, false)?;
         let inv_freq = DevBuf::from_slice(&inv_freq()).map_err(|e| format!("{e:?}"))?;
         let r = max_rows.max(MERGE * MERGE + 1);
+        // an EXL3 projection of width n over `acc_floats / n` rows: the widest (the MLP's 4,096) over every row of the batch
+        let exl3 = matches!(src, Source::Exl3 { .. });
+        let acc_floats = r * if exl3 { MLP } else { w };
+        let ws_bytes = if exl3 {
+            let mut all: Vec<&Exl3Weights> = Vec::new();
+            for l in &ls {
+                if let Qkv::Split(t) = &l.qkv {
+                    all.extend(t.iter());
+                }
+                all.extend([&l.wo, &l.wfc, &l.wproj].into_iter().filter_map(|x| if let Lin::Exl3(e) = x { Some(e) } else { None }));
+            }
+            all.extend([&proj_in, &proj_out].into_iter().filter_map(|x| if let Lin::Exl3(e) = x { Some(e) } else { None }));
+            workspace_for(all.into_iter(), r)
+        } else {
+            0
+        };
         let s = Scratch {
             patches: view(r * PATCH_K_PAD * 2)?,
             meta: view(r * 16)?,
@@ -301,10 +506,25 @@ impl Inkling2VisionTower {
             qkv: view(r * 3 * w * 2)?,
             attn: view(r * w * 2)?,
             mlp: view(r * MLP * 2)?,
-            acc: view(r * w * 4)?,
-            feats: view(r / (MERGE * MERGE) * OUT_HIDDEN * 2)?,
+            acc: view(acc_floats * 4)?,
+            feats: view(r / (MERGE * MERGE) * out_hidden * 2)?,
+            ws: view(ws_bytes)?,
         };
-        Ok(Self { patch_w, pos_grid, cls, cls_pos, ln_pre, layers: ls, proj_in, proj_out, inv_freq, max_rows: r, s })
+        Ok(Self {
+            patch_w,
+            pos_grid,
+            cls,
+            cls_pos,
+            ln_pre,
+            layers: ls,
+            proj_in,
+            proj_out,
+            inv_freq,
+            out_hidden,
+            max_rows: r,
+            acc_floats,
+            s,
+        })
     }
 
     /// Tower rows the scratch holds.
@@ -312,7 +532,21 @@ impl Inkling2VisionTower {
         self.max_rows
     }
 
-    /// The feature rows of the last [`Self::encode`]: bf16 `[tokens, OUT_HIDDEN]`, the images' tokens in order.
+    /// Width of a feature row.
+    pub fn out_hidden(&self) -> usize {
+        self.out_hidden
+    }
+
+    /// Bytes of scratch this tower allocated (its buffers' sizes, the EXL3 workspace included).
+    pub fn scratch_allocated(&self) -> usize {
+        let s = &self.s;
+        [&s.patches, &s.meta, &s.prow, &s.cu, &s.hidden, &s.normed, &s.qkv, &s.attn, &s.mlp, &s.acc, &s.feats, &s.ws]
+            .iter()
+            .map(|b| b.bytes())
+            .sum()
+    }
+
+    /// The feature rows of the last [`Self::encode`]: bf16 `[tokens, out_hidden]`, the images' tokens in order.
     pub fn features(&self) -> &DevBuf {
         &self.s.feats
     }
@@ -345,8 +579,10 @@ impl Inkling2VisionTower {
         s.prow.upload(&plan.prow)?;
         s.cu.upload(&plan.cu)?;
         let w = WIDTH;
+        let out_hidden = self.out_hidden;
         let rv = |b: &DevBuf, row: usize, width: usize, elem: usize, n: usize| b.subview(row * width * elem, n * width * elem);
-        // patch embeddings (into `attn`, free until the first attention), then the embedding, ln_pre and layer 0's ln_1
+        // patch embeddings (into `attn`, free until the first attention; always a bf16 matrix: K = 1,200 is not an EXL3 width), then the
+        // embedding, ln_pre and layer 0's ln_1
         linear(&s.patches, PATCH_K_PAD, &self.patch_w, &mut s.attn, w, patches, PATCH_K_PAD, w, LinOut::Bf16, st)?;
         let ln0 = self.layers.first().map(|l| &l.ln1).unwrap_or(&self.ln_pre);
         unsafe {
@@ -368,25 +604,54 @@ impl Inkling2VisionTower {
                 st.raw(),
             ))?;
         }
-        // the fp32 chunk holds `max_rows x 1024`: a projection of width n runs over `max_rows * 1024 / n` rows at a time
-        let max_rows = self.max_rows;
-        let chunk = |n: usize| (max_rows * w / n).max(1);
+        // the fp32 scratch holds `acc_floats` values: a projection of width n runs over `acc_floats / n` rows at a time
+        let acc_floats = self.acc_floats;
+        let chunk = |n: usize| (acc_floats / n).max(1);
         for (i, l) in self.layers.iter().enumerate() {
             let c = chunk(3 * w);
             for r0 in (0..rows).step_by(c) {
                 let n = c.min(rows - r0);
-                linear(&rv(&s.normed, r0, w, 2, n), w, &l.wqkv, &mut s.acc, 3 * w, n, w, 3 * w, LinOut::F32, st)?;
-                unsafe {
-                    check(ffi::gb_inkling2_vis_qkv_post(
-                        s.acc.ptr(),
-                        l.bqkv.ptr(),
-                        s.meta.ptr(),
-                        self.inv_freq.ptr(),
-                        s.qkv.ptr(),
-                        r0 as i32,
-                        n as i32,
-                        st.raw(),
-                    ))?;
+                let x = rv(&s.normed, r0, w, 2, n);
+                let bqkv = l.bqkv.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _);
+                match &l.qkv {
+                    Qkv::Fused(wqkv) => {
+                        linear(&x, w, wqkv, &mut s.acc, 3 * w, n, w, 3 * w, LinOut::F32, st)?;
+                        unsafe {
+                            check(ffi::gb_inkling2_vis_qkv_post(
+                                s.acc.ptr(),
+                                bqkv,
+                                s.meta.ptr(),
+                                self.inv_freq.ptr(),
+                                s.qkv.ptr(),
+                                r0 as i32,
+                                n as i32,
+                                st.raw(),
+                            ))?;
+                        }
+                    }
+                    Qkv::Split(parts) => {
+                        // three [n, 1024] fp32 projections one after another in `acc`
+                        let bytes = n * w * 4;
+                        for (j, part) in parts.iter().enumerate() {
+                            let mut y = s.acc.subview(j * bytes, bytes);
+                            exl3_project(part, &x, &mut y, n, Exl3Out::F32, &mut s.ws, st)?;
+                        }
+                        unsafe {
+                            check(ffi::gb_inkling2_vis_qkv_post3(
+                                s.acc.ptr_at(0),
+                                s.acc.ptr_at(bytes),
+                                s.acc.ptr_at(2 * bytes),
+                                w as i32,
+                                bqkv,
+                                s.meta.ptr(),
+                                self.inv_freq.ptr(),
+                                s.qkv.ptr(),
+                                r0 as i32,
+                                n as i32,
+                                st.raw(),
+                            ))?;
+                        }
+                    }
                 }
             }
             unsafe {
@@ -403,21 +668,21 @@ impl Inkling2VisionTower {
             let c = chunk(w);
             for r0 in (0..rows).step_by(c) {
                 let n = c.min(rows - r0);
-                linear(&rv(&s.attn, r0, w, 2, n), w, &l.wo, &mut s.acc, w, n, w, w, LinOut::F32, st)?;
-                resid(s, &l.bo, &l.ls1, Some(&l.ln2), r0, n, st)?;
+                project(&l.wo, &rv(&s.attn, r0, w, 2, n), w, &mut s.acc, w, n, w, w, LinOut::F32, &mut s.ws, st)?;
+                resid(s, l.bo.as_ref(), &l.ls1, Some(&l.ln2), r0, n, st)?;
             }
             let c = chunk(MLP);
             for r0 in (0..rows).step_by(c) {
                 let n = c.min(rows - r0);
-                linear(&rv(&s.normed, r0, w, 2, n), w, &l.wfc, &mut s.acc, MLP, n, w, MLP, LinOut::F32, st)?;
-                bias_gelu(&s.acc, Some(&l.bfc), &s.mlp, r0, n, MLP, st)?;
+                project(&l.wfc, &rv(&s.normed, r0, w, 2, n), w, &mut s.acc, MLP, n, w, MLP, LinOut::F32, &mut s.ws, st)?;
+                bias_gelu(&s.acc, l.bfc.as_ref(), &s.mlp, r0, n, MLP, st)?;
             }
             let next = self.layers.get(i + 1).map(|n| &n.ln1);
             let c = chunk(w);
             for r0 in (0..rows).step_by(c) {
                 let n = c.min(rows - r0);
-                linear(&rv(&s.mlp, r0, MLP, 2, n), MLP, &l.wproj, &mut s.acc, w, n, MLP, w, LinOut::F32, st)?;
-                resid(s, &l.bproj, &l.ls2, next, r0, n, st)?;
+                project(&l.wproj, &rv(&s.mlp, r0, MLP, 2, n), MLP, &mut s.acc, w, n, MLP, w, LinOut::F32, &mut s.ws, st)?;
+                resid(s, l.bproj.as_ref(), &l.ls2, next, r0, n, st)?;
             }
         }
         // the projector, image by image: its patch rows (after the CLS row) are [tokens, 4096] as they lie
@@ -428,20 +693,21 @@ impl Inkling2VisionTower {
             for t0 in (0..im.tokens()).step_by(c) {
                 let n = c.min(im.tokens() - t0);
                 let xin = rv(&x, t0 * MERGE * MERGE, w, 2, n * MERGE * MERGE);
-                linear(&xin, MERGED, &self.proj_in, &mut s.acc, PROJ_HIDDEN, n, MERGED, PROJ_HIDDEN, LinOut::F32, st)?;
+                project(&self.proj_in, &xin, MERGED, &mut s.acc, PROJ_HIDDEN, n, MERGED, PROJ_HIDDEN, LinOut::F32, &mut s.ws, st)?;
                 bias_gelu(&s.acc, None, &s.mlp, t0, n, PROJ_HIDDEN, st)?;
             }
-            let mut out = rv(&s.feats, tok0, OUT_HIDDEN, 2, im.tokens());
-            linear(
+            let mut out = rv(&s.feats, tok0, out_hidden, 2, im.tokens());
+            project(
+                &self.proj_out,
                 &s.mlp,
                 PROJ_HIDDEN,
-                &self.proj_out,
                 &mut out,
-                OUT_HIDDEN,
+                out_hidden,
                 im.tokens(),
                 PROJ_HIDDEN,
-                OUT_HIDDEN,
+                out_hidden,
                 LinOut::Bf16,
+                &mut s.ws,
                 st,
             )?;
             tok0 += im.tokens();
@@ -449,20 +715,21 @@ impl Inkling2VisionTower {
         Ok(tokens)
     }
 
-    /// [`Self::encode`] and the feature rows on the host (bf16 bits `[tokens, OUT_HIDDEN]`); synchronises `st`.
+    /// [`Self::encode`] and the feature rows on the host (bf16 bits `[tokens, out_hidden]`); synchronises `st`.
     pub fn encode_host(&mut self, images: &[TowerImage<'_>], st: &Stream) -> Result<Vec<u16>, CudaError> {
         let tokens = self.encode(images, st)?;
         st.sync()?;
-        let mut out = vec![0u16; tokens * OUT_HIDDEN];
+        let mut out = vec![0u16; tokens * self.out_hidden];
         self.s.feats.download(&mut out)?;
         Ok(out)
     }
 }
 
-/// `hidden[r0 .. r0 + n] = bf16(hidden + bf16(bf16(acc + bias) * gamma))`, then `normed = LN(hidden)` when `ln` is given.
+/// `hidden[r0 .. r0 + n] = bf16(hidden + bf16(bf16(acc + bias) * gamma))`, then `normed = LN(hidden)` when `ln` is given (`bias` `None`:
+/// the projection's epilogue added it).
 fn resid(
     s: &Scratch,
-    bias: &DevBuf,
+    bias: Option<&DevBuf>,
     gamma: &DevBuf,
     ln: Option<&(DevBuf, DevBuf)>,
     r0: usize,
@@ -473,7 +740,7 @@ fn resid(
     unsafe {
         check(ffi::gb_inkling2_vis_resid(
             s.acc.ptr(),
-            bias.ptr(),
+            bias.map_or(null, |b| b.ptr() as *const _),
             gamma.ptr(),
             s.hidden.ptr(),
             ln.map_or(null, |l| l.0.ptr() as *const _),

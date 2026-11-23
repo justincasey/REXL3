@@ -121,16 +121,21 @@ __global__ void __launch_bounds__(LN_THREADS)
 }
 
 // qkv = bf16(acc + bias) for `rows` rows starting at token row `row0`; q and k pairs rotated: pair p of a head turns by
-// (x + 1) * inv_freq[p] for p < 16 and (y + 1) * inv_freq[p - 16] above (CLS: angle 0).
-__global__ void qkv_post_kernel(const float* __restrict__ acc, const __nv_bfloat16* __restrict__ bias, const int4* __restrict__ meta,
-                                const float* __restrict__ inv_freq, __nv_bfloat16* __restrict__ qkv, int row0, int rows) {
+// (x + 1) * inv_freq[p] for p < 16 and (y + 1) * inv_freq[p - 16] above (CLS: angle 0). The projection comes as three fp32 matrices
+// (q, k, v: row r of each at `lda * r`, 1024 columns): the Small's fused [rows, 3072] product is the same three pointers one 1024
+// apart with lda 3072, the Mini's three dense EXL3 outputs are three [rows, 1024] buffers with lda 1024. `bias` (bf16 [3072], q then k
+// then v) is added in fp32 before the rounding; null when the projection's epilogue already added it.
+__global__ void qkv_post_kernel(const float* __restrict__ accq, const float* __restrict__ acck, const float* __restrict__ accv, int lda,
+                                const __nv_bfloat16* __restrict__ bias, const int4* __restrict__ meta, const float* __restrict__ inv_freq,
+                                __nv_bfloat16* __restrict__ qkv, int row0, int rows) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;  // pair index over [rows, 3 * DIM / 2]
     constexpr int PAIRS = 3 * DIM / 2;
     if (i >= (size_t)rows * PAIRS) return;
     const size_t r = i / PAIRS;
     const int col = (int)(i % PAIRS) * 2;
-    const float* a = acc + r * (3 * DIM) + col;
-    float e = bf16r(a[0] + ld(bias + col)), o = bf16r(a[1] + ld(bias + col + 1));
+    const int which = col / DIM;  // 0 q, 1 k, 2 v
+    const float* a = (which == 0 ? accq : which == 1 ? acck : accv) + r * lda + (col - which * DIM);
+    float e = bf16r(bias ? a[0] + ld(bias + col) : a[0]), o = bf16r(bias ? a[1] + ld(bias + col + 1) : a[1]);
     if (col < 2 * DIM) {
         const int pair = (col % HD) / 2;
         const int4 m = meta[row0 + r];
@@ -240,7 +245,8 @@ __global__ void __launch_bounds__(QB) attn_kernel(const __nv_bfloat16* __restric
     for (int d = 0; d < HD; ++d) op[d] = __float2bfloat16_rn(acc[d] * inv);
 }
 
-// hidden = bf16(hidden + bf16(bf16(acc + bias) * gamma)) for `rows` rows from `row0`; with ln_w, normed = bf16(LN(hidden)).
+// hidden = bf16(hidden + bf16(bf16(acc + bias) * gamma)) for `rows` rows from `row0` (`bias` null: the projection's epilogue added it);
+// with ln_w, normed = bf16(LN(hidden)).
 __global__ void __launch_bounds__(LN_THREADS)
     resid_kernel(const float* __restrict__ acc, const __nv_bfloat16* __restrict__ bias, const __nv_bfloat16* __restrict__ gamma,
                  __nv_bfloat16* __restrict__ hidden, const __nv_bfloat16* __restrict__ ln_w, const __nv_bfloat16* __restrict__ ln_b,
@@ -251,7 +257,7 @@ __global__ void __launch_bounds__(LN_THREADS)
 #pragma unroll
     for (int j = 0; j < PER; ++j) {
         const int c = threadIdx.x + j * LN_THREADS;
-        const float u = bf16r(acc[r * DIM + c] + ld(bias + c));
+        const float u = bf16r(bias ? acc[r * DIM + c] + ld(bias + c) : acc[r * DIM + c]);
         x[j] = bf16r(ld(hidden + row * DIM + c) + bf16r(u * ld(gamma + c)));
         hidden[row * DIM + c] = __float2bfloat16_rn(x[j]);
     }
@@ -301,9 +307,24 @@ GB_EXPORT int gb_inkling2_vis_qkv_post(const void* acc, const void* bias, const 
     if (rows < 0 || row0 < 0) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     const size_t n = (size_t)rows * (3 * DIM / 2);
+    const float* a = static_cast<const float*>(acc);
     qkv_post_kernel<<<blocks_for(n, 256), 256, 0, gb_stream(stream)>>>(
-        static_cast<const float*>(acc), static_cast<const __nv_bfloat16*>(bias), static_cast<const int4*>(meta),
+        a, a + DIM, a + 2 * DIM, 3 * DIM, static_cast<const __nv_bfloat16*>(bias), static_cast<const int4*>(meta),
         static_cast<const float*>(inv_freq), static_cast<__nv_bfloat16*>(qkv), row0, rows);
+    return GB_CHECK_LAUNCH();
+}
+
+// The same from three projections: accq, acck, accv f32 [rows, 1024] each (token rows row0 .. row0 + rows, row stride `lda` >= 1024),
+// bias bf16 [3072] (q, k, v concatenated) or null when the projections' epilogues added it.
+GB_EXPORT int gb_inkling2_vis_qkv_post3(const void* accq, const void* acck, const void* accv, int lda, const void* bias, const void* meta,
+                                        const void* inv_freq, void* qkv, int row0, int rows, void* stream) {
+    if (rows < 0 || row0 < 0 || lda < DIM) return (int)cudaErrorInvalidValue;
+    if (rows == 0) return 0;
+    const size_t n = (size_t)rows * (3 * DIM / 2);
+    qkv_post_kernel<<<blocks_for(n, 256), 256, 0, gb_stream(stream)>>>(
+        static_cast<const float*>(accq), static_cast<const float*>(acck), static_cast<const float*>(accv), lda,
+        static_cast<const __nv_bfloat16*>(bias), static_cast<const int4*>(meta), static_cast<const float*>(inv_freq),
+        static_cast<__nv_bfloat16*>(qkv), row0, rows);
     return GB_CHECK_LAUNCH();
 }
 
@@ -317,7 +338,7 @@ GB_EXPORT int gb_inkling2_vis_attention(const void* qkv, const void* cu, void* o
     return GB_CHECK_LAUNCH();
 }
 
-// acc f32 [rows, 1024] (token rows row0 ..); bias, gamma bf16 [1024]; hidden bf16 [all rows, 1024]; ln_w/b null for no norm.
+// acc f32 [rows, 1024] (token rows row0 ..); bias (null: already in acc), gamma bf16 [1024]; hidden bf16 [all rows, 1024]; ln_w/b null for no norm.
 GB_EXPORT int gb_inkling2_vis_resid(const void* acc, const void* bias, const void* gamma, void* hidden, const void* ln_w, const void* ln_b,
                                     void* normed, int row0, int rows, float eps, void* stream) {
     if (rows < 0 || row0 < 0 || (ln_w && (!ln_b || !normed))) return (int)cudaErrorInvalidValue;
