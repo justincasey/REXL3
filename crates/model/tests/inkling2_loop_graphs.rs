@@ -241,14 +241,17 @@ fn capture_refusal_runs_eager_and_counts() {
     rank.end_slot(0);
 }
 
-/// `LOOP_PROFILE_STEPS=<n>`: the wall time of `n` one-row decode steps (a window of 1 row, committed) at a context of `LOOP_PROFILE_CTX`
-/// positions (default 3,800; the rank holds 4,096 positions), in the modes of `LOOP_PROFILE_MODE` (`graph`, `eager` or `both`, default both): the median and the
-/// mean, microseconds, after 5 discarded steps. Unset: not run. It is the quick A/B of a decode change and the target of `nsys profile`.
+/// `LOOP_PROFILE_STEPS=<n>`: the wall time of `n` decode steps (a window of `LOOP_PROFILE_ROWS` rows, default 1, at most 8, committed one row)
+/// at a context of `LOOP_PROFILE_CTX` positions (default 3,800; the rank holds 4,096 positions), in the modes of `LOOP_PROFILE_MODE` (`graph`,
+/// `eager` or `both`, default both): the median and the mean, microseconds, after 5 discarded steps. Unset: not run. It is the quick A/B of a decode
+/// change and the target of `nsys profile`.
 #[test]
 fn decode_step_timing() {
     let Some(steps) = std::env::var("LOOP_PROFILE_STEPS").ok().and_then(|v| v.parse::<usize>().ok()) else { return };
     let Some((mut rank, tokens)) = rank_and_tokens() else { return };
     let ctx: usize = std::env::var("LOOP_PROFILE_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(3800);
+    let rows: usize = std::env::var("LOOP_PROFILE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    assert!((1..=8).contains(&rows), "LOOP_PROFILE_ROWS is a window of 1 to 8 rows");
     assert!(ctx + 2 * (steps + 5) + 12 <= 4096, "the rank here holds 4,096 positions");
     let ids: Vec<u32> = (0..ctx + 2 * (steps + 5) + 12).map(|i| tokens[i % tokens.len()]).collect();
     rank.begin_slot(0).unwrap();
@@ -268,7 +271,7 @@ fn decode_step_timing() {
         rank.set_graphs(on);
         let mut us = Vec::with_capacity(steps);
         for i in 0..steps + 5 {
-            let b = RowBatch::from_requests(&[req(0, &ids[pos..pos + 1], pos)]);
+            let b = RowBatch::from_requests(&[req(0, &ids[pos..pos + rows], pos)]);
             let t = std::time::Instant::now();
             rank.window_candidates(&b, COUNT).unwrap();
             let d = t.elapsed().as_secs_f64() * 1e6;
@@ -280,7 +283,7 @@ fn decode_step_timing() {
         }
         us.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
-            "LOOP_GRAPH_step_us mode {name} ctx {ctx} steps {steps} median {:.0} mean {:.0} min {:.0}",
+            "LOOP_GRAPH_step_us mode {name} ctx {ctx} rows {rows} steps {steps} median {:.0} mean {:.0} min {:.0}",
             us[us.len() / 2],
             us.iter().sum::<f64>() / us.len() as f64,
             us[0]
