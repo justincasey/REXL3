@@ -38,7 +38,7 @@ pub const DRAFT_MAX_REQS: usize = 4;
 /// Bytes of the drafter's EXL3 workspace (the widest launch's input rotation over the commit's 512-row chunks, a block of
 /// [`DRAFT_MAX_REQS`] requests and the Markov head): measured at boot (`bench/records/*-spec-exact`), because the workspace is a
 /// function of the kernels' plans, not of the config.
-pub const DRAFT_WORKSPACE_BYTES: u64 = 8 << 20;
+pub const DRAFT_WORKSPACE_BYTES: u64 = 5_308_416;
 /// Completed AttnRes blocks and partials a forward holds beyond the config's `layers / block` blocks: the running partial, the next
 /// one, the prelude's partial every pass restarts from, and the message bank of the previous pass (one block and its final partial).
 pub const RESIDUAL_EXTRA: u64 = 5;
@@ -92,9 +92,14 @@ pub fn draft_fold_bytes(cfg: &Inkling2LoopConfig) -> u64 {
     (cfg.vocab.next_multiple_of(128) * (cfg.mtp.markov_rank + 1)) as u64 * BF16
 }
 
-/// The drafter's resident weights: the pack's tensors ([`super::weights::weight_bytes`]) and the fold ([`draft_fold_bytes`]).
+/// The drafter's resident weights: the pack's tensors ([`super::weights::weight_bytes`]), less the 4-byte codebook marker each of its
+/// EXL3 groups carries on disk (nine linears a draft layer, `rnn_proj` and `hidden_out`), plus the mixing weights widened from bf16 to f32
+/// (`alpha`, the softmax of `fuse_weight`), plus the fold ([`draft_fold_bytes`]).
 pub fn draft_weight_bytes(cfg: &Inkling2LoopConfig, bits: &super::weights::PackBits) -> u64 {
-    super::weights::weight_bytes(cfg, bits).drafter + draft_fold_bytes(cfg)
+    let m = &cfg.mtp;
+    let groups = (m.layers * 9 + 2) as u64;
+    let widened = ((m.layers + 1) * m.target_layer_ids.len()) as u64 * (F32 - BF16);
+    super::weights::weight_bytes(cfg, bits).drafter - 4 * groups + widened + draft_fold_bytes(cfg)
 }
 
 /// The drafter's scratch for [`DRAFT_MAX_REQS`] proposals at `max_context` (`gb_cuda::inkling2::dspark::mini::planned_bytes` less its state):
@@ -446,6 +451,19 @@ mod tests {
         let taps = step_items(&c, &o).unwrap().iter().find(|x| x.0 == "draft_taps").unwrap().1;
         assert_eq!(taps, 4096 * 4 * 2304 * 2);
         assert!(!UNPRICED.is_empty());
+    }
+
+    /// The drafter's bytes at the bootstrap plan (4 slots, 4,100 pages, a 262,144-token window, 4,096-row chunks) against what the engine
+    /// allocated and logged at boot (`event=inkling2_loop_drafter_loaded`: `weight_bytes` and `state_and_scratch_bytes`).
+    #[test]
+    fn memory_the_drafter_is_priced_to_the_boot_log() {
+        let c = cfg();
+        let page = gb_cuda::inkling2::dspark::mini::MiniKv::page_bytes(gb_cuda::inkling2::dspark::PlaneFmt::Int8);
+        assert_eq!(page, 528_384);
+        let taps = 4096 * 4 * 2304 * 2;
+        let state = 4 * draft_slot_bytes(&c) + 4100 * page + taps + draft_scratch_bytes(262_144);
+        assert_eq!(state, 2_335_736_192);
+        assert_eq!(draft_weight_bytes(&c, &shipped_bits()), 339_917_888);
     }
 
     #[test]
