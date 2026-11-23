@@ -1041,7 +1041,7 @@ mod tests {
                 ("deepseek_v41", true),
                 ("bailing_moe_v3", true),
                 ("inkling2", true),
-                ("inkling2_loop", false)
+                ("inkling2_loop", true)
             ],
             "a family says true only when its snapshot and restore are proven cached == uncached (a new family starts at false; Flash-Next's bitwise GPU gate remains separate)"
         );

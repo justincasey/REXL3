@@ -11,7 +11,8 @@
 //! * [`vision`]: the image path (preprocessing, the EXL3 vision tower as the image encoder, the splice of its rows into a prefill chunk).
 //!
 //! * [`engine`], [`backend`]: the boot (the TP1 memory plan, the capacity line, the rank, the engine) and the backend over the one
-//!   rank. Text only, no drafts, no prefix cache: each is refused by name when asked for.
+//!   rank. Text and images, with a prefix cache for text (`model/snapshot.rs`: snapshot and restore of a slot's rings, conv state and
+//!   pages); no drafts: each is refused by name when asked for.
 //!
 //! [`REQUIRED`] names the components the engine runs on; each moves into `family::BUILT_COMPONENTS` in the commit that lands it, with
 //! its oracle comparison, and `build` refuses by name while one is missing (`REXL3_ALLOW_UNGATED_COMPONENTS=1` is the bring-up
@@ -126,6 +127,12 @@ impl ModelFamily for Inkling2LoopFamily {
         Ok(Some(vision::image_preprocessor(o)))
     }
 
+    /// Snapshot and restore of a slot (its 40 rings, its conv state of all 48 visits, its pages by reference): `model/snapshot.rs`,
+    /// cached == uncached in the lab notes's records.
+    fn prefix_cache(&self) -> bool {
+        true
+    }
+
     fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
         // `REXL3_ALLOW_UNGATED_COMPONENTS=1` is the one way past the gate (`serve::start_in` names every ungated component and records
         // it in the boot facts); the engine is the whole point of the bring-up, so it is built when the operator asks for it
@@ -186,7 +193,7 @@ mod tests {
         let dir = dir_with("probe", MINI_CONFIG);
         let (fam, plan) = Registry::global().probe(&dir).unwrap();
         assert_eq!((fam.id(), plan.family, fam.max_tp_ranks()), ("inkling2_loop", "inkling2_loop", 1));
-        assert!(!fam.tensor_parallel() && !fam.prefix_cache());
+        assert!(!fam.tensor_parallel() && fam.prefix_cache());
         assert_eq!((plan.layers.len(), plan.mtp_layers.len()), (24, 3));
         assert!(plan.layers.iter().all(|l| l.mixer == Mixer::Gqa && l.ffn == Ffn::Moe));
         assert_eq!((plan.chat_format, plan.drafters.clone()), ("inkling2", vec!["copy"]));

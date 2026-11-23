@@ -6,16 +6,18 @@
 //! **Images.** A chunk that meets an image span carries the span's feature rows (the tower made them) in [`LoopRank::prefill_chunk_mm`]
 //! as splices clipped to the chunk; a chunk without one is the plain prefill call.
 //!
-//! The Mini serves without drafts and without a prefix cache: the backend reports none of them (`prefix_caps` is `None`, no
-//! proposals), and `engine::build` refuses each by name when it is asked for. The rank is reached through [`LoopRank`], the calls
-//! this backend makes of it, so the slicing and the bookkeeping are tested on the host against a recording rank.
+//! **Prefix cache.** A slice ends at the first of the engine's cuts it would pass, so a snapshot is the state between two chunks (the
+//! chunking moves no bit); the rank copies its state into a snapshot slot and holds the slot's pages by reference
+//! (`model/snapshot.rs`), and a restore starts a slot over from one. The Mini serves without drafts: the backend proposes none, and
+//! `engine::build` refuses a drafter by name. The rank is reached through [`LoopRank`], the calls this backend makes of it, so the
+//! slicing and the bookkeeping are tested on the host against a recording rank.
 
 use super::memory::{MAX_CANDIDATES, SLOT_WINDOW_ROWS};
 use super::vision::LoopSplice;
 use crate::error::ModelError;
 use crate::forward::Candidates;
 use crate::rows::RowBatch;
-use gb_engine::{Backend, BackendError, ImageSpan, PrefillStep, RowOutput, RowRequest};
+use gb_engine::{Backend, BackendError, CacheBudget, Captured, CutStep, ImageSpan, PrefillStep, PrefixCaps, PrefixHandle, RowOutput, RowRequest};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A slice that resumes at `done` ends at the next multiple of `chunk` (one absolute grid whatever the pieces).
@@ -23,11 +25,30 @@ pub fn next_chunk_end(done: usize, total: usize, chunk: usize) -> usize {
     done.saturating_add(chunk - done % chunk).min(total)
 }
 
+/// Where a slice from `done` ends: the grid's next chunk end, or the first cut it would pass (a snapshot is taken between chunks).
+pub fn slice_end(done: usize, total: usize, chunk: usize, cuts: &[usize]) -> usize {
+    let end = next_chunk_end(done, total, chunk);
+    cuts.iter().copied().find(|&c| c > done && c < end).unwrap_or(end)
+}
+
+/// The prefix-cache path id: one arithmetic for every prompt length (every chunk is row-invariant), so one path.
+const PREFIX_PATH: u32 = 1;
+
 /// What the backend asks of the rank.
 pub trait LoopRank {
     fn vocab_size(&self) -> usize;
     fn begin_slot(&mut self, slot: usize) -> Result<(), ModelError>;
     fn end_slot(&mut self, slot: usize);
+    /// Allocates `slots` snapshot slots (once); the bytes of one.
+    fn enable_snapshots(&mut self, slots: usize) -> Result<u64, ModelError>;
+    /// Snapshot slots no snapshot holds.
+    fn free_snapshots(&self) -> usize;
+    /// A snapshot of `slot` after its first `len` tokens: the snapshot slot and the pages it holds; `None` when no slot is free.
+    fn take_snapshot(&mut self, slot: usize, len: usize) -> Result<Option<(u32, Vec<u32>)>, ModelError>;
+    /// Starts `slot` over from snapshot `snap` (`len` tokens, `pages`).
+    fn restore_prefix(&mut self, slot: usize, snap: u32, pages: &[u32], len: usize) -> Result<(), ModelError>;
+    /// Lets go of snapshot `snap` and its page references.
+    fn release_prefix(&mut self, snap: u32, pages: &[u32]);
     /// One prefill chunk; the candidates of row `want` of the chunk when asked.
     fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError>;
     /// [`LoopRank::prefill_chunk`] of one prompt's chunk whose image rows take `splices` (chunk-relative).
@@ -63,6 +84,8 @@ pub struct Inkling2LoopBackend<R: LoopRank> {
     windows: BTreeMap<usize, usize>,
     error: Option<BackendError>,
     fatal: Option<BackendError>,
+    /// The prefix cache the rank reserved ([`Inkling2LoopBackend::with_prefix_cache`]).
+    prefix: Option<PrefixCaps>,
 }
 
 impl<R: LoopRank> Inkling2LoopBackend<R> {
@@ -81,7 +104,22 @@ impl<R: LoopRank> Inkling2LoopBackend<R> {
             windows: BTreeMap::new(),
             error: None,
             fatal: None,
+            prefix: None,
         })
+    }
+
+    /// Enables the prefix cache: `budget.snapshot_slots` snapshot slots on the rank (which must hold the bytes the plan priced), the
+    /// pages already in its pool. `namespace` binds the keys to the pack and the KV format.
+    pub fn with_prefix_cache(mut self, namespace: u64, budget: CacheBudget) -> Result<Self, ModelError> {
+        let bytes = self.rank.enable_snapshots(budget.snapshot_slots)?;
+        if bytes != budget.snapshot_bytes {
+            return Err(ModelError::Config(format!(
+                "inkling2_loop: a snapshot slot holds {bytes} bytes, the plan priced {}",
+                budget.snapshot_bytes
+            )));
+        }
+        self.prefix = Some(PrefixCaps { namespace, budget });
+        Ok(self)
     }
 
     fn record(&mut self, context: &str, e: &ModelError) {
@@ -203,6 +241,8 @@ impl<R: LoopRank> Inkling2LoopBackend<R> {
         last.ok_or_else(|| ModelError::Request("prefill produced no candidates".into()))
     }
 
+    /// One slice of `prompt` from `done`, ending at the first of `cuts` it would pass; the snapshot at its end when that is a cut. A
+    /// snapshot that cannot be taken (no free slot, a recoverable error) is skipped: the slice's state is intact and the prompt goes on.
     fn slice_inner(
         &mut self,
         slot: usize,
@@ -210,15 +250,25 @@ impl<R: LoopRank> Inkling2LoopBackend<R> {
         images: &[ImageSpan],
         done: usize,
         candidates: usize,
-    ) -> Result<PrefillStep, ModelError> {
+        cuts: &[usize],
+    ) -> Result<CutStep, ModelError> {
         if done >= prompt.len() {
             return Err(ModelError::Request("empty or completed prefill slice".into()));
         }
         self.start(slot, done, prompt.len(), candidates)?;
-        let end = next_chunk_end(done, prompt.len(), self.effective_chunk());
+        let end = slice_end(done, prompt.len(), self.effective_chunk(), cuts);
         let want = (end == prompt.len()).then_some(candidates);
         let row = self.run_chunk(slot, done, &prompt[done..end], images, want)?;
-        Ok(PrefillStep { done: end, row })
+        let mut captured = Vec::new();
+        if cuts.contains(&end) {
+            match self.rank.take_snapshot(slot, end) {
+                Ok(Some((snap, pages))) => captured.push(Captured { len: end, handle: PrefixHandle { snap, pages } }),
+                Ok(None) => {}
+                Err(e) if e.is_fatal() => return Err(e),
+                Err(e) => eprintln!("rexl3 level=warn event=inkling2_loop_snapshot_failed slot={slot} len={end} error=\"{e}\""),
+            }
+        }
+        Ok(CutStep { step: PrefillStep { done: end, row }, captured })
     }
 
     fn check_window(&self, reqs: &[RowRequest], candidates: usize) -> Result<(), ModelError> {
@@ -307,11 +357,24 @@ impl<R: LoopRank> Backend for Inkling2LoopBackend<R> {
         done: usize,
         candidates: usize,
     ) -> PrefillStep {
-        let fail = |n| PrefillStep { done: prompt.len(), row: Some(nan_row(n)) };
+        self.prefill_slice_cuts(slot, prompt, images, done, candidates, &[]).step
+    }
+
+    fn prefill_slice_cuts(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        images: &[ImageSpan],
+        done: usize,
+        candidates: usize,
+        cuts: &[usize],
+    ) -> CutStep {
+        let fail = |n| CutStep { step: PrefillStep { done: prompt.len(), row: Some(nan_row(n)) }, captured: Vec::new() };
         if self.dead() {
             return fail(candidates);
         }
-        match self.slice_inner(slot, prompt, images, done, candidates) {
+        let cuts = if self.prefix.is_some() { cuts } else { &[] };
+        match self.slice_inner(slot, prompt, images, done, candidates, cuts) {
             Ok(step) => step,
             Err(e) => {
                 self.record(&format!("prefill slice of slot {slot}"), &e);
@@ -375,6 +438,48 @@ impl<R: LoopRank> Backend for Inkling2LoopBackend<R> {
     fn release(&mut self, slot: usize) {
         self.drop_slot(slot);
     }
+
+    fn prefix_caps(&self) -> Option<PrefixCaps> {
+        self.prefix
+    }
+
+    fn prefix_path(&self, _total: usize) -> Option<u32> {
+        self.prefix.map(|_| PREFIX_PATH)
+    }
+
+    fn prefix_free_snapshots(&self) -> usize {
+        self.rank.free_snapshots()
+    }
+
+    fn prefix_restore(&mut self, slot: usize, handle: &PrefixHandle, len: usize) -> Result<(), String> {
+        if self.dead() {
+            return Err("the backend has failed".into());
+        }
+        let run = (|| -> Result<(), ModelError> {
+            self.check_slot(slot)?;
+            self.windows.remove(&slot);
+            self.live.remove(&slot);
+            self.rank.restore_prefix(slot, handle.snap, &handle.pages, len)?;
+            self.live.insert(slot);
+            Ok(())
+        })();
+        run.map_err(|e| {
+            // the slot holds nothing usable: end it, the engine prefills cold
+            if !self.dead() {
+                self.rank.end_slot(slot);
+            }
+            if e.is_fatal() {
+                self.record(&format!("prefix restore into slot {slot}"), &e);
+            }
+            e.to_string()
+        })
+    }
+
+    fn prefix_release(&mut self, handle: PrefixHandle) {
+        if self.prefix.is_some() && !self.dead() {
+            self.rank.release_prefix(handle.snap, &handle.pages);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -386,7 +491,15 @@ mod tests {
     struct Recorder {
         calls: Vec<String>,
         fail_begin: bool,
+        /// The snapshot slots: `None` free, `Some(len)` held.
+        snaps: Vec<Option<usize>>,
+        /// `Some(fatal)`: a snapshot fails (recoverably, or fatally).
+        fail_snapshot: Option<bool>,
+        fail_restore: bool,
     }
+
+    /// The bytes the test budgets price a snapshot slot at (the plan's 170,835,968).
+    const SNAP_BYTES: u64 = 170_835_968;
 
     impl LoopRank for Recorder {
         fn vocab_size(&self) -> usize {
@@ -401,6 +514,34 @@ mod tests {
         }
         fn end_slot(&mut self, slot: usize) {
             self.calls.push(format!("end {slot}"));
+        }
+        fn enable_snapshots(&mut self, slots: usize) -> Result<u64, ModelError> {
+            self.calls.push(format!("enable {slots}"));
+            self.snaps = vec![None; slots];
+            Ok(SNAP_BYTES)
+        }
+        fn free_snapshots(&self) -> usize {
+            self.snaps.iter().filter(|s| s.is_none()).count()
+        }
+        fn take_snapshot(&mut self, slot: usize, len: usize) -> Result<Option<(u32, Vec<u32>)>, ModelError> {
+            if let Some(fatal) = self.fail_snapshot {
+                return Err(if fatal { ModelError::StateLost("a copy failed".into()) } else { ModelError::Request("a copy failed".into()) });
+            }
+            let Some(i) = self.snaps.iter().position(|s| s.is_none()) else { return Ok(None) };
+            self.snaps[i] = Some(len);
+            self.calls.push(format!("snapshot {slot} {len} -> {i}"));
+            Ok(Some((i as u32, (0..len.div_ceil(256) as u32).collect())))
+        }
+        fn restore_prefix(&mut self, slot: usize, snap: u32, pages: &[u32], len: usize) -> Result<(), ModelError> {
+            self.calls.push(format!("restore {slot} snap={snap} pages={} len={len}", pages.len()));
+            if self.fail_restore {
+                return Err(ModelError::Request("the snapshot is not held".into()));
+            }
+            Ok(())
+        }
+        fn release_prefix(&mut self, snap: u32, pages: &[u32]) {
+            self.calls.push(format!("release {snap} pages={}", pages.len()));
+            self.snaps[snap as usize] = None;
         }
         fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
             self.calls.push(format!("prefill rows={} want={want:?}", b.rows));
@@ -561,10 +702,151 @@ mod tests {
         assert_eq!(b.rank.calls.iter().filter(|c| *c == "end 1").count(), 1);
     }
 
+    fn cached(slots: usize) -> Inkling2LoopBackend<Recorder> {
+        let budget = CacheBudget { snapshot_slots: slots, page_blocks: slots * 8, snapshot_bytes: SNAP_BYTES, page_bytes: 4_227_072 };
+        backend().with_prefix_cache(7, budget).unwrap()
+    }
+
     #[test]
-    fn the_backend_reports_no_prefix_cache_and_no_drafts() {
-        let b = backend();
-        assert!(b.prefix_caps().is_none());
+    fn the_backend_reports_a_cache_only_once_one_is_enabled_and_then_for_every_length() {
+        let mut b = backend();
+        assert!(b.prefix_caps().is_none() && b.prefix_path(5000).is_none());
         assert_eq!(b.vocab_size(), 200_064);
+        // cuts are ignored without a cache: one slice to the chunk end, no snapshot call
+        let prompt: Vec<u32> = (0..1000).collect();
+        let s = b.prefill_slice_cuts(0, &prompt, &[], 0, 2, &[300]);
+        assert_eq!((s.step.done, s.captured.len()), (1000, 0));
+        assert!(!b.rank.calls.iter().any(|c| c.starts_with("snapshot")));
+        let b = cached(3);
+        let caps = b.prefix_caps().unwrap();
+        assert_eq!((caps.namespace, caps.budget.snapshot_slots, caps.budget.snapshot_bytes), (7, 3, SNAP_BYTES));
+        // one arithmetic for every length: the GEMV path of the Small's siblings does not exist here
+        assert_eq!((b.prefix_path(1), b.prefix_path(129), b.prefix_path(1 << 20)), (Some(1), Some(1), Some(1)));
+        assert_eq!(b.prefix_free_snapshots(), 3);
+    }
+
+    #[test]
+    fn a_plan_that_priced_other_bytes_than_the_rank_holds_is_refused() {
+        let budget = CacheBudget { snapshot_slots: 2, page_blocks: 16, snapshot_bytes: SNAP_BYTES + 1, page_bytes: 4_227_072 };
+        let e = backend().with_prefix_cache(7, budget).err().expect("refused").to_string();
+        assert!(e.contains("170835968") && e.contains("170835969"), "{e}");
+    }
+
+    #[test]
+    fn a_slice_ends_at_the_first_cut_it_would_pass_and_snapshots_there() {
+        assert_eq!(slice_end(0, 1000, 4096, &[300, 700]), 300);
+        assert_eq!(slice_end(300, 1000, 4096, &[300, 700]), 700);
+        assert_eq!(slice_end(700, 1000, 4096, &[300, 700]), 1000);
+        // a cut on the grid's end is taken at the end; one past it waits for the next slice
+        assert_eq!(slice_end(0, 10_000, 4096, &[4096]), 4096);
+        assert_eq!(slice_end(0, 10_000, 4096, &[5000]), 4096);
+        let mut b = cached(4);
+        let prompt: Vec<u32> = (0..1000).collect();
+        let (mut done, mut taken) = (0, Vec::new());
+        let row = loop {
+            let s = b.prefill_slice_cuts(1, &prompt, &[], done, 2, &[300, 700]);
+            taken.extend(s.captured.iter().map(|c| (c.len, c.handle.snap, c.handle.pages.len())));
+            done = s.step.done;
+            if let Some(r) = s.step.row {
+                break r;
+            }
+        };
+        assert_eq!((done, row.ids.len()), (1000, 2));
+        assert_eq!(taken, [(300, 0, 2), (700, 1, 3)]);
+        assert_eq!(
+            b.rank.calls[1..],
+            [
+                "begin 1",
+                "prefill rows=300 want=None",
+                "snapshot 1 300 -> 0",
+                "prefill rows=400 want=None",
+                "snapshot 1 700 -> 1",
+                "prefill rows=300 want=Some(299)"
+            ]
+        );
+        assert_eq!(b.prefix_free_snapshots(), 2);
+        assert!(b.take_error().is_none());
+    }
+
+    #[test]
+    fn a_snapshot_with_no_free_slot_or_a_recoverable_error_is_skipped_and_a_fatal_one_fails_the_slot() {
+        let prompt: Vec<u32> = (0..1000).collect();
+        // one slot, two cuts: the second is skipped, the prompt completes
+        let mut b = cached(1);
+        let (mut done, mut n) = (0, 0);
+        while done < 1000 {
+            let s = b.prefill_slice_cuts(0, &prompt, &[], done, 2, &[300, 700]);
+            n += s.captured.len();
+            done = s.step.done;
+        }
+        assert_eq!(n, 1);
+        assert!(b.take_error().is_none());
+        // a recoverable error: nothing is captured, the prefill goes on
+        let mut b = cached(2);
+        b.rank.fail_snapshot = Some(false);
+        let s = b.prefill_slice_cuts(0, &prompt, &[], 0, 2, &[300]);
+        assert_eq!((s.step.done, s.captured.len(), s.step.row.is_none()), (300, 0, true));
+        assert!(b.take_error().is_none());
+        // a fatal one: the engine is told, the slot ends, the row is NaN
+        let mut b = cached(2);
+        b.rank.fail_snapshot = Some(true);
+        let s = b.prefill_slice_cuts(0, &prompt, &[], 0, 2, &[300]);
+        assert!(s.captured.is_empty() && s.step.row.unwrap().values.iter().all(|v| v.is_nan()));
+        assert!(b.take_error().unwrap().to_string().contains("device state lost"));
+        // the backend is dead: every later slice answers NaN without touching the rank
+        let n = b.rank.calls.len();
+        assert!(b.prefill_slice(1, &prompt, &[], 0, 2).row.unwrap().values.iter().all(|v| v.is_nan()));
+        assert_eq!(b.rank.calls.len(), n);
+    }
+
+    #[test]
+    fn a_restore_starts_the_slot_at_the_prefix_and_a_failed_one_ends_it() {
+        let prompt: Vec<u32> = (0..1000).collect();
+        let mut b = cached(2);
+        let s = b.prefill_slice_cuts(0, &prompt, &[], 0, 2, &[300]);
+        let handle = s.captured[0].handle.clone();
+        // into a slot that is not begun: the next slice resumes at 300 without a begin
+        b.rank.calls.clear();
+        b.prefix_restore(2, &handle, 300).unwrap();
+        let s = b.prefill_slice(2, &prompt, &[], 300, 2);
+        assert_eq!((s.done, s.row.is_some()), (1000, true));
+        assert_eq!(b.rank.calls, ["restore 2 snap=0 pages=2 len=300", "prefill rows=700 want=Some(699)"]);
+        assert!(b.take_error().is_none());
+        // a restore into a slot that is mid-prefill starts it over
+        let mut b = cached(2);
+        let s = b.prefill_slice_cuts(1, &prompt, &[], 0, 2, &[300]);
+        let handle = s.captured[0].handle.clone();
+        b.prefix_restore(1, &handle, 300).unwrap();
+        assert_eq!(b.prefill_slice(1, &prompt, &[], 300, 2).done, 1000);
+        // a failed restore: the error is the rank's, the slot is ended, a slice that resumes on it fails by name and the engine prefills cold
+        b.rank.fail_restore = true;
+        b.rank.calls.clear();
+        let e = b.prefix_restore(3, &handle, 300).unwrap_err();
+        assert!(e.contains("not held"), "{e}");
+        assert_eq!(b.rank.calls, ["restore 3 snap=0 pages=2 len=300", "end 3"]);
+        let s = b.prefill_slice(3, &prompt, &[], 300, 2);
+        assert!(s.row.unwrap().values.iter().all(|v| v.is_nan()));
+        assert!(b.take_error().unwrap().to_string().contains("no prefill in progress"));
+        // a slot out of range is refused before the rank is touched
+        b.rank.calls.clear();
+        assert!(b.prefix_restore(9, &handle, 300).unwrap_err().contains("out of range"));
+        assert!(b.rank.calls.iter().all(|c| !c.starts_with("restore")));
+    }
+
+    #[test]
+    fn a_released_handle_reaches_the_rank_once_and_a_cacheless_backend_ignores_it() {
+        let prompt: Vec<u32> = (0..1000).collect();
+        let mut b = cached(2);
+        let s = b.prefill_slice_cuts(0, &prompt, &[], 0, 2, &[300]);
+        assert_eq!(b.prefix_free_snapshots(), 1);
+        b.prefix_release(s.captured[0].handle.clone());
+        assert_eq!((b.prefix_free_snapshots(), b.rank.calls.last().unwrap().as_str()), (2, "release 0 pages=2"));
+        let mut plain = backend();
+        plain.prefix_release(s.captured[0].handle.clone());
+        assert!(plain.rank.calls.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "backend_cache_tests.rs"]
+mod cache_tests;

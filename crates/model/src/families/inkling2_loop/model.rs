@@ -66,6 +66,9 @@ pub struct ModelOptions {
     pub window_rows: usize,
 }
 
+mod snapshot;
+pub use snapshot::SlotState;
+
 /// Where the oracle dump goes (`REXL3_INKLING2_LOOP_DUMP=<dir>`): one safetensors file a prefill chunk, `prefill{chunk:05}.safetensors`, with
 /// the planes `hidden` (the partial block entering each of the 48 visits and after the last, bf16 `[49, T, H]`), `core_out`, `h_final`
 /// (bf16 `[T, H]`) and `logits` (f32 `[T, 200058]`), and its token ids in `prefill{chunk:05}.json`.
@@ -233,6 +236,8 @@ pub struct Inkling2LoopRank {
     own: OwnScratch,
     live: Vec<bool>,
     len: Vec<usize>,
+    /// The prefix cache's snapshot slots ([`Inkling2LoopRank::enable_snapshots`]); `None` without a cache.
+    snaps: Option<snapshot::SnapPool>,
     pending: Option<Pending>,
     /// The first error a call that cannot return one hit (`commit`, `end_slot`): reported by the next `flush`.
     error: Option<ModelError>,
@@ -356,6 +361,7 @@ impl Inkling2LoopRank {
         let mut rank = Self {
             live: vec![false; slots],
             len: vec![0; slots],
+            snaps: None,
             cfg,
             opts,
             sched,

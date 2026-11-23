@@ -1126,6 +1126,16 @@ impl VisitState {
         (self.kinds[v] == LayerKind::Global).then(|| &self.pages[self.slot_of[v]])
     }
 
+    /// The ring of sliding visit `v`, for the prefix cache's snapshot and restore copies.
+    pub fn ring_mut(&mut self, v: usize) -> Option<&mut Ring> {
+        (self.kinds[v] == LayerKind::Local).then(|| &mut self.rings[self.slot_of[v]])
+    }
+
+    /// The page pool of global visit `v`, for the prefix cache's copy of a partial page.
+    pub fn pages_mut(&mut self, v: usize) -> Option<&mut PagedKv> {
+        (self.kinds[v] == LayerKind::Global).then(|| &mut self.pages[self.slot_of[v]])
+    }
+
     /// Visit `v`'s KV as the kernels take it (`table` is the block table every global visit shares).
     pub fn kv<'a>(&'a self, v: usize, table: &'a BlockTable) -> Kv<'a> {
         match self.kinds[v] {

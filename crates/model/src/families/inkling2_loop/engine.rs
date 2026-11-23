@@ -7,8 +7,15 @@
 //! **Vision.** With images on (`o.vision`), the tower's weights and one image's encode buffers come out of the room the plan has
 //! after the weights, the features of the images in flight are held back, and the encoder is published once the engine exists.
 //!
-//! **What is not served.** The engine serves one rank, no drafts, no prefix cache: [`refuse_unsupported`] names each one asked for
-//! (a drafter, a prefix cache, a tensor-parallel group, a KV format other than int8) instead of ignoring the flag.
+//! **Prefix cache.** `--prefix-cache on|auto|<MiB>` keeps snapshots of prompts already prefilled (the rings, the conv state and a
+//! reference to the pages: `model/snapshot.rs`) and resumes a new request from the longest stored prefix, byte-identically to the
+//! uncached path. Its snapshot slots and its pages come out of what the KV pool leaves spare (`plan_memory_cached_windowed`, the
+//! window rule: the pages of one full window first), and the capacity line says what it took (`prefix_entries`, `prefix_pages`,
+//! `prefix_gib`, `prefix_reach_tokens`).
+//!
+//! **What is not served.** The engine serves one rank and no drafts, and keeps no cache for images: [`refuse_unsupported`] names each
+//! one asked for (a drafter, a pool-page cache, a prefix cache with images, a tensor-parallel group, a KV format other than int8)
+//! instead of ignoring the flag.
 
 use super::backend::{Inkling2LoopBackend, LoopRank};
 use super::config::Inkling2LoopConfig;
@@ -22,9 +29,9 @@ use crate::family::{BuildCtx, FamilyPlan};
 use crate::forward::Candidates;
 use crate::hostmem::{self, MemInfo};
 use crate::memory::{MemoryOptions, VisionOptions};
-use crate::plan::{choose_slots, plan_memory_cached_windowed, MemoryPlan};
+use crate::plan::{choose_slots, plan_memory_cached_windowed, CacheRequest, MemoryPlan};
 use crate::rows::RowBatch;
-use crate::serve::{gib, FeatureBudget, PrefixCacheOption, ServeOptions};
+use crate::serve::{gib, interactive_prefix_config_from_env, FeatureBudget, PrefixCacheOption, ServeOptions};
 use gb_engine::{boot, Engine, EngineConfig, NoDrafts, ServeEngine};
 use gb_sched::{CostModel, MemoryProfile, ModelMemory};
 use std::sync::Arc;
@@ -102,15 +109,43 @@ pub fn refuse_unsupported(o: &ServeOptions) -> Result<(), ModelError> {
             o.spec
         )));
     }
-    if !matches!(o.prefix_cache, PrefixCacheOption::Off | PrefixCacheOption::Mib(0)) || o.prefix_pool {
+    if o.prefix_pool {
         return Err(ModelError::Config(
-            "Inkling 2 Mini: the prefix cache is not built (the backend has no snapshot or restore); pass --prefix-cache off".into(),
+            "Inkling 2 Mini: --prefix-cache pool is not built (the cache keeps its snapshots in a region of its own); pass --prefix-cache on"
+                .into(),
+        ));
+    }
+    if o.vision.is_some() && matches!(o.prefix_cache, PrefixCacheOption::On | PrefixCacheOption::Mib(1..)) {
+        return Err(ModelError::Config(
+            "Inkling 2 Mini: the prefix cache is not built for images (a cut inside an image's rows is unproven); pass --no-vision or \
+             --prefix-cache off"
+                .into(),
         ));
     }
     if o.tp.as_ref().is_some_and(|t| t.is_group()) {
         return Err(ModelError::Config("Inkling 2 Mini runs on one rank: a tensor-parallel group is not supported".into()));
     }
     Ok(())
+}
+
+/// The cache the plan is asked for: what `--prefix-cache` says, except that `auto` (no flag) with images on is off, said at boot
+/// ([`refuse_unsupported`] refuses `on` and a size with images).
+pub fn cache_request(o: &ServeOptions) -> CacheRequest {
+    match o.prefix_cache {
+        PrefixCacheOption::Auto if o.vision.is_some() => CacheRequest::Off,
+        asked => asked.request(),
+    }
+}
+
+/// The key namespace of this pack's snapshots: the pack's identity (its fingerprint), the KV format, the page size and the window
+/// of the rings. A different pack or cache format is a different namespace, so entries are never shared across them.
+pub fn prefix_namespace(pack_fingerprint: &str) -> u64 {
+    let text = format!(
+        "rexl3-inkling2-loop-prefix-cache-v1|{pack_fingerprint}|kv=int8|page={}|ring={}|state=bf16-rings+bf16-conv",
+        memory::PAGE_TOKENS,
+        gb_cuda::inkling2_attn::RING_ROWS
+    );
+    text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
 /// The KV element type the process is configured for: int8 is the only one this family runs.
@@ -162,8 +197,8 @@ pub fn plan_with_free(
             slots,
             cap(slots),
             vr,
-            PrefixCacheOption::Off.request(),
-            0,
+            cache_request(o),
+            memory::snapshot_bytes(cfg, false),
             0,
             max_context as u64,
         )
@@ -185,7 +220,16 @@ pub fn plan_with_free(
             gib(o.floor_bytes)
         )));
     }
-    let model = ModelOptions { slots: choice.slots, kv_pages: p.kv_blocks, ..mo0 };
+    if o.prefix_cache == PrefixCacheOption::On && !p.cache.enabled() {
+        return Err(ModelError::Config(format!(
+            "inkling2_loop: --prefix-cache on, and the plan leaves {:.2} GiB beside the KV pool: not enough for a cache (a snapshot slot is \
+             {:.0} MiB); lower --max-model-len or --slots, lower the floor (REXL3_MEMORY_FLOOR_GIB) or start with --prefix-cache auto|off",
+            gib(p.spare_bytes),
+            memory::snapshot_bytes(cfg, false) as f64 / 1048576.0
+        )));
+    }
+    // the pool holds the cache's pages on top of the pages admission hands out
+    let model = ModelOptions { slots: choice.slots, kv_pages: p.kv_blocks + p.cache.page_blocks, ..mo0 };
     let vision_reserve = reserve(choice.slots).map_err(|e| ModelError::Config(e.to_string()))?;
     Ok(ServePlan {
         requested_slots: choice.requested,
@@ -214,7 +258,8 @@ pub fn capacity_line(sp: &ServePlan, o: &ServeOptions) -> String {
     format!(
         "rexl3 event=inkling2_loop_plan slots={} max_context={} kv_pages={} kv_tokens={} kv_gib={:.2} lanes_at_max_context={} \
          weights_gib={:.2} free_after_gib={:.2} floor_gib={:.2} reserve_gib={:.2} state_mib_per_slot={:.1} kv_bytes_per_token={} \
-         kv_dtype=int8 drafter=none prefix_cache=off spare_gib={:.2} tower_gib={:.2} vision_reserve_gib={:.2}",
+         kv_dtype=int8 drafter=none prefix_cache={} prefix_entries={} prefix_pages={} prefix_gib={:.2} prefix_reach_tokens={} \
+         spare_gib={:.2} tower_gib={:.2} vision_reserve_gib={:.2}",
         sp.model.slots,
         sp.model.max_context,
         p.kv_blocks,
@@ -227,6 +272,11 @@ pub fn capacity_line(sp: &ServePlan, o: &ServeOptions) -> String {
         gib(p.engine_reserve_bytes),
         p.state_bytes_per_slot as f64 / 1048576.0,
         sp.profile.kv_bytes_per_token(),
+        if p.cache.enabled() { "on" } else { "off" },
+        p.cache.snapshot_slots,
+        p.cache.page_blocks,
+        gib(p.cache.bytes()),
+        p.cache.reach_tokens(),
         gib(p.spare_bytes),
         gib(sp.tower_bytes),
         gib(sp.vision_reserve),
@@ -242,6 +292,21 @@ impl LoopRank for Inkling2LoopRank {
     }
     fn end_slot(&mut self, slot: usize) {
         Inkling2LoopRank::end_slot(self, slot)
+    }
+    fn enable_snapshots(&mut self, slots: usize) -> Result<u64, ModelError> {
+        Inkling2LoopRank::enable_snapshots(self, slots)
+    }
+    fn free_snapshots(&self) -> usize {
+        Inkling2LoopRank::free_snapshots(self)
+    }
+    fn take_snapshot(&mut self, slot: usize, len: usize) -> Result<Option<(u32, Vec<u32>)>, ModelError> {
+        Inkling2LoopRank::take_snapshot(self, slot, len)
+    }
+    fn restore_prefix(&mut self, slot: usize, snap: u32, pages: &[u32], len: usize) -> Result<(), ModelError> {
+        Inkling2LoopRank::restore_prefix(self, slot, snap, pages, len)
+    }
+    fn release_prefix(&mut self, snap: u32, pages: &[u32]) {
+        Inkling2LoopRank::release_prefix(self, snap, pages)
     }
     fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
         Inkling2LoopRank::prefill_chunk(self, b, want)
@@ -283,7 +348,29 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     boot::fact("kv_pages", sp.plan.kv_blocks.to_string());
     boot::fact("kv_tokens", sp.plan.kv_tokens.to_string());
     boot::fact("spec", "none".to_string());
-    boot::fact("prefix_cache", "off");
+    // the capacity line's cache is what the plan carved out; the boot facts and the log say it again, and why when it is off
+    let cache = sp.plan.cache;
+    if cache.enabled() {
+        eprintln!(
+            "rexl3 event=prefix_cache_plan entries={} pages={} gib={:.2} spare_gib={:.2} reach_tokens={} window={}",
+            cache.snapshot_slots,
+            cache.page_blocks,
+            gib(cache.bytes()),
+            gib(sp.plan.spare_bytes),
+            cache.reach_tokens(),
+            sp.model.max_context
+        );
+        boot::fact("prefix_cache", format!("{} entries, {:.2} GiB", cache.snapshot_slots, gib(cache.bytes())));
+        boot::fact("prefix_cache_reach_tokens", cache.reach_tokens().to_string());
+    } else {
+        let why = match (o.prefix_cache, o.vision.is_some()) {
+            (PrefixCacheOption::Auto, true) => "auto: off with images (the cache is not built for them; --no-vision to cache)",
+            _ if matches!(cache_request(o), CacheRequest::Off) => "off",
+            _ => "no spare memory for two entries after the KV pool (pass --prefix-cache-mib to carve one out of it)",
+        };
+        eprintln!("rexl3 event=prefix_cache_plan entries=0 reason=\"{why}\" spare_gib={:.2}", gib(sp.plan.spare_bytes));
+        boot::fact("prefix_cache", why);
+    }
     let dw = device::load(cfg, &fam.dir, &ck, &inv, &w).map_err(|e| {
         crate::serve::allocation_error("the weights", e, sp.weight_bytes, o.floor_bytes, MemInfo::read().as_ref())
     })?;
@@ -316,7 +403,10 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
         }
         None => None,
     };
-    let backend = Inkling2LoopBackend::new(rank, sp.model.prefill_rows, sp.model.slots, sp.model.window_rows)?;
+    let mut backend = Inkling2LoopBackend::new(rank, sp.model.prefill_rows, sp.model.slots, sp.model.window_rows)?;
+    if cache.enabled() {
+        backend = backend.with_prefix_cache(prefix_namespace(&crate::fingerprint::fingerprint(&ck)), cache)?;
+    }
     let admission = sp
         .plan
         .admission(ModelMemory::from_profile(&sp.profile, 0, 0), sp.model.slots, sp.model.max_context)
@@ -330,6 +420,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
         EngineConfig { max_rows: window, max_drafts: MAX_DRAFTS, cost, drafting: false },
         Box::new(|| Box::new(NoDrafts)),
     );
+    let engine = if cache.enabled() { engine.with_prefix_cache(interactive_prefix_config_from_env()?) } else { engine };
     boot::fact("spec_budget", "none");
     // the encoder is published only now that the engine exists: a request that carries an image cannot arrive before
     if let (Some((enc, v)), Some(slot)) = (tower, o.vision.as_ref()) {
@@ -497,18 +588,89 @@ mod tests {
         o.drafting = true;
         o.spec = gb_spec::SpecMode::Copy;
         assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("--spec copy asks for drafts"));
-        // images are served: the tower is not refused
+        // images are served: the tower is not refused, and the cache is served: it is not refused either
         let mut o = ok.clone();
         o.vision = Some(Default::default());
         assert!(refuse_unsupported(&o).is_ok());
         let mut o = ok.clone();
         o.prefix_cache = PrefixCacheOption::On;
-        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("prefix cache is not built"));
+        assert!(refuse_unsupported(&o).is_ok());
+        o.prefix_cache = PrefixCacheOption::Mib(2048);
+        assert!(refuse_unsupported(&o).is_ok());
+        // a cache with a drafter, a pool-page cache and a cache with images are not built
+        o.drafting = true;
+        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("asks for drafts"));
         let mut o = ok.clone();
+        o.prefix_cache = PrefixCacheOption::On;
         o.prefix_pool = true;
-        assert!(refuse_unsupported(&o).is_err());
+        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("--prefix-cache pool is not built"));
+        for asked in [PrefixCacheOption::On, PrefixCacheOption::Mib(2048)] {
+            let mut o = ok.clone();
+            o.prefix_cache = asked;
+            o.vision = Some(Default::default());
+            let e = refuse_unsupported(&o).unwrap_err().to_string();
+            assert!(e.contains("prefix cache is not built for images") && e.contains("--no-vision"), "{asked:?}: {e}");
+        }
+        // `auto` and a size of 0 are not asks for a cache: with images they boot (the plan then gives none)
+        for asked in [PrefixCacheOption::Auto, PrefixCacheOption::Off, PrefixCacheOption::Mib(0)] {
+            let mut o = ok.clone();
+            o.prefix_cache = asked;
+            o.vision = Some(Default::default());
+            assert!(refuse_unsupported(&o).is_ok(), "{asked:?}");
+            assert!(matches!(cache_request(&o), CacheRequest::Off));
+        }
         let mut o = ok;
         o.tp = Some(crate::serve::TpOptions::new(2, 0, "127.0.0.1:1"));
         assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("one rank"));
+    }
+
+    /// The window rule at the bootstrap profile (4 x 262,144): the pages of one full window (1,024) and a working set of one eighth a
+    /// slot (4 x 128), and `max(8, 4 x 4)` = 16 snapshot slots of 170,835,968 B. The KV pool is the plan without a cache.
+    #[test]
+    fn the_cache_is_carved_from_the_spare_memory_by_the_window_rule() {
+        let mut o = options(4, 262_144);
+        let off = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        assert!(!off.plan.cache.enabled() && off.model.kv_pages == 4100);
+        o.prefix_cache = PrefixCacheOption::On;
+        let sp = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        let c = sp.plan.cache;
+        assert_eq!((c.snapshot_slots, c.page_blocks, c.snapshot_bytes, c.page_bytes), (16, 1536, 170_835_968, 4_227_072));
+        assert_eq!(c.reach_tokens(), 393_216);
+        assert_eq!(c.bytes(), 1536 * 4_227_072 + 16 * 170_835_968);
+        // the pool holds the admitted pages and the cache's; admission and the KV plan are the same
+        assert_eq!((sp.plan.kv_blocks, sp.plan.kv_tokens), (off.plan.kv_blocks, off.plan.kv_tokens));
+        assert_eq!(sp.model.kv_pages, 4100 + 1536);
+        let line = capacity_line(&sp, &o);
+        assert!(
+            line.contains("prefix_cache=on prefix_entries=16 prefix_pages=1536 prefix_gib=8.59 prefix_reach_tokens=393216"),
+            "{line}"
+        );
+        assert!(capacity_line(&off, &options(4, 262_144)).contains("prefix_cache=off prefix_entries=0 prefix_pages=0 prefix_gib=0.00"));
+        // the plan never asks for more than it was given
+        assert!(sp.plan.planned_bytes(4) + o.floor_bytes + sp.weight_bytes <= 100 << 30);
+    }
+
+    /// A box with a sliver spare gives `--prefix-cache on` a refusal by name, `auto` no cache and the same KV pool.
+    #[test]
+    fn a_box_with_no_room_for_two_entries_refuses_on_and_gives_auto_none() {
+        let mut o = options(1, 262_144);
+        let roomy = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        let need = roomy.weight_bytes + roomy.plan.planned_bytes(1) + o.floor_bytes;
+        let tight = need + (300 << 20);
+        let seen = host(tight as f64 / (1u64 << 30) as f64);
+        o.prefix_cache = PrefixCacheOption::Auto;
+        let auto = plan_with_free(&cfg(), &shipped_bits(), &o, tight, Some(&seen)).unwrap();
+        assert!(!auto.plan.cache.enabled(), "{:?}", auto.plan.cache);
+        assert_eq!(auto.plan.kv_blocks, roomy.plan.kv_blocks);
+        o.prefix_cache = PrefixCacheOption::On;
+        let e = plan_with_free(&cfg(), &shipped_bits(), &o, tight, Some(&seen)).unwrap_err().to_string();
+        assert!(e.contains("--prefix-cache on") && e.contains("not enough for a cache") && e.contains("163 MiB"), "{e}");
+    }
+
+    #[test]
+    fn the_prefix_namespace_follows_the_pack() {
+        let a = prefix_namespace("sha256:aa");
+        assert_eq!(a, prefix_namespace("sha256:aa"));
+        assert_ne!(a, prefix_namespace("sha256:bb"));
     }
 }
