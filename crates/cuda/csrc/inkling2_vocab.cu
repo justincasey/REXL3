@@ -167,6 +167,157 @@ GB_EXPORT int gb_inkling2_vocab_topk_merge(const void* exch, int ranks, int rows
     return GB_CHECK_LAUNCH();
 }
 
+// ---- the split top-k: one shard, many blocks ---------------------------------------------------------------------------------------------
+// The same selection as local + merge on one rank (the same total order, so the same pairs, bit for bit), without the one-block scan that
+// takes 64 rounds over every column of a row: stage 1 gives each block of 2,048 columns its own sorted best k (64 rounds over what a block
+// holds, in registers), stage 2 takes a row's best k of those candidates (one block a row, the candidates in registers). The order is
+// total (a larger value first, the lower index among equals, NaN as -inf), so any exact selection returns the same list.
+namespace {
+
+constexpr int kSplitThreads = 256;
+constexpr int kSplitPer = 8;
+constexpr int kSplitCols = kSplitThreads * kSplitPer;
+constexpr int kMergeThreads = 1024;
+constexpr int kMergePer = 8;
+constexpr int kMergeMax = kMergeThreads * kMergePer;
+constexpr int kNone = 0x7fffffff;
+
+// The block's best (value, index) under the order, in every thread: shuffles inside a warp, one sync, then every warp reduces the
+// per-warp bests itself. `sv`/`si` are the round's buffers (two rounds alternate, so one sync a round is enough).
+template <int THREADS>
+__device__ __forceinline__ void block_best(float& bv, int& bi, float* sv, int* si) {
+    constexpr int WARPS = THREADS / 32;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    bv = lane < WARPS ? sv[lane] : __int_as_float(0xff800000);
+    bi = lane < WARPS ? si[lane] : kNone;
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+}
+
+// Grid (blocks of 2,048 columns, rows): the block's best k, sorted, as (value, index as f32) pairs at part[row][block][k][2]; -inf / -1 past
+// the block's candidates.
+__global__ void __launch_bounds__(kSplitThreads) split_local_kernel(const float* __restrict__ logits, int ld, int lim, int k,
+                                                                    float* __restrict__ part) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
+    __shared__ float sv[2][kSplitThreads / 32];
+    __shared__ int si[2][kSplitThreads / 32];
+    const int blk = blockIdx.x, row = blockIdx.y, nblk = gridDim.x;
+    const float ninf = __int_as_float(0xff800000);
+    const float* l = logits + (size_t)row * ld;
+    float ev[kSplitPer];
+    int ei[kSplitPer];
+#pragma unroll
+    for (int j = 0; j < kSplitPer; ++j) {
+        const int c = blk * kSplitCols + j * kSplitThreads + threadIdx.x;
+        ev[j] = c < lim ? clean(l[c]) : ninf;
+        ei[j] = c < lim ? c : kNone;
+    }
+    float pv = __int_as_float(0x7f800000);   // previous pick: +inf, index -1 (everything is after it)
+    int pi = -1;
+    float* outp = part + (((size_t)row * nblk + blk) * k) * 2;
+    for (int r = 0; r < k; ++r) {
+        float bv = ninf;
+        int bi = kNone;
+#pragma unroll
+        for (int j = 0; j < kSplitPer; ++j)
+            if (ei[j] != kNone && better(pv, pi, ev[j], ei[j]) && better(ev[j], ei[j], bv, bi)) {
+                bv = ev[j];
+                bi = ei[j];
+            }
+        block_best<kSplitThreads>(bv, bi, sv[r & 1], si[r & 1]);
+        pv = bv;
+        pi = bi;
+        if (threadIdx.x == 0) {
+            outp[2 * r] = pi == kNone ? ninf : pv;
+            outp[2 * r + 1] = pi == kNone ? -1.0f : (float)pi;
+        }
+    }
+}
+
+// Grid (rows): the row's best k of its `cand` candidates (the blocks' lists, in any order), sorted: vals [rows, k], idx [rows, k].
+__global__ void __launch_bounds__(kMergeThreads) split_merge_kernel(const float* __restrict__ part, int cand, int k, float* __restrict__ vals,
+                                                                    int* __restrict__ idx) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
+    __shared__ float sv[2][kMergeThreads / 32];
+    __shared__ int si[2][kMergeThreads / 32];
+    const int row = blockIdx.x;
+    const float ninf = __int_as_float(0xff800000);
+    const float* p = part + (size_t)row * cand * 2;
+    float ev[kMergePer];
+    int ei[kMergePer];
+#pragma unroll
+    for (int j = 0; j < kMergePer; ++j) {
+        const int i = j * kMergeThreads + threadIdx.x;
+        const bool in = i < cand;
+        const float f = in ? p[2 * i + 1] : -1.0f;
+        ev[j] = in ? clean(p[2 * i]) : ninf;
+        ei[j] = f < 0.f ? kNone : (int)f;
+    }
+    float pv = __int_as_float(0x7f800000);
+    int pi = -1;
+    for (int r = 0; r < k; ++r) {
+        float bv = ninf;
+        int bi = kNone;
+#pragma unroll
+        for (int j = 0; j < kMergePer; ++j)
+            if (ei[j] != kNone && better(pv, pi, ev[j], ei[j]) && better(ev[j], ei[j], bv, bi)) {
+                bv = ev[j];
+                bi = ei[j];
+            }
+        block_best<kMergeThreads>(bv, bi, sv[r & 1], si[r & 1]);
+        pv = bv;
+        pi = bi;
+        if (threadIdx.x == 0) {
+            vals[(size_t)row * k + r] = pi == kNone ? ninf : pv;
+            idx[(size_t)row * k + r] = pi == kNone ? -1 : pi;
+        }
+    }
+}
+
+}  // namespace
+
+// The global best k a row of logits [rows, ld] f32 (columns >= min(n, valid) ignored; global index = column) into vals [rows, k] f32 and idx
+// [rows, k] i32 (best first; -1 / -inf past the candidates): the bits of gb_inkling2_vocab_topk_local on one rank followed by
+// gb_inkling2_vocab_topk_merge. `part` holds rows * blocks * k pairs of f32, blocks = ceil(min(n, valid) / 2048) (at most 8192 / k).
+GB_EXPORT int gb_inkling2_vocab_topk_split(const void* logits, int ld, int n, int valid, int k, int rows, void* part, void* vals, void* idx,
+                                           void* stream) {
+    if (rows < 0 || n <= 0 || ld < n || valid <= 0 || k < 1 || k > kMaxK || !logits || !part || !vals || !idx) return (int)cudaErrorInvalidValue;
+    if (rows == 0) return 0;
+    const int lim = n < valid ? n : valid;
+    const int nblk = (lim + kSplitCols - 1) / kSplitCols;
+    if (nblk * k > kMergeMax || rows > 65535) return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), split_local_kernel, dim3((unsigned)nblk, (unsigned)rows), dim3(kSplitThreads), 0, st,
+                        static_cast<const float*>(logits), ld, lim, k, static_cast<float*>(part));
+    if (cudaGetLastError() != cudaSuccess) return (int)cudaErrorLaunchFailure;
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), split_merge_kernel, dim3((unsigned)rows), dim3(kMergeThreads), 0, st,
+                        static_cast<const float*>(part), nblk * k, k, static_cast<float*>(vals), static_cast<int*>(idx));
+    return GB_CHECK_LAUNCH();
+}
+
 // ---- the logit epilogue of an EXL3 unembed -------------------------------------------------------------------------------------------------
 // The Mini's unembed is a dense EXL3 linear that stores raw fp32 logits z (the numerics notes U6: z = fp32(h . U^T)); this finishes them in place:
 // cap * tanh(z / cap) where the global column col_base + c is below `valid`, -inf from there on (the padding columns). It is the

@@ -39,6 +39,18 @@ mod ffi {
             idx: *mut c_void,
             stream: *mut c_void,
         ) -> i32;
+        pub fn gb_inkling2_vocab_topk_split(
+            logits: *const c_void,
+            ld: i32,
+            n: i32,
+            valid: i32,
+            k: i32,
+            rows: i32,
+            part: *mut c_void,
+            vals: *mut c_void,
+            idx: *mut c_void,
+            stream: *mut c_void,
+        ) -> i32;
         pub fn gb_inkling2_logit_epilogue(
             logits: *mut c_void,
             ld: i32,
@@ -231,5 +243,62 @@ pub fn topk_merge(
     }
     unsafe {
         check(ffi::gb_inkling2_vocab_topk_merge(exch.ptr(), ranks as i32, rows as i32, k as i32, vals.ptr(), ids.ptr(), st.raw()))
+    }
+}
+
+/// Columns of one block of the split top-k's first stage.
+pub const SPLIT_COLUMNS: usize = 2048;
+
+/// Candidates a row's second stage holds at most (blocks x `k`).
+pub const SPLIT_MAX_CANDIDATES: usize = 8192;
+
+/// Bytes of the `part` buffer [`topk_split`] needs for `rows` rows of `n` columns and the best `k`: `rows * blocks * k` (value, index) pairs
+/// of f32, `blocks = ceil(min(n, VOCAB_VALID) / SPLIT_COLUMNS)`.
+pub fn split_part_bytes(rows: usize, n: usize, k: usize) -> usize {
+    rows * n.min(VOCAB_VALID).div_ceil(SPLIT_COLUMNS) * k * 8
+}
+
+/// The global best `k` a row of one shard (`logits` `[rows, ld]` f32, `n` columns from global column 0) in two stages over many blocks:
+/// the bits of [`topk_local`] on one rank followed by [`topk_merge`] (the order is total, so the selection is unique), in tens of
+/// microseconds instead of the single-block scan's milliseconds. `part` serves [`split_part_bytes`].
+pub fn topk_split(
+    logits: &DevBuf,
+    ld: usize,
+    n: usize,
+    k: usize,
+    rows: usize,
+    part: &mut DevBuf,
+    vals: &mut DevBuf,
+    ids: &mut DevBuf,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if k == 0
+        || k > MAX_K
+        || rows > 65_535
+        || ld < n
+        || n.min(VOCAB_VALID).div_ceil(SPLIT_COLUMNS) * k > SPLIT_MAX_CANDIDATES
+        || logits.bytes() < ((rows - 1) * ld + n) * 4
+        || part.bytes() < split_part_bytes(rows, n, k)
+        || vals.bytes() < rows * k * 4
+        || ids.bytes() < rows * k * 4
+    {
+        return Err(INVALID);
+    }
+    unsafe {
+        check(ffi::gb_inkling2_vocab_topk_split(
+            logits.ptr(),
+            ld as i32,
+            n as i32,
+            VOCAB_VALID as i32,
+            k as i32,
+            rows as i32,
+            part.ptr(),
+            vals.ptr(),
+            ids.ptr(),
+            st.raw(),
+        ))
     }
 }

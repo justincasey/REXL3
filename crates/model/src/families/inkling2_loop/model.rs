@@ -47,7 +47,7 @@ use gb_cuda::inkling2::linear::{exl3_project, exl3_workspace_bytes, linear, Exl3
 use gb_cuda::inkling2::loop_ctl::Scratch as CtlScratch;
 use gb_cuda::inkling2::mix::{mix, mix_raw};
 use gb_cuda::inkling2::moe::SoftcapAct;
-use gb_cuda::inkling2::vocab::{self, Shard};
+use gb_cuda::inkling2::vocab;
 use gb_cuda::inkling2_attn::{self as attn, LayerKind, LayerWeights, Mat, Proj, Rows, Scratch, Shape, VisitState};
 use gb_cuda::moe::MoeScratch;
 use gb_cuda::moe_owned::OwnScratch;
@@ -171,7 +171,8 @@ struct Bufs {
     wts: DevBuf,
     h_rows: DevBuf,
     logits: DevBuf,
-    exch: DevBuf,
+    /// The split top-k's stage-1 candidates.
+    tpart: DevBuf,
     tvals: DevBuf,
     tids: DevBuf,
     /// The dense EXL3 projections' workspace.
@@ -349,7 +350,7 @@ impl Inkling2LoopRank {
             wts: alloc(r * d.topk as u64 * 4, &mut total)?,
             h_rows: alloc(wr * hb * 2, &mut total)?,
             logits: alloc(wr * vocab_cols as u64 * 4, &mut total)?,
-            exch: alloc(vocab::exch_bytes(1, opts.window_rows, MAX_CANDIDATES) as u64, &mut total)?,
+            tpart: alloc(vocab::split_part_bytes(opts.window_rows, vocab::EXL3_COLUMNS, MAX_CANDIDATES) as u64, &mut total)?,
             tvals: alloc(wr * MAX_CANDIDATES as u64 * 4, &mut total)?,
             tids: alloc(wr * MAX_CANDIDATES as u64 * 4, &mut total)?,
             ws: alloc(ws_bytes as u64, &mut total)?,
@@ -922,9 +923,7 @@ impl Inkling2LoopRank {
         let (st, b) = (&self.st, &mut self.b);
         let x = if from_xq { &b.xq } else { &b.h_rows };
         vocab::unembed_exl3(&self.w.unembed, x, &mut b.logits, m, &mut b.ws, st)?;
-        let shard = Shard { base: 0, n: vocab::EXL3_COLUMNS };
-        vocab::topk_local(&b.logits, shard.n, shard, count, 0, 1, m, true, &mut b.exch, st)?;
-        vocab::topk_merge(&b.exch, 1, m, count, &mut b.tvals, &mut b.tids, st)?;
+        vocab::topk_split(&b.logits, vocab::EXL3_COLUMNS, vocab::EXL3_COLUMNS, count, m, &mut b.tpart, &mut b.tvals, &mut b.tids, st)?;
         Ok(())
     }
 

@@ -211,3 +211,52 @@ fn capture_refusal_runs_eager_and_counts() {
     assert_eq!((st.captures, st.replays, st.capture_failures), (1, 1, 1));
     rank.end_slot(0);
 }
+
+/// `LOOP_PROFILE_STEPS=<n>`: the wall time of `n` one-row decode steps (a window of 1 row, committed) at a context of `LOOP_PROFILE_CTX`
+/// positions (default 3,800; the rank holds 4,096 positions), in the modes of `LOOP_PROFILE_MODE` (`graph`, `eager` or `both`, default both): the median and the
+/// mean, microseconds, after 5 discarded steps. Unset: not run. It is the quick A/B of a decode change and the target of `nsys profile`.
+#[test]
+fn decode_step_timing() {
+    let Some(steps) = std::env::var("LOOP_PROFILE_STEPS").ok().and_then(|v| v.parse::<usize>().ok()) else { return };
+    let Some((mut rank, tokens)) = rank_and_tokens() else { return };
+    let ctx: usize = std::env::var("LOOP_PROFILE_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(3800);
+    assert!(ctx + 2 * (steps + 5) + 12 <= 4096, "the rank here holds 4,096 positions");
+    let ids: Vec<u32> = (0..ctx + 2 * (steps + 5) + 12).map(|i| tokens[i % tokens.len()]).collect();
+    rank.begin_slot(0).unwrap();
+    let mut at = 0;
+    while at < ctx {
+        let n = 1500.min(ctx - at);
+        rank.prefill_chunk(&RowBatch::from_requests(&[req(0, &ids[at..at + n], at)]), None).unwrap();
+        at += n;
+    }
+    rank.flush().unwrap();
+    let mode = std::env::var("LOOP_PROFILE_MODE").unwrap_or_else(|_| "both".into());
+    let mut pos = ctx;
+    for (name, on) in [("graph", true), ("eager", false)] {
+        if mode != "both" && mode != name {
+            continue;
+        }
+        rank.set_graphs(on);
+        let mut us = Vec::with_capacity(steps);
+        for i in 0..steps + 5 {
+            let b = RowBatch::from_requests(&[req(0, &ids[pos..pos + 1], pos)]);
+            let t = std::time::Instant::now();
+            rank.window_candidates(&b, COUNT).unwrap();
+            let d = t.elapsed().as_secs_f64() * 1e6;
+            rank.commit(0, 1);
+            pos += 1;
+            if i >= 5 {
+                us.push(d);
+            }
+        }
+        us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "LOOP_GRAPH_step_us mode {name} ctx {ctx} steps {steps} median {:.0} mean {:.0} min {:.0}",
+            us[us.len() / 2],
+            us.iter().sum::<f64>() / us.len() as f64,
+            us[0]
+        );
+    }
+    rank.flush().unwrap();
+    rank.end_slot(0);
+}

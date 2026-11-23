@@ -23,7 +23,9 @@ use gb_cuda::inkling2::loop_ctl::{Controller, Scratch, RANK, STREAMS};
 use gb_cuda::inkling2::mix::{mix, mix_raw, prescale_query};
 use gb_cuda::inkling2::reference as rf;
 use gb_cuda::inkling2::router::Router;
-use gb_cuda::inkling2::vocab::{exch_bytes, logit_epilogue, topk_local, topk_merge, unembed, unembed_exl3, Shard, EXL3_COLUMNS};
+use gb_cuda::inkling2::vocab::{
+    exch_bytes, logit_epilogue, split_part_bytes, topk_local, topk_merge, topk_split, unembed, unembed_exl3, Shard, EXL3_COLUMNS,
+};
 use gb_cuda::inkling2::{mini, EXPERTS, HIDDEN, ROUTE_SCALE, TOPK, VOCAB_VALID};
 use gb_cuda::moe::EventTimer;
 use gb_cuda::num::{bf16_to_f32, f32_to_bf16};
@@ -741,6 +743,54 @@ fn unembed_softcap_masks_the_padding_and_the_sharded_topk_is_the_global_one() {
             for j in 0..k {
                 assert_eq!(ids[t * k + j] as usize, base0 + want[j].1, "k={k} row {t} rank {j}");
                 assert_eq!(vals[t * k + j] as f64, want[j].0);
+            }
+        }
+    }
+}
+
+/// The split top-k (many blocks, two stages) returns the single-block scan's pairs bit for bit: tie-heavy values (64 levels, 100 columns at
+/// the maximum spread over every block), NaN, -inf, both zeros, padding columns past the vocabulary holding the largest values (ignored), rows
+/// of 1 to 8, k of 1 to 64, and a shard of fewer columns than k (the -1 / -inf tail).
+#[test]
+fn split_topk_equals_the_local_scan_and_merge() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut r = Rng(77);
+    for (n, valid_cols) in [(EXL3_COLUMNS, true), (5000usize, false), (10usize, false)] {
+        for rows in [1usize, 3, 8] {
+            let mut host = vec![0f32; rows * n];
+            for t in 0..rows {
+                for c in 0..n {
+                    let q = (r.next_u64() % 64) as f32 / 8.0 - 4.0;
+                    host[t * n + c] = match r.next_u64() % 97 {
+                        0 => f32::NAN,
+                        1 => f32::NEG_INFINITY,
+                        2 => 0.0,
+                        3 => -0.0,
+                        _ => q,
+                    };
+                }
+                for j in 0..100 {
+                    let c = (j * 2011 + t * 37) % n.min(200_058);
+                    host[t * n + c] = 9.0;
+                }
+                if valid_cols {
+                    for c in 200_058..n {
+                        host[t * n + c] = 100.0;
+                    }
+                }
+            }
+            let lg = up(&host);
+            for k in [1usize, 2, 7, 33, 64] {
+                let (want_v, want_i) = vocab_topk(&[(lg.subview(0, lg.bytes()), Shard { base: 0, n })], rows, k, &st);
+                let mut part = DevBuf::zeroed(split_part_bytes(rows, n, k)).unwrap();
+                let mut vals = DevBuf::zeroed(rows * k * 4).unwrap();
+                let mut ids = DevBuf::zeroed(rows * k * 4).unwrap();
+                topk_split(&lg, n, n, k, rows, &mut part, &mut vals, &mut ids, &st).unwrap();
+                let gv: Vec<f32> = dl_raw(&vals, rows * k, &st);
+                let gi: Vec<i32> = dl_raw(&ids, rows * k, &st);
+                assert_eq!(gi, want_i, "n {n} rows {rows} k {k}: ids");
+                assert_eq!(gv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want_v.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "n {n} rows {rows} k {k}: values");
             }
         }
     }
