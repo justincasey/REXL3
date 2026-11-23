@@ -47,9 +47,8 @@ use std::sync::OnceLock;
 /// The tower's component name.
 pub const VISION_TOWER: &str = "vision_inkling2_loop";
 
-/// Everything an Inkling 2 Mini engine runs on. The Small's kernels carry the Small's dimensions as compile-time constants, one EXL3
-/// width for the experts and BF16 dense weights (`dims::device_constant_gaps` lists them): the Mini's own kernels are listed in
-/// `family::BUILT_COMPONENTS` with their records; the short convolution and the forward are not yet.
+/// Everything an Inkling 2 Mini engine runs on: the Mini's own kernels and its forward, each listed in `family::BUILT_COMPONENTS` with
+/// its record (the Small's kernels carry the Small's dimensions as compile-time constants, so none is shared).
 pub const REQUIRED: &[&str] = &[
     "inkling2_loop_moe_mixed_k",
     "inkling2_loop_exl3_linear",

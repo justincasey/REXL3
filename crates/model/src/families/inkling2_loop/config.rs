@@ -222,6 +222,17 @@ impl VisionConfig {
     }
 }
 
+/// The Mini's hidden width, expert count and expert width: the MoE and mix kernels are built for these (the `kernels-moe` and `kernels-dense`
+/// records).
+pub const MINI_HIDDEN: usize = 2304;
+pub const MINI_EXPERTS: usize = 128;
+pub const MINI_MOE_INTERMEDIATE: usize = 1152;
+/// The clips `inkling2_attn.cu` hard-codes (`QK_CLIP = sqrt(512)`, `REL_CLIP = 8`), as the f32 the kernels consume.
+pub const QK_L2_CLIP: f32 = 22.627416997969522;
+pub const REL_L2_CLIP: f32 = 8.0;
+/// `<|content_model_end_sampling|>`, the pack's `eos_token_id` (the port spec section 7).
+pub const END_SAMPLING_ID: u32 = 200_006;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inkling2LoopConfig {
     pub eos_token_id: u32,
@@ -353,6 +364,54 @@ impl<'a> Section<'a> {
 }
 
 impl Inkling2LoopConfig {
+    /// The config against what the kernels are built for, refused by name with both values: the target's geometry (24 query heads over
+    /// 8 KV heads of 128, 16 relative-bias dims over 1,024, hidden 2,304, 128 experts of 1,152 taking 8, the 201,024-row padded vocabulary)
+    /// and the scalar constants the kernels hard-code (the log scaling `n_floor` and `alpha`, the q/k and relative L2 clips, the expert
+    /// activation caps, the final logit softcap, the unpadded vocabulary, and the id of the end-of-sampling token). `parse` reads every
+    /// one of these keys and validates its shape; this is where a value the arithmetic cannot take is refused, before any weight is read.
+    pub fn check_kernel_constants(&self) -> Result<(), String> {
+        use gb_cuda::inkling2 as k;
+        use gb_cuda::inkling2_attn as a;
+        fn int(name: &str, got: usize, built: usize) -> Result<(), String> {
+            if got != built {
+                return Err(format!("`{name}` is {got}: the Inkling 2 Mini kernels are built for {built}"));
+            }
+            Ok(())
+        }
+        fn float(name: &str, got: f32, built: f32) -> Result<(), String> {
+            if got != built {
+                return Err(format!("`{name}` is {got}: the Inkling 2 Mini kernels are built for {built}"));
+            }
+            Ok(())
+        }
+        int("num_attention_heads", self.heads, a::Shape::MINI.nq)?;
+        int("num_key_value_heads", self.kv_heads, a::Shape::MINI.nkv)?;
+        int("head_dim", self.head_dim, a::HEAD_DIM)?;
+        int("d_rel", self.d_rel, a::D_REL)?;
+        int("rel_extent", self.rel_extent, a::REL_EXTENT)?;
+        int("hidden_size", self.hidden, MINI_HIDDEN)?;
+        int("n_routed_experts", self.experts, MINI_EXPERTS)?;
+        int("num_experts_per_tok", self.experts_per_tok, k::TOPK)?;
+        int("moe_intermediate_size", self.moe_intermediate, MINI_MOE_INTERMEDIATE)?;
+        int("vocab_size", self.vocab, k::VOCAB_PADDED)?;
+        int("unpadded_vocab_size", self.unpadded_vocab, k::VOCAB_VALID)?;
+        float("log_scaling_n_floor", self.log_scaling_n_floor, a::Shape::MINI.log_floor as f32)?;
+        float("log_scaling_alpha", self.log_scaling_alpha, a::Shape::MINI.log_alpha as f32)?;
+        float("qk_l2_clip_threshold", self.qk_l2_clip, QK_L2_CLIP)?;
+        float("rel_l2_clip_threshold", self.rel_l2_clip, REL_L2_CLIP)?;
+        float("final_logit_softcapping", self.final_logit_softcap, k::LOGIT_CAP)?;
+        float("mlp_gate_softcap", self.mlp_gate_softcap, k::GATE_CAP)?;
+        float("mlp_up_softcap", self.mlp_up_softcap, k::UP_CAP)?;
+        float("route_scale", self.route_scale, k::ROUTE_SCALE)?;
+        if self.eos_token_id != END_SAMPLING_ID {
+            return Err(format!(
+                "`eos_token_id` is {}: the chat format stops on <|content_model_end_sampling|> ({END_SAMPLING_ID})",
+                self.eos_token_id
+            ));
+        }
+        Ok(())
+    }
+
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -848,5 +907,42 @@ pub(crate) mod tests {
         assert_eq!(keys, KNOWN_LOOP_KEYS.iter().copied().collect());
         let top: BTreeSet<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(top, KNOWN_TOP_KEYS.iter().copied().collect());
+    }
+
+    /// The shipped config is what the kernels are built for, and each value the kernels hard-code, changed alone, is refused by name with both
+    /// numbers (a pack with 32 query heads parses, and stops here).
+    #[test]
+    fn check_kernel_constants_accepts_the_shipped_config_and_refuses_each_value_changed_alone() {
+        let c = cfg();
+        c.check_kernel_constants().unwrap();
+        type Edit = fn(&mut Inkling2LoopConfig);
+        let cases: [(&str, Edit, &str); 20] = [
+            ("num_attention_heads", |c| c.heads = 32, "`num_attention_heads` is 32: the Inkling 2 Mini kernels are built for 24"),
+            ("num_key_value_heads", |c| c.kv_heads = 4, "`num_key_value_heads` is 4: the Inkling 2 Mini kernels are built for 8"),
+            ("head_dim", |c| c.head_dim = 64, "`head_dim` is 64: the Inkling 2 Mini kernels are built for 128"),
+            ("d_rel", |c| c.d_rel = 8, "`d_rel` is 8: the Inkling 2 Mini kernels are built for 16"),
+            ("rel_extent", |c| c.rel_extent = 512, "`rel_extent` is 512: the Inkling 2 Mini kernels are built for 1024"),
+            ("hidden_size", |c| c.hidden = 4608, "`hidden_size` is 4608: the Inkling 2 Mini kernels are built for 2304"),
+            ("n_routed_experts", |c| c.experts = 384, "`n_routed_experts` is 384: the Inkling 2 Mini kernels are built for 128"),
+            ("num_experts_per_tok", |c| c.experts_per_tok = 4, "`num_experts_per_tok` is 4: the Inkling 2 Mini kernels are built for 8"),
+            ("moe_intermediate_size", |c| c.moe_intermediate = 2304, "`moe_intermediate_size` is 2304"),
+            ("vocab_size", |c| c.vocab = 201_088, "`vocab_size` is 201088: the Inkling 2 Mini kernels are built for 201024"),
+            ("unpadded_vocab_size", |c| c.unpadded_vocab = 200_000, "`unpadded_vocab_size` is 200000: the Inkling 2 Mini kernels are built for 200058"),
+            ("log_scaling_n_floor", |c| c.log_scaling_n_floor = 128_000.0, "`log_scaling_n_floor` is 128000: the Inkling 2 Mini kernels are built for 8192"),
+            ("log_scaling_alpha", |c| c.log_scaling_alpha = 0.2, "`log_scaling_alpha` is 0.2: the Inkling 2 Mini kernels are built for 0.1"),
+            ("qk_l2_clip_threshold", |c| c.qk_l2_clip = 20.0, "`qk_l2_clip_threshold` is 20"),
+            ("rel_l2_clip_threshold", |c| c.rel_l2_clip = 4.0, "`rel_l2_clip_threshold` is 4"),
+            ("final_logit_softcapping", |c| c.final_logit_softcap = 50.0, "`final_logit_softcapping` is 50: the Inkling 2 Mini kernels are built for 30"),
+            ("mlp_gate_softcap", |c| c.mlp_gate_softcap = 5.0, "`mlp_gate_softcap` is 5: the Inkling 2 Mini kernels are built for 4"),
+            ("mlp_up_softcap", |c| c.mlp_up_softcap = 30.0, "`mlp_up_softcap` is 30: the Inkling 2 Mini kernels are built for 25"),
+            ("route_scale", |c| c.route_scale = 4.0, "`route_scale` is 4: the Inkling 2 Mini kernels are built for 8"),
+            ("eos_token_id", |c| c.eos_token_id = 199_999, "`eos_token_id` is 199999: the chat format stops on <|content_model_end_sampling|> (200006)"),
+        ];
+        for (key, edit, want) in cases {
+            let mut bad = c.clone();
+            edit(&mut bad);
+            let e = bad.check_kernel_constants().unwrap_err();
+            assert!(e.contains(want), "{key}: {e}");
+        }
     }
 }

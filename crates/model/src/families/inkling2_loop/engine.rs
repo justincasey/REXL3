@@ -53,12 +53,30 @@ pub const ENV_SPEC_TOKENS: &str = "REXL3_INKLING2_LOOP_SPEC_TOKENS";
 
 /// The drafts a stream may offer a round: the block's 7, or what [`ENV_SPEC_TOKENS`] says.
 fn spec_tokens() -> Result<usize, ModelError> {
-    match std::env::var(ENV_SPEC_TOKENS) {
-        Ok(v) if !v.is_empty() => match v.parse::<usize>() {
+    spec_tokens_from(&|n| std::env::var(n).ok())
+}
+
+fn spec_tokens_from(var: &dyn Fn(&str) -> Option<String>) -> Result<usize, ModelError> {
+    match var(ENV_SPEC_TOKENS) {
+        Some(v) if !v.is_empty() => match v.parse::<usize>() {
             Ok(n) if (1..=MAX_DRAFTS).contains(&n) => Ok(n),
             _ => Err(ModelError::Config(format!("{ENV_SPEC_TOKENS}={v:?}: a number of drafts from 1 to {MAX_DRAFTS}"))),
         },
         _ => Ok(MAX_DRAFTS),
+    }
+}
+
+/// Whether the learnt class priors are on ([`ENV_SPEC_LEARN`]): on by default, `1|on|true|yes` and `0|off|false|no` as written, anything
+/// else refused by name (garbage used to read as "on").
+fn spec_learn() -> Result<bool, ModelError> {
+    spec_learn_from(&|n| std::env::var(n).ok())
+}
+
+fn spec_learn_from(var: &dyn Fn(&str) -> Option<String>) -> Result<bool, ModelError> {
+    match var(ENV_SPEC_LEARN).as_deref() {
+        None | Some("") | Some("1" | "on" | "true" | "yes") => Ok(true),
+        Some("0" | "off" | "false" | "no") => Ok(false),
+        Some(v) => Err(ModelError::Config(format!("{ENV_SPEC_LEARN}={v:?}: 1, on, true, yes or 0, off, false, no"))),
     }
 }
 
@@ -76,9 +94,13 @@ pub const ENV_SPEC_POLICY: &str = "REXL3_INKLING2_LOOP_SPEC_POLICY";
 
 /// The budget policy the environment names (`None`: fixed; the default is `plan`).
 fn spec_policy() -> Result<Option<BudgetPolicy>, ModelError> {
-    match std::env::var(ENV_SPEC_POLICY) {
-        Ok(v) if v == "fixed" => Ok(None),
-        Ok(v) if !v.is_empty() => BudgetPolicy::parse(&v)
+    spec_policy_from(&|n| std::env::var(n).ok())
+}
+
+fn spec_policy_from(var: &dyn Fn(&str) -> Option<String>) -> Result<Option<BudgetPolicy>, ModelError> {
+    match var(ENV_SPEC_POLICY) {
+        Some(v) if v == "fixed" => Ok(None),
+        Some(v) if !v.is_empty() => BudgetPolicy::parse(&v)
             .map(Some)
             .ok_or_else(|| ModelError::Config(format!("{ENV_SPEC_POLICY}={v:?}: fixed, curve, plan, margin or scored"))),
         _ => Ok(Some(BudgetPolicy::Plan)),
@@ -204,8 +226,36 @@ pub fn refuse_images_without_tower(o: &ServeOptions, inv: &inventory::PackInvent
     Ok(())
 }
 
+/// The pack's config against what the kernels are built for, and the drafter's and the tower's geometry when they are used: refused by name
+/// before any weight is read.
+pub fn refuse_pack(cfg: &Inkling2LoopConfig, o: &ServeOptions) -> Result<(), ModelError> {
+    cfg.check_kernel_constants().map_err(ModelError::Config)?;
+    if dspark_wanted(o) {
+        super::draft::DraftGeometry::from_config(cfg).map_err(ModelError::Config)?;
+    }
+    if o.vision.is_some() {
+        vision::check_config(cfg)?;
+    }
+    Ok(())
+}
+
 /// What this engine does not serve, refused by name: a flag that is silently ignored would let an operator believe it runs.
 pub fn refuse_unsupported(o: &ServeOptions) -> Result<(), ModelError> {
+    refuse_unsupported_with(o, &|n| std::env::var(n).ok())
+}
+
+/// [`refuse_unsupported`] over any source of environment variables (the knobs the boot reads are all checked here, before a byte of the
+/// 14 GiB is loaded).
+pub fn refuse_unsupported_with(o: &ServeOptions, var: &dyn Fn(&str) -> Option<String>) -> Result<(), ModelError> {
+    spec_tokens_from(var)?;
+    spec_policy_from(var)?;
+    spec_learn_from(var)?;
+    crate::serve::interactive_prefix_config_from(var)?;
+    if o.draft_dir.is_some() {
+        return Err(ModelError::Config(
+            "Inkling 2 Mini: --draft DIR is not used: the drafter is the pack's own mtp.safetensors; drop the flag".into(),
+        ));
+    }
     if o.drafting && o.spec == SpecMode::Mtp {
         return Err(ModelError::Config("Inkling 2 Mini: --spec mtp: this pack has a block drafter, not an MTP head; pass --spec dspark".into()));
     }
@@ -475,10 +525,8 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     refuse_images_without_tower(o, &inv)?;
     let w = bind::bind(cfg, &inv).map_err(|e| ModelError::Config(e.to_string()))?;
     let bits = w.census().pack_bits().map_err(ModelError::Config)?;
-    if dspark_wanted(o) {
-        // the pack's drafter against the kernels' geometry, before any weight is read
-        super::draft::DraftGeometry::from_config(cfg).map_err(ModelError::Config)?;
-    }
+    // the config against the kernels (target, drafter, tower), before any weight is read
+    refuse_pack(cfg, o)?;
     let sp = plan_rank(cfg, &bits, o)?;
     super::bootmem::stage("planned");
     if sp.model.slots < sp.requested_slots {
@@ -517,6 +565,14 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
         crate::serve::allocation_error("the weights", e, sp.weight_bytes, o.floor_bytes, MemInfo::read().as_ref())
     })?;
     let target_planned = sp.weight_bytes - if sp.drafter { drafter_weight_bytes(cfg, &bits) } else { 0 };
+    // the KV pool was sized from the plan: a loader that holds more than the plan priced (and its arena's slack) has taken the pool's room
+    if dw.bytes > target_planned + sp.weight_padding_bytes {
+        return Err(ModelError::Config(format!(
+            "inkling2_loop: the loader holds {} bytes of weights, the plan priced {} (+ {} of arena slack): the KV pool was sized from the plan; \
+             fix engine::loaded_weight_bytes or device::load",
+            dw.bytes, target_planned, sp.weight_padding_bytes
+        )));
+    }
     if dw.bytes != target_planned {
         eprintln!(
             "rexl3 level=warn event=inkling2_loop_weights_differ planned={} loaded={} delta={} \
@@ -595,7 +651,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     let engine = if cache.enabled() { engine.with_prefix_cache(interactive_prefix_config_from_env()?) } else { engine };
     super::bootmem::stage("engine_ready");
     let policy = spec_policy()?;
-    let learn = !matches!(std::env::var(ENV_SPEC_LEARN).as_deref(), Ok("0" | "off" | "false" | "no"));
+    let learn = spec_learn()?;
     let engine = match policy {
         Some(p) if drafting => engine.with_budget(p, round_cost(sp.drafter)).with_learning(learn),
         _ => engine,
@@ -786,9 +842,9 @@ mod tests {
     fn the_plan_predicts_memavailable_at_ready_at_three_measured_profiles() {
         const MEASURED: [(&str, usize, usize, u64, u64, u64); 3] = [
             // (profile, slots, window, MemAvailable at boot_start MiB, measured at ready MiB, the plan's prediction MiB)
-            ("bootstrap", 4, 262_144, 118_812, 84_577, 84_996),
-            ("long", 2, 1_048_576, 118_925, 67_549, 67_654),
-            ("max", 4, 1_048_576, 119_330, 33_545, 34_290),
+            ("bootstrap", 4, 262_144, 118_812, 84_577, 84_993),
+            ("long", 2, 1_048_576, 118_925, 67_549, 67_651),
+            ("max", 4, 1_048_576, 119_330, 33_545, 34_287),
         ];
         for (name, slots, win, avail, ready, pinned) in MEASURED {
             let mut o = options(slots, win);
@@ -886,6 +942,80 @@ mod tests {
             assert_eq!(none - left, sp.plan.cache.bytes(), "{slots}x{win}");
             assert!(left >= o.floor_bytes + memory::ACTIVATION_RESERVE);
         }
+    }
+
+    /// A table of environment variables standing in for the process's.
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |n| pairs.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string())
+    }
+
+    /// The boot's environment knobs are checked in `refuse_unsupported`, before the weights are read: a typo is a named refusal, the
+    /// defaults and the written-out values are not, and `SPEC_LEARN` no longer reads garbage as "on".
+    #[test]
+    fn the_spec_environment_knobs_are_validated_strictly_before_the_load() {
+        let o = options(1, 4096);
+        assert!(refuse_unsupported_with(&o, &env(&[])).is_ok());
+        assert_eq!(spec_tokens_from(&env(&[])).unwrap(), MAX_DRAFTS);
+        for (v, want) in [("1", 1), ("3", 3), ("7", 7)] {
+            assert_eq!(spec_tokens_from(&env(&[(ENV_SPEC_TOKENS, v)])).unwrap(), want);
+        }
+        for bad in ["0", "8", "abc", "-1", "3.5"] {
+            let e = refuse_unsupported_with(&o, &env(&[(ENV_SPEC_TOKENS, bad)])).unwrap_err().to_string();
+            assert!(e.contains(ENV_SPEC_TOKENS) && e.contains("from 1 to 7"), "{bad}: {e}");
+        }
+        assert!(matches!(spec_policy_from(&env(&[])).unwrap(), Some(BudgetPolicy::Plan)));
+        assert!(spec_policy_from(&env(&[(ENV_SPEC_POLICY, "fixed")])).unwrap().is_none());
+        assert!(matches!(spec_policy_from(&env(&[(ENV_SPEC_POLICY, "curve")])).unwrap(), Some(BudgetPolicy::Curve)));
+        let e = refuse_unsupported_with(&o, &env(&[(ENV_SPEC_POLICY, "plna")])).unwrap_err().to_string();
+        assert!(e.contains(ENV_SPEC_POLICY) && e.contains("fixed, curve, plan, margin or scored"), "{e}");
+        for on in ["", "1", "on", "true", "yes"] {
+            assert!(spec_learn_from(&env(&[(ENV_SPEC_LEARN, on)])).unwrap(), "{on:?}");
+        }
+        for off in ["0", "off", "false", "no"] {
+            assert!(!spec_learn_from(&env(&[(ENV_SPEC_LEARN, off)])).unwrap(), "{off:?}");
+        }
+        let e = refuse_unsupported_with(&o, &env(&[(ENV_SPEC_LEARN, "maybe")])).unwrap_err().to_string();
+        assert!(e.contains(ENV_SPEC_LEARN) && e.contains("\"maybe\""), "{e}");
+        // the prefix cache's own knobs are the same kind of refusal
+        let e = refuse_unsupported_with(&o, &env(&[("REXL3_PREFIX_MIN_CUT", "many")])).unwrap_err().to_string();
+        assert!(e.contains("REXL3_PREFIX_MIN_CUT"), "{e}");
+    }
+
+    /// `--draft DIR` is refused by name: the drafter is the pack's own file.
+    #[test]
+    fn a_draft_directory_is_refused_by_name() {
+        let mut o = options(1, 4096);
+        o.draft_dir = Some(std::path::PathBuf::from("/some/draft"));
+        let e = refuse_unsupported(&o).unwrap_err().to_string();
+        assert!(e.contains("--draft DIR is not used") && e.contains("mtp.safetensors"), "{e}");
+    }
+
+    /// The pack's config is checked against the kernels before any weight is read, with the drafter's and the tower's geometry only
+    /// when they are used.
+    #[test]
+    fn the_pack_is_checked_against_the_kernels_before_the_load() {
+        let c = cfg();
+        let mut o = options(1, 4096);
+        assert!(refuse_pack(&c, &o).is_ok());
+        let mut heads = c.clone();
+        heads.heads = 32;
+        let e = refuse_pack(&heads, &o).unwrap_err().to_string();
+        assert!(e.contains("`num_attention_heads` is 32") && e.contains("built for 24"), "{e}");
+        // a drafter that is not served is not checked; one that is, is
+        let mut bad_draft = c.clone();
+        bad_draft.mtp.layers = 5;
+        assert!(refuse_pack(&bad_draft, &o).is_ok());
+        o.drafting = true;
+        o.spec = gb_spec::SpecMode::Dspark;
+        assert!(refuse_pack(&bad_draft, &o).is_err());
+        // a tower that is not served is not checked; one that is, is
+        let mut bad_tower = c.clone();
+        bad_tower.vision.mlp = 2048;
+        let mut text = options(1, 4096);
+        assert!(refuse_pack(&bad_tower, &text).is_ok());
+        text.vision = Some(Default::default());
+        let e = refuse_pack(&bad_tower, &text).unwrap_err().to_string();
+        assert!(e.contains("mlp width = 4096"), "{e}");
     }
 
     #[test]

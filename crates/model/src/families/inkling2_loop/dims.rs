@@ -2,9 +2,8 @@
 //!
 //! The Small's device code bakes its dimensions in (`HIDDEN = 4608`, `NQ = 12`, `GQA = 6`, ...). The loop family's host code never
 //! does: every size below is a function of [`Inkling2LoopConfig`], so the memory model, the bind and the launch parameters follow
-//! the pack. The device kernels keep their compile-time constants until their lanes parameterise them;
-//! [`device_constant_gaps`] lists, with file and line, each constant of the Small's device code whose value is not the Mini's, so a
-//! kernel lane starts from a checked list and a stale entry fails a test.
+//! the pack. The Mini's kernels are built for one geometry: [`Inkling2LoopConfig::check_kernel_constants`] (with the drafter's and the
+//! tower's checks) refuses a pack that differs, by name, before any weight is read.
 
 use super::config::Inkling2LoopConfig;
 
@@ -165,48 +164,6 @@ impl Dims {
     }
 }
 
-/// A compile-time constant of the Small's device code whose value is not the Mini's.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeviceGap {
-    pub name: &'static str,
-    /// Where the Small's constant is, relative to the engine root.
-    pub at: &'static str,
-    pub small: usize,
-    pub mini: usize,
-}
-
-/// Every constant of the Small's device code (kernels and their Rust wrappers) that carries a Small dimension and differs from the
-/// Mini's, except two that are not edits: `kMaxThreads` of the AttnRes mix (an upper bound, 576, that the Mini's `H / 8` = 288 stays
-/// under) and `PER = H / NT_ROW` of the drafter's norm, which is 9 at 4,608 and not an integer at 2,304 (see the test), so no value
-/// can be listed for it. The lines are those of the engine tree at the family's base (`82bbda0`); `small` is the constant's value there.
-pub fn device_constant_gaps(d: &Dims) -> Vec<DeviceGap> {
-    let g = |name, at, small, mini| DeviceGap { name, at, small, mini };
-    vec![
-        g("HIDDEN", "crates/cuda/src/inkling2/mod.rs:31", 4608, d.hidden),
-        g("INTER", "crates/cuda/src/inkling2/mod.rs:33", 2304, d.inter),
-        g("EXPERTS", "crates/cuda/src/inkling2/mod.rs:35", 384, d.experts),
-        g("VOCAB_SHARD_TP4", "crates/cuda/src/inkling2/mod.rs:49", 50_256, d.vocab),
-        g("NQ", "crates/cuda/csrc/inkling2_attn.cu:53", 12, d.heads),
-        g("NKV", "crates/cuda/csrc/inkling2_attn.cu:53", 2, d.kv_heads),
-        g("GRP", "crates/cuda/csrc/inkling2_attn.cu:53", 6, d.gqa),
-        g("N_Q_HEADS", "crates/cuda/src/inkling2_attn.rs:49", 12, d.heads),
-        g("N_KV_HEADS", "crates/cuda/src/inkling2_attn.rs:51", 2, d.kv_heads),
-        g("KV_ROW", "crates/cuda/src/inkling2_attn.rs:64", 512, d.kv_row),
-        g("Q_ROW", "crates/cuda/src/inkling2_attn.rs:66", 1536, d.q_width),
-        g("dspark.cu H", "crates/cuda/csrc/inkling2_dspark.cu:46", 4608, d.draft_hidden),
-        g("dspark.cu GQA", "crates/cuda/csrc/inkling2_dspark.cu:49", 6, d.draft_gqa),
-        g("dspark.cu TAPS", "crates/cuda/csrc/inkling2_dspark.cu:51", 8, d.draft_taps),
-        g("dspark.cu MIXES", "crates/cuda/csrc/inkling2_dspark.cu:52", 6, d.draft_mixes),
-        g("dspark.rs LAYERS", "crates/cuda/src/inkling2/dspark.rs:111", 5, d.draft_layers),
-        g("dspark.rs GLOBAL_LAYER", "crates/cuda/src/inkling2/dspark.rs:113", 2, 1),
-        g("dspark.rs TAPS", "crates/cuda/src/inkling2/dspark.rs:119", 8, d.draft_taps),
-        g("dspark.rs MIXES", "crates/cuda/src/inkling2/dspark.rs:123", 6, d.draft_mixes),
-        g("dspark.rs HEADS", "crates/cuda/src/inkling2/dspark.rs:124", 48, d.draft_heads),
-        g("dspark.rs INTER", "crates/cuda/src/inkling2/dspark.rs:127", 18_432, d.draft_inter),
-        g("OUT_HIDDEN", "crates/cuda/src/inkling2/vision.rs:104", 4608, d.out_hidden),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::config::tests::cfg;
@@ -250,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn dims_follow_a_changed_config() {
+    fn dims_are_arithmetic_of_the_config_even_for_a_geometry_the_kernels_refuse() {
         let mut v: serde_json::Value = serde_json::from_str(super::super::config::tests::MINI_CONFIG).unwrap();
         v["text_config"]["num_attention_heads"] = serde_json::json!(32);
         v["text_config"]["swa_num_attention_heads"] = serde_json::json!(32);
@@ -259,28 +216,5 @@ mod tests {
         let d = Dims::from_config(&c);
         assert_eq!((d.heads, d.gqa, d.q_width, d.r_width, d.experts), (32, 4, 4096, 512, 64));
         assert_eq!(d.q_side_cols, 2 * 4096 + 512 + 32);
-    }
-
-    #[test]
-    fn dims_list_every_small_device_constant_the_mini_changes() {
-        let d = Dims::from_config(&cfg());
-        let gaps = device_constant_gaps(&d);
-        // each entry is a real difference, never a constant that already holds
-        assert!(gaps.iter().all(|g| g.small != g.mini), "{:?}", gaps.iter().find(|g| g.small == g.mini));
-        let find = |n: &str| gaps.iter().find(|g| g.name == n).map(|g| (g.small, g.mini)).unwrap();
-        assert_eq!(find("HIDDEN"), (4608, 2304));
-        assert_eq!((find("INTER"), find("EXPERTS")), ((2304, 1152), (384, 128)));
-        assert_eq!((find("NQ"), find("NKV"), find("GRP")), ((12, 24), (2, 8), (6, 3)));
-        assert_eq!((find("dspark.cu GQA"), find("dspark.cu TAPS"), find("dspark.cu MIXES")), ((6, 3), (8, 4), (6, 4)));
-        assert_eq!(
-            (find("dspark.rs LAYERS"), find("dspark.rs INTER"), find("OUT_HIDDEN")),
-            ((5, 3), (18_432, 9216), (4608, 2304))
-        );
-        // 2,304 is not a multiple of the drafter's 512-thread norm row (dspark.cu:59-60): `PER` is not an integer at the Mini's width
-        assert_eq!(d.hidden % 512, 256);
-        // every location names a file and a line
-        assert!(gaps
-            .iter()
-            .all(|g| g.at.starts_with("crates/cuda/") && g.at.rsplit_once(':').is_some_and(|(_, n)| n.parse::<u32>().is_ok())));
     }
 }

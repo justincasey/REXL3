@@ -207,7 +207,10 @@ pub fn step_items(cfg: &Inkling2LoopConfig, opts: &MemoryOptions) -> Result<Vec<
         ("moe_prefill", moe_prefill as u64),
         // the vocabulary tail of a window (and of a prefill's wanted rows, gathered): no vocabulary sharding
         ("h_rows", w * h * BF16),
-        ("logits", w * d.vocab as u64 * F32),
+        // the unembed writes the EXL3 columns (the vocabulary padded to 201,088), not the 201,024 rows of the table
+        ("logits", w * gb_cuda::inkling2::vocab::EXL3_COLUMNS as u64 * F32),
+        // the split top-k's per-block partials: `rows x blocks x k` (value, index) pairs
+        ("topk_partials", gb_cuda::inkling2::vocab::split_part_bytes(w as usize, gb_cuda::inkling2::vocab::EXL3_COLUMNS, MAX_CANDIDATES) as u64),
         ("topk_out", 2 * w * MAX_CANDIDATES as u64 * 4),
         // the loop's AttnRes destinations (3) and message buffers (4), fp32, and the fp32 partial of a branch
         ("loop_dest", 3 * rows * h * F32),
@@ -475,7 +478,11 @@ mod tests {
         let step = step_items(&c, &off).unwrap();
         assert!(step.iter().all(|x| !x.0.contains("oneshot") && !x.0.contains("exchange") && x.0 != "partial"));
         let logits = step.iter().find(|x| x.0 == "logits").unwrap().1;
-        assert_eq!(logits, off.window_rows as u64 * 201_024 * 4);
+        // the unembed's output is 201,088 columns wide (EXL3_COLUMNS), which is what the rank allocates
+        assert_eq!(logits, off.window_rows as u64 * 201_088 * 4);
+        let parts = step.iter().find(|x| x.0 == "topk_partials").unwrap().1;
+        // 64 rows x 98 blocks of 2,048 columns x 64 candidates x (f32 value + i32 index)
+        assert_eq!(parts, 64 * 98 * 64 * 8);
     }
 
     #[test]
