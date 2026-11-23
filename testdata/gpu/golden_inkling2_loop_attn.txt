@@ -1,0 +1,4 @@
+Local prefill+decode 2100 out 1577fcf2b6a3f212 conv 58dc60f14c2f9dba kv 996e9833e2539c6c
+Local window 8 at 1200 + one row 3b5a968f8c299ead
+Global prefill+decode 2100 out 7b1c910631879488 conv 58dc60f14c2f9dba kv 72dc1c07ef4dbcc0
+Global window 8 at 1200 + one row 94612bfdbf8eac7d

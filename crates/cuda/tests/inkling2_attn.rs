@@ -3,10 +3,13 @@
 //!
 //! * the prologue (conv, clips, value norm, log scaling, bias tables, int8 pages) equals the CPU's fp32 transcription bit for bit;
 //! * the attention is within tolerance of the f64 attention, from position 0 through ring wraparound, past 1,024 (the bias edge)
-//!   and past 128,000 (the log scaling);
+//!   and past the log-scaling floor (128,000 at the Small, 8,192 at the Mini);
 //! * bits do not depend on the call: chunked prefill == whole prefill == serial decode, other slots' rows as neighbours, the row
 //!   block size, partial vs fold mode, verify windows with rejected rows then the conv commit == serial replay, graph == eager;
-//! * golden hashes (`testdata/gpu/golden_inkling2_attn.txt`; `REXL3_GOLDEN_OUT=<file>` writes a new one instead of comparing).
+//! * golden hashes (`testdata/gpu/golden_inkling2_attn.txt` at the Small, `testdata/gpu/golden_inkling2_loop_attn.txt` at the Mini;
+//!   `REXL3_GOLDEN_OUT=<file>` writes a new one instead of comparing);
+//! * the whole battery runs at `Shape::SMALL` (tests `small::*`) and at `Shape::MINI` (`mini::*`); the Mini adds the per-visit
+//!   state of the 48-visit loop schedule and its int8 page size.
 //!
 //! GPU tests skip when there is no device. The benchmark is `#[ignore]`:
 //!     cargo test --release -p gb-cuda --test inkling2_attn bench -- --ignored --nocapture
@@ -14,7 +17,11 @@
 
 mod common;
 
-use common::Rng;
+/// The battery of tests at one `Shape`: a module `$m` with the shape `$shape` and the golden file `$golden` (relative to the repo).
+macro_rules! battery {
+    ($m:ident, $shape:expr, $golden:expr) => {
+mod $m {
+use super::common::{self, Rng};
 use gb_cuda::attention::BlockTable;
 use gb_cuda::graph::Graph;
 use gb_cuda::inkling2_attn::*;
@@ -22,6 +29,19 @@ use gb_cuda::inkling2_attn_ref::*;
 use gb_cuda::nemotron_attn::NemoKv;
 use gb_cuda::num::{bf16_to_f32, f32_to_bf16};
 use gb_cuda::{device_available, DevBuf, Stream};
+
+const SHAPE: Shape = $shape;
+// the Small's constants of `gb_cuda::inkling2_attn`, shadowed by this shape's
+const N_Q_HEADS: usize = SHAPE.nq;
+const N_KV_HEADS: usize = SHAPE.nkv;
+const Q_ROW: usize = SHAPE.q_row();
+const KV_ROW: usize = SHAPE.kv_row();
+const KVD: usize = SHAPE.kv_dim();
+const SLOT_BYTES: usize = SHAPE.slot_bytes();
+/// The two row block sizes of the shape's kernels.
+const RBS: [usize; 2] = SHAPE.row_blocks();
+/// The position where the log scaling starts (`n_floor`).
+const FLOOR: usize = SHAPE.log_floor as usize;
 
 /// One fused projection row: q | r | gate | sink (the columns a fused GEMM would give), so the kernels read strided rows.
 const QW: usize = Q_ROW + N_Q_HEADS * D_REL + Q_ROW + N_Q_HEADS;
@@ -48,13 +68,13 @@ fn bfv(g: &mut Rng, n: usize, lo: f32, hi: f32) -> Vec<u16> {
 fn weights(kind: LayerKind, seed: u64) -> RefWeights {
     let mut g = Rng(seed);
     RefWeights {
-        shape: Shape::SMALL,
+        shape: SHAPE,
         kind,
         q_scale: bfv(&mut g, Q_ROW, 0.5, 1.5),
         r_scale: bfv(&mut g, N_Q_HEADS * D_REL, 0.5, 1.5),
         rel_proj: bfv(&mut g, D_REL * REL_EXTENT, -1.0, 1.0),
-        k_conv: bfv(&mut g, 1024, -0.6, 0.6),
-        v_conv: bfv(&mut g, 1024, -0.6, 0.6),
+        k_conv: bfv(&mut g, 4 * KVD, -0.6, 0.6),
+        v_conv: bfv(&mut g, 4 * KVD, -0.6, 0.6),
     }
 }
 
@@ -67,10 +87,10 @@ fn row_in(kind: LayerKind, seed: u64, slot: usize, pos: usize, variant: u64) -> 
         r: bfv(&mut g, N_Q_HEADS * D_REL, -2.0 * amp, 2.0 * amp),
         gate: bfv(&mut g, Q_ROW, -3.0, 3.0),
         sink: bfv(&mut g, N_Q_HEADS, -2.0, 8.0),
-        k: bfv(&mut g, 256, -3.0, 3.0),
-        v: bfv(&mut g, 256, -3.0, 3.0),
-        dyn_k: if kind == LayerKind::Global { bfv(&mut g, 8, -0.5, 0.5) } else { Vec::new() },
-        dyn_v: if kind == LayerKind::Global { bfv(&mut g, 8, -0.5, 0.5) } else { Vec::new() },
+        k: bfv(&mut g, KVD, -3.0, 3.0),
+        v: bfv(&mut g, KVD, -3.0, 3.0),
+        dyn_k: if kind == LayerKind::Global { bfv(&mut g, N_KV_HEADS * 4, -0.5, 0.5) } else { Vec::new() },
+        dyn_v: if kind == LayerKind::Global { bfv(&mut g, N_KV_HEADS * 4, -0.5, 0.5) } else { Vec::new() },
     }
 }
 
@@ -97,6 +117,108 @@ struct RunOpt {
     keep: Option<Vec<i32>>,
 }
 
+/// The int8 pages of one global layer: the Small keeps the Nemotron pool type (`Kv::Global`), the Mini the shape-generic one.
+enum Pool {
+    Nemo(NemoKv),
+    Paged(PagedKv),
+}
+
+impl Pool {
+    fn new(blocks: usize) -> Self {
+        if SHAPE == Shape::SMALL {
+            Pool::Nemo(new_global_kv(blocks).unwrap())
+        } else {
+            Pool::Paged(PagedKv::new(SHAPE, blocks).unwrap())
+        }
+    }
+
+    fn k(&self) -> &DevBuf {
+        match self {
+            Pool::Nemo(p) => &p.k,
+            Pool::Paged(p) => &p.k,
+        }
+    }
+
+    fn v(&self) -> &DevBuf {
+        match self {
+            Pool::Nemo(p) => &p.v,
+            Pool::Paged(p) => &p.v,
+        }
+    }
+
+    fn k_mut(&mut self) -> &mut DevBuf {
+        match self {
+            Pool::Nemo(p) => &mut p.k,
+            Pool::Paged(p) => &mut p.k,
+        }
+    }
+
+    fn v_mut(&mut self) -> &mut DevBuf {
+        match self {
+            Pool::Nemo(p) => &mut p.v,
+            Pool::Paged(p) => &mut p.v,
+        }
+    }
+
+    fn n_blocks(&self) -> usize {
+        match self {
+            Pool::Nemo(p) => p.n_blocks,
+            Pool::Paged(p) => p.n_blocks,
+        }
+    }
+
+    fn kv<'a>(&'a self, t: &'a BlockTable) -> Kv<'a> {
+        match self {
+            Pool::Nemo(p) => Kv::Global(p, t),
+            Pool::Paged(p) => Kv::Paged(p, t),
+        }
+    }
+}
+
+/// A layer's weights on the device: q_scale, r_scale, rel_proj, k_conv, v_conv.
+fn upload_weights(w: &RefWeights) -> [DevBuf; 5] {
+    let up = |v: &Vec<u16>| DevBuf::from_slice(v).unwrap();
+    [up(&w.q_scale), up(&w.r_scale), up(&w.rel_proj), up(&w.k_conv), up(&w.v_conv)]
+}
+
+fn lw_of(kind: LayerKind, wd: &[DevBuf; 5]) -> LayerWeights<'_> {
+    LayerWeights { kind, q_scale: &wd[0], r_scale: &wd[1], rel_proj: &wd[2], k_conv: &wd[3], v_conv: &wd[4] }
+}
+
+/// The device inputs of a step's rows (the rows of `row_in(kind, seed, ..)`).
+fn step_in(kind: LayerKind, seed: u64, rows: &[R]) -> StepIn {
+    let n = rows.len();
+    let dyn_n = N_KV_HEADS * 4;
+    let (mut fused, mut k, mut v, mut dk, mut dv) = (Vec::with_capacity(n * QW), vec![], vec![], vec![], vec![]);
+    for &(s, p, var) in rows {
+        let x = row_in(kind, seed, s, p, var);
+        fused.extend(&x.q);
+        fused.extend(&x.r);
+        fused.extend(&x.gate);
+        fused.extend(&x.sink);
+        k.extend(&x.k);
+        v.extend(&x.v);
+        dk.extend(if x.dyn_k.is_empty() { vec![0u16; dyn_n] } else { x.dyn_k.clone() });
+        dv.extend(if x.dyn_v.is_empty() { vec![0u16; dyn_n] } else { x.dyn_v.clone() });
+    }
+    let up = |v: &Vec<u16>| DevBuf::from_slice(v).unwrap();
+    StepIn { fused: up(&fused), k: up(&k), v: up(&v), dk: up(&dk), dv: up(&dv) }
+}
+
+fn proj_of(kind: LayerKind, s: &StepIn) -> Proj<'_> {
+    let glb = kind == LayerKind::Global;
+    Proj {
+        q: Mat::new(&s.fused, 0, QW),
+        r: Mat::new(&s.fused, Q_ROW, QW),
+        gate: Mat::new(&s.fused, Q_ROW + N_Q_HEADS * D_REL, QW),
+        sink: Mat::new(&s.fused, 2 * Q_ROW + N_Q_HEADS * D_REL, QW),
+        k: Mat::dense(&s.k, KVD),
+        v: Mat::dense(&s.v, KVD),
+        dyn_k: glb.then(|| Mat::dense(&s.dk, N_KV_HEADS * 4)),
+        dyn_v: glb.then(|| Mat::dense(&s.dv, N_KV_HEADS * 4)),
+    }
+}
+
 /// One layer of one rank on the device, its state for `slots` slots.
 struct Gpu {
     kind: LayerKind,
@@ -104,7 +226,7 @@ struct Gpu {
     wd: [DevBuf; 5],
     conv: ConvState,
     ring: Option<Ring>,
-    kv: Option<(NemoKv, BlockTable)>,
+    kv: Option<(Pool, BlockTable)>,
     scratch: Scratch,
     rows: Rows,
     rec: DevBuf,
@@ -114,10 +236,9 @@ struct Gpu {
 impl Gpu {
     fn new(kind: LayerKind, seed: u64, slots: usize, max_ctx: usize, max_rows: usize, part_cap: usize, st: Stream) -> Self {
         let w = weights(kind, seed);
-        let up = |v: &Vec<u16>| DevBuf::from_slice(v).unwrap();
-        let wd = [up(&w.q_scale), up(&w.r_scale), up(&w.rel_proj), up(&w.k_conv), up(&w.v_conv)];
+        let wd = upload_weights(&w);
         let (ring, kv) = match kind {
-            LayerKind::Local => (Some(Ring::new(slots).unwrap()), None),
+            LayerKind::Local => (Some(Ring::new_for(SHAPE, slots).unwrap()), None),
             LayerKind::Global => {
                 // the pages of every slot in a shuffled order, so a row's page is found only through the table
                 let per = max_ctx.div_ceil(PAGE_TOKENS);
@@ -127,10 +248,10 @@ impl Gpu {
                     ids.swap(i, (g.next_u64() % (i as u64 + 1)) as usize);
                 }
                 let lists: Vec<Vec<u32>> = (0..slots).map(|s| ids[s * per..(s + 1) * per].to_vec()).collect();
-                let mut kv = new_global_kv(slots * per).unwrap();
+                let mut kv = Pool::new(slots * per);
                 // zeroed, so the never-written tail of a last page hashes the same in every run
-                kv.k.memset_async(0, &st).unwrap();
-                kv.v.memset_async(0, &st).unwrap();
+                kv.k_mut().memset_async(0, &st).unwrap();
+                kv.v_mut().memset_async(0, &st).unwrap();
                 (None, Some((kv, BlockTable::from_host(&lists, per).unwrap())))
             }
         };
@@ -138,10 +259,10 @@ impl Gpu {
             kind,
             seed,
             wd,
-            conv: ConvState::new(slots).unwrap(),
+            conv: ConvState::with_shape(SHAPE, slots).unwrap(),
             ring,
             kv,
-            scratch: Scratch::new(max_rows, part_cap).unwrap(),
+            scratch: Scratch::with_shape(SHAPE, max_rows, part_cap).unwrap(),
             rows: Rows::with_capacity(max_rows).unwrap(),
             rec: DevBuf::zeroed(max_rows * KV_ROW * 2).unwrap(),
             st,
@@ -149,52 +270,21 @@ impl Gpu {
     }
 
     fn inputs(&self, rows: &[R]) -> StepIn {
-        let n = rows.len();
-        let (mut fused, mut k, mut v, mut dk, mut dv) = (Vec::with_capacity(n * QW), vec![], vec![], vec![], vec![]);
-        for &(s, p, var) in rows {
-            let x = row_in(self.kind, self.seed, s, p, var);
-            fused.extend(&x.q);
-            fused.extend(&x.r);
-            fused.extend(&x.gate);
-            fused.extend(&x.sink);
-            k.extend(&x.k);
-            v.extend(&x.v);
-            dk.extend(if x.dyn_k.is_empty() { vec![0u16; 8] } else { x.dyn_k.clone() });
-            dv.extend(if x.dyn_v.is_empty() { vec![0u16; 8] } else { x.dyn_v.clone() });
-        }
-        let up = |v: &Vec<u16>| DevBuf::from_slice(v).unwrap();
-        StepIn { fused: up(&fused), k: up(&k), v: up(&v), dk: up(&dk), dv: up(&dv) }
+        step_in(self.kind, self.seed, rows)
     }
 
     fn proj<'a>(&self, s: &'a StepIn) -> Proj<'a> {
-        let glb = self.kind == LayerKind::Global;
-        Proj {
-            q: Mat::new(&s.fused, 0, QW),
-            r: Mat::new(&s.fused, Q_ROW, QW),
-            gate: Mat::new(&s.fused, Q_ROW + N_Q_HEADS * D_REL, QW),
-            sink: Mat::new(&s.fused, 2 * Q_ROW + N_Q_HEADS * D_REL, QW),
-            k: Mat::dense(&s.k, 256),
-            v: Mat::dense(&s.v, 256),
-            dyn_k: glb.then(|| Mat::dense(&s.dk, 8)),
-            dyn_v: glb.then(|| Mat::dense(&s.dv, 8)),
-        }
+        proj_of(self.kind, s)
     }
 
     fn lw(&self) -> LayerWeights<'_> {
-        LayerWeights {
-            kind: self.kind,
-            q_scale: &self.wd[0],
-            r_scale: &self.wd[1],
-            rel_proj: &self.wd[2],
-            k_conv: &self.wd[3],
-            v_conv: &self.wd[4],
-        }
+        lw_of(self.kind, &self.wd)
     }
 
     fn upload_rows(&mut self, rows: &[R], rb: Option<usize>) {
         let slots: Vec<i32> = rows.iter().map(|r| r.0 as i32).collect();
         let pos: Vec<i32> = rows.iter().map(|r| r.1 as i32).collect();
-        self.rows.upload_rb(&slots, &pos, rb.unwrap_or(Rows::default_rb(rows.len())), &self.st).unwrap();
+        self.rows.upload_rb(&slots, &pos, rb.unwrap_or(SHAPE.default_rb(rows.len())), &self.st).unwrap();
     }
 
     /// Enqueues prologue, attention and the ring write for the uploaded rows (no host work: what a graph captures).
@@ -211,7 +301,7 @@ impl Gpu {
         {
             let kv = match (&self.ring, &self.kv) {
                 (Some(r), _) => Kv::Local(r),
-                (_, Some((kv, t))) => Kv::Global(kv, t),
+                (_, Some((kv, t))) => kv.kv(t),
                 _ => unreachable!(),
             };
             prologue(&lw, &p, &self.rows, &self.conv, &kv, &mut self.scratch, &mut self.rec, &self.st).unwrap();
@@ -258,8 +348,8 @@ impl Gpu {
         let kv = match (&self.ring, &self.kv) {
             (Some(r), _) => r.buf.to_vec::<u8>().unwrap(),
             (_, Some((kv, _))) => {
-                let mut b = kv.k.to_vec::<u8>().unwrap();
-                b.extend(kv.v.to_vec::<u8>().unwrap());
+                let mut b = kv.k().to_vec::<u8>().unwrap();
+                b.extend(kv.v().to_vec::<u8>().unwrap());
                 b
             }
             _ => unreachable!(),
@@ -278,7 +368,7 @@ struct Cpu {
 
 impl Cpu {
     fn new(kind: LayerKind, seed: u64, slots: usize) -> Self {
-        Cpu { kind, seed, w: weights(kind, seed), slots: (0..slots).map(|_| RefSlot::new(kind, true)).collect() }
+        Cpu { kind, seed, w: weights(kind, seed), slots: (0..slots).map(|_| RefSlot::for_shape(SHAPE, kind, true)).collect() }
     }
 
     /// Pushes the rows (rows past a slot's length are a resumed position after rejected ones: truncated first).
@@ -324,10 +414,8 @@ fn assert_bits(what: &str, got: &[u16], want: &[u16]) {
     if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
         let n = got.iter().zip(want).filter(|(a, b)| a != b).count();
         panic!(
-            "{what}: {n} of {} differ, first at {i} (row {}, col {}): {:#06x} vs {:#06x}",
+            "{what}: {n} of {} differ, first at {i}: {:#06x} vs {:#06x}",
             got.len(),
-            i / Q_ROW,
-            i % Q_ROW,
             got[i],
             want[i]
         );
@@ -371,17 +459,18 @@ fn prologue_matches_the_cpu_transcription_bit_for_bit() {
                 assert_bits(&format!("{kind:?} bias row {r}"), &bias[r * n_b..(r + 1) * n_b], &bt);
             }
             if let Some((kv, table)) = &g.kv {
-                let (kb, vb) = (kv.k.to_vec::<u8>().unwrap(), kv.v.to_vec::<u8>().unwrap());
+                let (kb, vb) = (kv.k().to_vec::<u8>().unwrap(), kv.v().to_vec::<u8>().unwrap());
                 let lists = table_lists(table);
                 for (r, &(s, p, _)) in rows.iter().enumerate() {
                     let (k8, v8, e) = want[r].1.page.clone().unwrap();
-                    let base = lists[s][p / PAGE_TOKENS] as usize * kv8::PAGE_BYTES;
+                    let base = lists[s][p / PAGE_TOKENS] as usize * SHAPE.page_bytes();
                     let t = p % PAGE_TOKENS;
-                    assert_eq!(&kb[base + t * 256..base + t * 256 + 256], &k8[..], "K page bytes row {r}");
-                    assert_eq!(&vb[base + t * 256..base + t * 256 + 256], &v8[..], "V page bytes row {r}");
-                    for h in 0..2 {
-                        assert_eq!(kb[base + kv8::EXP_OFF + t * 2 + h] as i8, e[h], "K exponent row {r}");
-                        assert_eq!(vb[base + kv8::EXP_OFF + t * 2 + h] as i8, e[2 + h], "V exponent row {r}");
+                    assert_eq!(&kb[base + t * KVD..base + t * KVD + KVD], &k8[..], "K page bytes row {r}");
+                    assert_eq!(&vb[base + t * KVD..base + t * KVD + KVD], &v8[..], "V page bytes row {r}");
+                    for h in 0..N_KV_HEADS {
+                        let ex = base + SHAPE.page_exp_offset() + t * N_KV_HEADS + h;
+                        assert_eq!(kb[ex] as i8, e[h], "K exponent row {r}");
+                        assert_eq!(vb[ex] as i8, e[N_KV_HEADS + h], "V exponent row {r}");
                     }
                 }
             }
@@ -397,13 +486,13 @@ fn table_lists(t: &BlockTable) -> Vec<Vec<u32>> {
 }
 
 #[test]
-fn prologue_log_scaling_past_128000_matches_the_cpu() {
+fn prologue_log_scaling_past_the_floor_matches_the_cpu() {
     let Some(st) = gpu() else { return };
     let kind = LayerKind::Global;
-    let mut g = Gpu::new(kind, 5, 1, 1 << 20, 4096, 64, st);
+    let mut g = Gpu::new(kind, 5, 1, FLOOR + 4096, 4096, 64, st);
     let mut c = Cpu::new(kind, 5, 1);
-    // the rows straddling tau's floor (127,999 is the first position with tau != 1 in exact arithmetic) and far past it
-    let start = 127_990;
+    // the rows straddling tau's floor (position FLOOR - 1 is the first with tau != 1 in exact arithmetic) and far past it
+    let start = FLOOR - 10;
     g.fill(0, 0, start);
     c.fill(0, 0, start);
     let rows = seg(0, start, 20);
@@ -413,8 +502,8 @@ fn prologue_log_scaling_past_128000_matches_the_cpu() {
     for (r, (_, o)) in want.iter().enumerate() {
         assert_bits(&format!("q_hat at {}", start + r), &q_hat[r * Q_ROW..(r + 1) * Q_ROW], &o.q_hat);
     }
-    assert_eq!(tau(127_998), 1.0);
-    assert!(tau(start + 19) > 1.0);
+    assert_eq!(tau_for(&SHAPE, FLOOR - 2), 1.0);
+    assert!(tau_for(&SHAPE, start + 19) > 1.0);
 }
 
 // ---------------------------------------------------------------------------------------------------- against the f64 attention
@@ -492,13 +581,13 @@ fn global_attention_matches_f64_from_the_start_and_past_the_bias_extent() {
 }
 
 #[test]
-fn global_attention_matches_f64_past_128000() {
+fn global_attention_matches_f64_past_the_floor() {
     if gpu().is_none() {
         return;
     }
-    let from = 127_995;
+    let from = FLOOR - 5;
     let steps = vec![seg(0, from, 1), seg(0, from + 1, 8), seg(0, from + 9, 40), seg(0, from + 49, 1)];
-    check_vs_ref(LayerKind::Global, 23, from, &steps, 131_072);
+    check_vs_ref(LayerKind::Global, 23, from, &steps, FLOOR + 4096);
 }
 
 // ---------------------------------------------------------------------------------------------------- invariance
@@ -515,7 +604,7 @@ fn partial_mode_equals_fold_mode_past_256_chunks() {
     let rows = [seg(0, from, 3), seg(1, 0, 2)].concat();
     let keep = Some(vec![0; rows.len()]);
     let mut outs = Vec::new();
-    for (mode, rb) in [(Mode::Partial, 8), (Mode::Fold, 8), (Mode::Partial, 16), (Mode::Fold, 16)] {
+    for (mode, rb) in [(Mode::Partial, RBS[0]), (Mode::Fold, RBS[0]), (Mode::Partial, RBS[1]), (Mode::Fold, RBS[1])] {
         outs.push(g.run(&rows, &RunOpt { mode: Some(mode), rb: Some(rb), keep: keep.clone(), ..Default::default() }));
     }
     for o in &outs[1..] {
@@ -561,19 +650,19 @@ fn run_chunks(
     }
     // slot 0's state only (the side slots differ between runs)
     let (conv, kv) = g.state();
-    let conv0 = conv[..ConvState::SLOT_BYTES].to_vec();
+    let conv0 = conv[..SLOT_BYTES].to_vec();
     let kv0 = match kind {
-        LayerKind::Local => kv[..Ring::bytes_for(1, RING_ROWS)].to_vec(),
+        LayerKind::Local => kv[..Ring::bytes_for_shape(SHAPE, 1, RING_ROWS)].to_vec(),
         LayerKind::Global => {
             let (_, t) = g.kv.as_ref().unwrap();
             let lists = table_lists(t);
             let half = kv.len() / 2;
             let mut b = Vec::new();
             for blk in lists[0].iter().take(len.div_ceil(PAGE_TOKENS)) {
-                let o = *blk as usize * kv8::PAGE_BYTES;
+                let o = *blk as usize * SHAPE.page_bytes();
                 // the written tokens of the page (the tail of the last page was never written)
-                b.extend_from_slice(&kv[o..o + kv8::PAGE_BYTES]);
-                b.extend_from_slice(&kv[half + o..half + o + kv8::PAGE_BYTES]);
+                b.extend_from_slice(&kv[o..o + SHAPE.page_bytes()]);
+                b.extend_from_slice(&kv[half + o..half + o + SHAPE.page_bytes()]);
             }
             b
         }
@@ -590,10 +679,10 @@ fn chunked_prefill_equals_whole_equals_serial_decode_with_neighbours() {
     for kind in kinds() {
         let len = 2300;
         let whole =
-            run_chunks(kind, 31, len, &[4096], false, |_| RunOpt { mode: Some(Mode::Fold), rb: Some(16), ..Default::default() });
+            run_chunks(kind, 31, len, &[4096], false, |_| RunOpt { mode: Some(Mode::Fold), rb: Some(RBS[1]), ..Default::default() });
         let chunked = run_chunks(kind, 31, len, &[1, 7, 300, 1031, 2, 64, 513], true, |i| RunOpt {
             mode: Some(if i % 2 == 0 { Mode::Partial } else { Mode::Fold }),
-            rb: Some(if i % 3 == 0 { 16 } else { 8 }),
+            rb: Some(if i % 3 == 0 { RBS[1] } else { RBS[0] }),
             ..Default::default()
         });
         assert_bits(&format!("{kind:?} chunked vs whole"), &chunked.0, &whole.0);
@@ -648,7 +737,7 @@ fn verify_windows_with_rejected_rows_equal_serial_replay() {
         let (sc, _) = s.state();
         let (vc, _) = v.state();
         assert!(
-            sc[..ConvState::SLOT_BYTES] == vc[..ConvState::SLOT_BYTES],
+            sc[..SLOT_BYTES] == vc[..SLOT_BYTES],
             "{kind:?}: conv state after windows differs from serial"
         );
     }
@@ -698,7 +787,7 @@ fn u16_bytes(v: &[u16]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-/// Hashes of the outputs and state of fixed seeded runs; compared with testdata/gpu/golden_inkling2_attn.txt (or written to
+/// Hashes of the outputs and state of fixed seeded runs; compared with the shape's golden file (or written to
 /// `REXL3_GOLDEN_OUT`). A change that must keep every bit keeps this file.
 #[test]
 fn golden_inkling2_attn_hashes() {
@@ -720,13 +809,14 @@ fn golden_inkling2_attn_hashes() {
         let o = g.run(&[seg(0, 1200, 8), seg(1, 0, 1)].concat(), &RunOpt { mode: Some(Mode::Partial), ..Default::default() });
         text += &format!("{kind:?} window 8 at 1200 + one row {:016x}\n", fnv(&u16_bytes(&o)));
     }
-    let path = common::repo_root().join("testdata/gpu/golden_inkling2_attn.txt");
+    let path = common::repo_root().join($golden);
     if let Ok(dst) = std::env::var("REXL3_GOLDEN_OUT") {
         std::fs::write(&dst, &text).unwrap();
         eprintln!("wrote {dst}:\n{text}");
         return;
     }
-    let want = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let want = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e} (generate it with REXL3_GOLDEN_OUT=<file> and commit it)", path.display()));
     assert_eq!(text, want, "golden hashes differ from {}", path.display());
 }
 
@@ -757,16 +847,16 @@ fn bench() {
         {
             let (kv, _) = g.kv.as_mut().unwrap();
             let mut r = Rng(3);
-            let mut page = vec![0u8; kv8::PAGE_BYTES];
-            let mut buf = Vec::with_capacity(kv.n_blocks * kv8::PAGE_BYTES);
-            for _ in 0..kv.n_blocks {
+            let mut page = vec![0u8; SHAPE.page_bytes()];
+            let mut buf = Vec::with_capacity(kv.n_blocks() * SHAPE.page_bytes());
+            for _ in 0..kv.n_blocks() {
                 for (i, b) in page.iter_mut().enumerate() {
-                    *b = if i < kv8::EXP_OFF { (r.next_u64() % 200) as u8 } else { (-6i8) as u8 };
+                    *b = if i < SHAPE.page_exp_offset() { (r.next_u64() % 200) as u8 } else { (-6i8) as u8 };
                 }
                 buf.extend_from_slice(&page);
             }
-            kv.k.upload(&buf).unwrap();
-            kv.v.upload(&buf).unwrap();
+            kv.k_mut().upload(&buf).unwrap();
+            kv.v_mut().upload(&buf).unwrap();
         }
         for (w, label) in [(1usize, "1 row"), (8, "window 8")] {
             let rows = seg(0, ctx - w, w);
@@ -774,8 +864,9 @@ fn bench() {
             g.upload_rows(&rows, None);
             let p = g.proj(&inp);
             let lw = g.lw();
-            let kvr = Kv::Global(&g.kv.as_ref().unwrap().0, &g.kv.as_ref().unwrap().1);
-            let mut scratch = Scratch::new(8, Scratch::partials_for(8, ctx + 64)).unwrap();
+            let (pool, table) = g.kv.as_ref().unwrap();
+            let kvr = pool.kv(table);
+            let mut scratch = Scratch::with_shape(SHAPE, 8, Scratch::partials_for(8, ctx + 64)).unwrap();
             let mut out = DevBuf::zeroed(w * OUT_LD * 2).unwrap();
             let mut rec = DevBuf::zeroed(w * KV_ROW * 2).unwrap();
             prologue(&lw, &p, &g.rows, &g.conv, &kvr, &mut scratch, &mut rec, &g.st).unwrap();
@@ -799,7 +890,7 @@ fn bench() {
             let ring = g.ring.as_ref().unwrap();
             let kvr = Kv::Local(ring);
             let lw = g.lw();
-            let mut scratch = Scratch::new(8, 64).unwrap();
+            let mut scratch = Scratch::with_shape(SHAPE, 8, 64).unwrap();
             let mut out = DevBuf::zeroed(w * OUT_LD * 2).unwrap();
             let mut rec = DevBuf::zeroed(w * KV_ROW * 2).unwrap();
             prologue(&lw, &p, &g.rows, &g.conv, &kvr, &mut scratch, &mut rec, &g.st).unwrap();
@@ -835,7 +926,7 @@ fn bench() {
                 };
                 let kvr = match (&g.ring, &g.kv) {
                     (Some(r), _) => Kv::Local(r),
-                    (_, Some((kv, t))) => Kv::Global(kv, t),
+                    (_, Some((kv, t))) => kv.kv(t),
                     _ => unreachable!(),
                 };
                 prologue(&lw, &p, &g.rows, &g.conv, &kvr, &mut g.scratch, &mut g.rec, &g.st).unwrap();
@@ -861,3 +952,227 @@ fn bench() {
         st = Some(g.st);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------- row blocks, boundary
+
+/// Every head of one output row within the tolerance of the f64 attention.
+fn assert_attn(what: &str, got: &[u16], want: &[f64]) {
+    for h in 0..N_Q_HEADS {
+        let (e, cs) = row_err(&got[h * 128..(h + 1) * 128], &want[h * 128..(h + 1) * 128]);
+        assert!(e < TOL_MAX_REL && cs > TOL_COS, "{what} head {h}: max rel err {e:.2e}, cosine {cs:.7}");
+    }
+}
+
+/// A mixed step (a verify-sized window after 1,500 rows of history, a long segment of another slot, a decode row of a third) has the
+/// same bits at both row block sizes of the shape and in both merge modes. The conv state is not advanced between the runs.
+#[test]
+fn row_block_size_changes_no_bit() {
+    let Some(st) = gpu() else { return };
+    let mut st = Some(st);
+    for kind in kinds() {
+        let mut g = Gpu::new(kind, 91, 3, 4096, 1024, 4096, st.take().unwrap());
+        g.fill(0, 0, 1500);
+        let rows = [seg(0, 1500, 8), seg(1, 0, 70), seg(2, 0, 1)].concat();
+        let keep = Some(vec![0; rows.len()]);
+        let mut outs = Vec::new();
+        for (mode, rb) in [(Mode::Partial, RBS[0]), (Mode::Fold, RBS[0]), (Mode::Partial, RBS[1]), (Mode::Fold, RBS[1])] {
+            outs.push(g.run(&rows, &RunOpt { mode: Some(mode), rb: Some(rb), keep: keep.clone(), ..Default::default() }));
+        }
+        for (i, o) in outs.iter().enumerate().skip(1) {
+            assert_bits(&format!("{kind:?} run {i} vs run 0 (modes x row blocks {RBS:?})"), o, &outs[0]);
+        }
+        st = Some(g.st);
+    }
+}
+
+/// Positions 1,000..1,040 decoded one at a time, across the 1,024 where the window starts dropping keys and the relative bias
+/// reaches distance 1,023: the outputs against the f64 attention, then the ring rows (local) or the int8 pages (global) of those
+/// positions against the CPU's.
+#[test]
+fn boundary_1020_to_1040_ring_and_page() {
+    let Some(st) = gpu() else { return };
+    let mut st = Some(st);
+    for kind in kinds() {
+        let mut g = Gpu::new(kind, 92, 1, 2048, 1024, 4096, st.take().unwrap());
+        let mut c = Cpu::new(kind, 92, 1);
+        g.fill(0, 0, 1000);
+        c.fill(0, 0, 1000);
+        let mut outs = Vec::new();
+        for p in 1000..1040 {
+            let out = g.run(&[(0, p, 0)], &RunOpt::default());
+            let pushed = c.push(&[(0, p, 0)]);
+            let (x, o) = &pushed[0];
+            let want = c.slots[0].attend(&c.w, o, x, p);
+            assert_attn(&format!("{kind:?} pos {p}"), &out, &want);
+            outs.push(o.clone());
+        }
+        match kind {
+            LayerKind::Local => {
+                let ring = g.ring.as_ref().unwrap().buf.to_vec::<u16>().unwrap();
+                for (j, o) in outs.iter().enumerate() {
+                    let row = (1000 + j) % RING_ROWS;
+                    assert_bits(&format!("ring row of position {}", 1000 + j), &ring[row * KV_ROW..(row + 1) * KV_ROW], &o.kv_hat);
+                }
+            }
+            LayerKind::Global => {
+                let (kv, table) = g.kv.as_ref().unwrap();
+                let (kb, vb) = (kv.k().to_vec::<u8>().unwrap(), kv.v().to_vec::<u8>().unwrap());
+                let lists = table_lists(table);
+                for (j, o) in outs.iter().enumerate() {
+                    let p = 1000 + j;
+                    let (k8, v8, e) = o.page.clone().unwrap();
+                    assert_eq!(e.len(), 2 * N_KV_HEADS, "exponents of position {p}");
+                    let base = lists[0][p / PAGE_TOKENS] as usize * SHAPE.page_bytes();
+                    let t = p % PAGE_TOKENS;
+                    assert_eq!(&kb[base + t * KVD..base + (t + 1) * KVD], &k8[..], "K page bytes of position {p}");
+                    assert_eq!(&vb[base + t * KVD..base + (t + 1) * KVD], &v8[..], "V page bytes of position {p}");
+                    for h in 0..N_KV_HEADS {
+                        let ex = base + SHAPE.page_exp_offset() + t * N_KV_HEADS + h;
+                        assert_eq!(kb[ex] as i8, e[h], "K exponent {h} of position {p}");
+                        assert_eq!(vb[ex] as i8, e[N_KV_HEADS + h], "V exponent {h} of position {p}");
+                    }
+                }
+            }
+        }
+        st = Some(g.st);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------- the Mini's loop
+
+/// The state of the Mini's 48 visits (layers 0..6, the core 6..18 three times, 18..24) is per visit: every visit has its own conv
+/// state, ring or pages, while the three passes of a core layer share its weights. Two slots (one decodes while the other prefills,
+/// then steps of 1-8 rows) run through all 48 visits a step with one shared scratch and output buffer: every visit's outputs match
+/// its own CPU reference slot and, at the end, so does every visit's device conv state.
+#[test]
+fn per_visit_state_follows_the_loop_schedule() {
+    let Some(st) = gpu() else { return };
+    if SHAPE != Shape::MINI {
+        return;
+    }
+    let order: Vec<usize> = (0..6).chain((0..3).flat_map(|_| 6..18)).chain(18..24).collect();
+    let kind_of = |layer: usize| if (layer + 1) % 6 == 0 { LayerKind::Global } else { LayerKind::Local };
+    let kinds: Vec<LayerKind> = order.iter().map(|&l| kind_of(l)).collect();
+    assert_eq!(kinds.len(), 48);
+    let globals: Vec<usize> = (0..48).filter(|&v| kinds[v] == LayerKind::Global).collect();
+    assert_eq!(globals, [5, 11, 17, 23, 29, 35, 41, 47]);
+
+    // the bytes of the state by hand: conv 12,288 B a slot a visit, a record of 4,096 B a row, a ring of 1,031 rows of 4,096 B a slot,
+    // a layer page (K and V) of 528,384 B
+    assert_eq!((SLOT_BYTES, KV_ROW * 2, SHAPE.layer_page_bytes()), (12_288, 4_096, 528_384));
+    assert_eq!(RING_ROWS * 4_096, 4_222_976);
+    let hand = |slots: usize, record_rows: usize, pages: usize| -> usize {
+        kinds
+            .iter()
+            .map(|k| {
+                slots * 12_288
+                    + record_rows * 4_096
+                    + match k {
+                        LayerKind::Local => slots * 4_222_976,
+                        LayerKind::Global => pages * 528_384,
+                    }
+            })
+            .sum()
+    };
+    assert_eq!(VisitState::bytes_for(SHAPE, &kinds, 2, RING_ROWS, 4, 8), hand(2, 8, 4));
+    assert_eq!(VisitState::bytes_for(SHAPE, &kinds, 1, RING_ROWS, 4, 8), hand(1, 8, 4));
+    assert_eq!(40 * Ring::bytes_for_shape(SHAPE, 1, RING_ROWS), 168_919_040);
+
+    // a record of 24 rows (not the verify window's 8): the first step is 21 rows
+    let mut vs = VisitState::new(SHAPE, &kinds, 2, RING_ROWS, 4, 24).unwrap();
+    assert_eq!(vs.counts(), (40, 8));
+    assert_eq!(VisitState::bytes_for(SHAPE, &kinds, 2, RING_ROWS, 4, 24), hand(2, 24, 4));
+    assert_eq!(vs.len(), 48);
+    for v in 0..48 {
+        assert!(vs.conv(v).shape == SHAPE && vs.shape() == SHAPE, "visit {v}: shape");
+        assert_eq!(vs.kind(v), kinds[v]);
+    }
+
+    // weights a layer, inputs a visit
+    let layer_w: Vec<RefWeights> = (0..24).map(|l| weights(kind_of(l), 500 + l as u64)).collect();
+    let layer_d: Vec<[DevBuf; 5]> = layer_w.iter().map(upload_weights).collect();
+    // one block table for every global visit: slot 0 on pages 3 and 1, slot 1 on pages 0 and 2 (a visit's pool holds 4 pages)
+    let table = BlockTable::from_host(&[vec![3, 1], vec![0, 2]], 2).unwrap();
+    let mut scratch = Scratch::with_shape(SHAPE, 32, 256).unwrap();
+    let mut rows_dev = Rows::with_capacity(32).unwrap();
+    let mut out = DevBuf::zeroed(32 * OUT_LD * 2).unwrap();
+    let mut cpu: Vec<Vec<RefSlot>> =
+        (0..48).map(|v| (0..2).map(|_| RefSlot::for_shape(SHAPE, kinds[v], true)).collect()).collect();
+    let mut len = [0usize; 2];
+    for step in 0..7usize {
+        // step 0: slot 0 decodes one row while slot 1 prefills 20; then 1-8 rows each
+        let counts = if step == 0 { [1, 20] } else { [1 + (step * 3) % 8, 1 + (step * 5 + 2) % 8] };
+        let rows: Vec<R> = [seg(0, len[0], counts[0]), seg(1, len[1], counts[1])].concat();
+        let n = rows.len();
+        let slots_h: Vec<i32> = rows.iter().map(|r| r.0 as i32).collect();
+        let pos_h: Vec<i32> = rows.iter().map(|r| r.1 as i32).collect();
+        rows_dev.upload_rb(&slots_h, &pos_h, SHAPE.default_rb(n), &st).unwrap();
+        // every row of a segment is kept, given at the segment's first row
+        let mut keep = vec![0i32; n];
+        keep[0] = counts[0] as i32;
+        keep[counts[0]] = counts[1] as i32;
+        let keep_dev = DevBuf::from_slice(&keep).unwrap();
+        for v in 0..48 {
+            let (kind, layer) = (kinds[v], order[v]);
+            let vseed = mix(600, v as u64);
+            let inp = step_in(kind, vseed, &rows);
+            let p = proj_of(kind, &inp);
+            let lw = lw_of(kind, &layer_d[layer]);
+            vs.prologue(v, &lw, &p, &rows_dev, &table, &mut scratch, &st).unwrap();
+            vs.attention(v, &p, &rows_dev, &table, &mut scratch, None, &mut out, OUT_LD, &st).unwrap();
+            vs.ring_write(v, &rows_dev, &scratch, &st).unwrap();
+            st.sync().unwrap();
+            let got = out.to_vec::<u16>().unwrap();
+            for (r, &(s, pos, var)) in rows.iter().enumerate() {
+                let x = row_in(kind, vseed, s, pos, var);
+                let o = cpu[v][s].push(&layer_w[layer], &x, pos);
+                let want = cpu[v][s].attend(&layer_w[layer], &o, &x, pos);
+                assert_attn(&format!("step {step} visit {v} ({kind:?}, layer {layer}) slot {s} pos {pos}"), &got[r * OUT_LD..r * OUT_LD + Q_ROW], &want);
+            }
+        }
+        if step == 3 {
+            // one step commits visit by visit (visits 11 and 12 included) instead of in one launch
+            for v in 0..48 {
+                vs.commit_visit(v, &rows_dev, Some(&keep_dev), &st).unwrap();
+            }
+        } else {
+            vs.commit(&rows_dev, Some(&keep_dev), &st).unwrap();
+        }
+        st.sync().unwrap();
+        len[0] += counts[0];
+        len[1] += counts[1];
+    }
+    let conv: Vec<Vec<u16>> = (0..48).map(|v| vs.conv(v).buf.to_vec::<u16>().unwrap()).collect();
+    for v in 0..48 {
+        for s in 0..2 {
+            let want: Vec<u16> = cpu[v][s].hist(len[s]).concat();
+            assert_eq!(want.len(), 3 * KV_ROW);
+            assert_bits(&format!("visit {v} slot {s} conv state"), &conv[v][s * 3 * KV_ROW..(s + 1) * 3 * KV_ROW], &want);
+        }
+    }
+    // the passes of a core layer have states of their own
+    assert!(conv[6] != conv[18] && conv[18] != conv[30], "the passes of layer 6 hold the same conv state");
+}
+
+/// The int8 page of the Mini: 256 tokens of 8 heads x (128 values + 1 exponent byte), 264,192 bytes for K and again for V.
+#[test]
+fn kv8_page_is_264192_bytes_at_the_mini() {
+    if SHAPE != Shape::MINI {
+        return;
+    }
+    assert_eq!(SHAPE.page_bytes(), 264_192);
+    assert_eq!(SHAPE.layer_page_bytes(), 528_384);
+    assert_eq!(8 * SHAPE.kv8_token_bytes(), 16_512);
+    if !device_available() {
+        return;
+    }
+    let kv = PagedKv::new(SHAPE, 3).unwrap();
+    assert_eq!(kv.bytes(), 2 * 3 * 264_192);
+    assert_eq!(kv.k.bytes(), 3 * 264_192);
+}
+}
+    };
+}
+
+battery!(small, Shape::SMALL, "testdata/gpu/golden_inkling2_attn.txt");
+battery!(mini, Shape::MINI, "testdata/gpu/golden_inkling2_loop_attn.txt");
