@@ -89,8 +89,12 @@ struct Layer {
 }
 
 fn synth(d: &MoeDims, bits: usize, seed: u64) -> Layer {
+    synth_cb(d, bits, Codebook::Mcg, seed)
+}
+
+fn synth_cb(d: &MoeDims, bits: usize, cb: Codebook, seed: u64) -> Layer {
     let mk = |k, n, tag: u64| -> Vec<LoadedGroup> {
-        (0..d.experts).map(|e| synth_group(k, n, bits, Codebook::Mcg, seed * 1000 + tag * 100 + e as u64)).collect()
+        (0..d.experts).map(|e| synth_group(k, n, bits, cb, seed * 1000 + tag * 100 + e as u64)).collect()
     };
     Layer {
         gate: mk(d.hidden, d.inter, 1),
@@ -286,6 +290,34 @@ fn prefill_equals_decode_and_rows_are_invariant() {
                     &st,
                 );
                 same_bits("row alone", &one, &dec[t * d.hidden..(t + 1) * d.hidden]);
+            }
+        }
+    }
+}
+
+/// The mul1 codebook (the Mini's) at 4 and 5 bits, the prefill softcap gate/up kernel's new instantiations: the prefill path equals the decode path
+/// bit for bit, row counts on both sides of the decode window and the 16-row tiles, in the three plan modes, uniform and hot routing.
+#[test]
+fn mul1_prefill_equals_decode_at_k4_and_k5() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let d = small_dims();
+    let mut r = Rng(24);
+    for bits in [4usize, 5] {
+        let l = synth_cb(&d, bits, Codebook::Mul1, 20 + bits as u64);
+        let ex = bank(&l, &d, None);
+        let mut s = Scratch::new(&d, 300);
+        for (parallel, fused) in [(false, false), (true, false), (true, true)] {
+            s.pf.use_parallel_plan(parallel);
+            s.pf.use_fused_groups(fused);
+            for rows in [1usize, 7, 16, 17, 128, 129, 300] {
+                for hot in [false, true] {
+                    let x = rand_bf16(&mut r, rows * d.hidden, 1.5);
+                    let (pick, wts) = picks(&mut r, rows, &d, hot);
+                    let dec = decode(&ex, &mut s, &x, &pick, &wts, rows, &st);
+                    let pf = prefill(&ex, &mut s, &x, &pick, &wts, rows, &st);
+                    same_bits(&format!("mul1 K{bits} rows={rows} hot={hot} parallel={parallel} fused={fused}"), &pf, &dec);
+                }
             }
         }
     }

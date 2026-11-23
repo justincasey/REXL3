@@ -790,15 +790,16 @@ GB_EXPORT int gb_moe_pf_gateup(const void* xs0, const void* xs1, const void* tp0
 }
 
 // gb_moe_pf_gateup with Inkling 2's softcapped activation (inkling2_act.cuh, the decode epilogue gb_moe_gateup_epilogue_softcap's
-// expression), for the mcg codebook (codebook 1) at every width. gate_cap, up_cap > 0.
+// expression), for the mcg codebook (codebook 1) at every width and for the mul1 codebook (codebook 2) at 4 and 5 bits (K2 = 8, 10: the
+// widths of the Mini's experts, whose pack carries the mul1 marker). The mcg instantiations are the Small's, unchanged. gate_cap, up_cap > 0.
 // grid_a / grid_b / grid_c: the blocks along the items of the 1-, 2- and 3-4-tile launches (the most items each class can hold, see PrefillScratch's
 // class_grid), at most cap. The launches' work is the same; only the empty blocks of an oversized grid go.
 GB_EXPORT int gb_moe_pf_gateup_softcap(const void* xs0, const void* xs1, const void* tp0, const void* tp1, const void* items,
                                        const void* nitems, const void* svh_g, const void* svh_u, const void* suh_d, void* xd, int K, int N,
                                        int bits, int codebook, int sk, int wk, int cap, int grid_a, int grid_b, int grid_c, float gate_cap,
                                        float up_cap, void* stream) {
-    if (!gemm_args_ok(K, N, bits, codebook, sk, wk, cap) || codebook != 1 || !(gate_cap > 0.0f) || !(up_cap > 0.0f) || !xs0 || !xs1 ||
-        !tp0 || !tp1 || !items || !nitems || !svh_g || !svh_u || !suh_d || !xd)
+    if (!gemm_args_ok(K, N, bits, codebook, sk, wk, cap) || (codebook != 1 && codebook != 2) || !(gate_cap > 0.0f) || !(up_cap > 0.0f) ||
+        !xs0 || !xs1 || !tp0 || !tp1 || !items || !nitems || !svh_g || !svh_u || !suh_d || !xd)
         return (int)cudaErrorInvalidValue;
     if (grid_a < 1 || grid_b < 1 || grid_c < 1) return (int)cudaErrorInvalidValue;
     GuArgs a{static_cast<const uint32_t*>(xs0), static_cast<const uint32_t*>(xs1), static_cast<const uint64_t*>(tp0),
@@ -810,21 +811,22 @@ GB_EXPORT int gb_moe_pf_gateup_softcap(const void* xs0, const void* xs1, const v
     a.gy[2] = grid_c;
     cudaStream_t st = gb_stream(stream);
     int rc = 0;
-#define GB_G(K2_)                                                                                                       \
-    if (2 * bits == K2_) {                                                                                              \
+#define GB_G(K2_, CB_)                                                                                                  \
+    if (2 * bits == K2_ && codebook == CB_) {                                                                           \
         GuArgs c = a;                                                                                                   \
         c.items = a.items + 2 * cap;                                                                                    \
         c.nitems = a.nitems + 2;                                                                                        \
-        rc = launch_gateup<K2_, 1, 4, 1>(c, st);                                                                        \
+        rc = launch_gateup<K2_, CB_, 4, 1>(c, st);                                                                      \
         c.items = a.items + cap;                                                                                        \
         c.nitems = a.nitems + 1;                                                                                        \
-        if (!rc) rc = launch_gateup<K2_, 1, 2, 1>(c, st);                                                               \
+        if (!rc) rc = launch_gateup<K2_, CB_, 2, 1>(c, st);                                                             \
         c.items = a.items;                                                                                              \
         c.nitems = a.nitems;                                                                                            \
-        if (!rc) rc = launch_gateup<K2_, 1, 1, 1>(c, st);                                                               \
+        if (!rc) rc = launch_gateup<K2_, CB_, 1, 1>(c, st);                                                             \
         return rc;                                                                                                      \
     }
-    GB_G(2) GB_G(4) GB_G(6) GB_G(8) GB_G(10) GB_G(12) GB_G(14) GB_G(16)
+    GB_G(2, 1) GB_G(4, 1) GB_G(6, 1) GB_G(8, 1) GB_G(10, 1) GB_G(12, 1) GB_G(14, 1) GB_G(16, 1)
+    GB_G(8, 2) GB_G(10, 2)
 #undef GB_G
     return (int)cudaErrorInvalidValue;
 }
