@@ -237,6 +237,11 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // alone, graph == eager, preprocessing equal to the Hugging Face image processor byte for byte) and its serving path (encoder
     // service, splice into the prefill embeddings; record bench/records/<date>-vision-smoke).
     "vision_inkling2_loop",
+    // Inkling 2 Mini's block drafter (`families::inkling2_loop::{draft, model, backend}`, `gb_cuda::inkling2::dspark::mini`): the taps of the
+    // forward at visits 5, 23, 41 and the final norm, the drafter's context from prefill and committed rows, its proposals, its state in the
+    // prefix cache's snapshots. Drafts only propose: record bench/records/<date>-spec-exact (gate `spec`: drafted == serial on every
+    // property, the serial path's dump and logits hashes unchanged) and <date>-spec-cache.
+    "dspark_inkling2_loop",
 ];
 
 /// Components of `required` that are not built, in the order given.

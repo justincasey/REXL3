@@ -199,7 +199,8 @@ mod tests {
         assert!(!fam.tensor_parallel() && fam.prefix_cache());
         assert_eq!((plan.layers.len(), plan.mtp_layers.len()), (24, 3));
         assert!(plan.layers.iter().all(|l| l.mixer == Mixer::Gqa && l.ffn == Ffn::Moe));
-        assert_eq!((plan.chat_format, plan.drafters.clone()), ("inkling2", vec!["copy"]));
+        // the block drafter is built (record spec-exact): `--spec dspark` and `copy` are offered
+        assert_eq!((plan.chat_format, plan.drafters.clone()), ("inkling2", vec!["dspark", "copy"]));
         let v = plan.vision.clone().unwrap();
         assert_eq!((v.tower, v.patch_size, v.merge_size, v.out_hidden, v.image_token_id), (VISION_TOWER, 20, 2, 2304, 200_054));
         // every component the engine runs on is built (the forward and the short convolutions with the oracle comparison of the

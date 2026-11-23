@@ -59,23 +59,26 @@ fn spec_tokens() -> Result<usize, ModelError> {
     }
 }
 
-/// With a budget policy, `REXL3_INKLING2_LOOP_SPEC_LEARN=1` lets the budget read its class priors and margin table from the traffic the
-/// engine sees instead of the frozen tables measured on other models (`gb_spec::measured`): the number of drafts a request is offered
-/// then depends on what the server ran before it, never what text it gets, and never a byte of a reply.
+/// With a budget policy the budget reads its class priors and margin table from the traffic the engine sees (on by default; `0` freezes them
+/// at the tables measured on other models, `gb_spec::measured`): the number of drafts a request is offered then depends on what the server
+/// ran before it, never what text it gets, and never a byte of a reply. Measured: the frozen priors keep drafting on prose that the block
+/// drafter predicts at 0.14 (a loss of 12 %), the learnt ones stop (`bench/records/*-spec-speed`).
 pub const ENV_SPEC_LEARN: &str = "REXL3_INKLING2_LOOP_SPEC_LEARN";
 
-/// The env knob that picks how many of the offered drafts ride in the verify window: `fixed` (every offered draft rides, the engine's legacy
-/// budget over a flat cost), or one of the engine's budget policies by name (`curve`, `plan`, ...), which weigh the measured round cost
-/// ([`round_cost`]) against each stream's own acceptance. Replies are the same bytes under every policy.
+/// The env knob that picks how many of the offered drafts ride in the verify window: the engine's `plan` budget by default (a stream is
+/// drafted only when its measured acceptance and the round cost say the round pays, and is asked for the depth that pays), `fixed` (every
+/// offered draft rides, the engine's legacy budget over a flat cost) or another budget policy by name (`curve`, `margin`, `scored`). The
+/// costs are [`round_cost`]. Replies are the same bytes under every policy.
 pub const ENV_SPEC_POLICY: &str = "REXL3_INKLING2_LOOP_SPEC_POLICY";
 
-/// The budget policy the environment names (`None`: fixed).
+/// The budget policy the environment names (`None`: fixed; the default is `plan`).
 fn spec_policy() -> Result<Option<BudgetPolicy>, ModelError> {
     match std::env::var(ENV_SPEC_POLICY) {
-        Ok(v) if !v.is_empty() && v != "fixed" => BudgetPolicy::parse(&v)
+        Ok(v) if v == "fixed" => Ok(None),
+        Ok(v) if !v.is_empty() => BudgetPolicy::parse(&v)
             .map(Some)
             .ok_or_else(|| ModelError::Config(format!("{ENV_SPEC_POLICY}={v:?}: fixed, curve, plan, margin or scored"))),
-        _ => Ok(None),
+        _ => Ok(Some(BudgetPolicy::Plan)),
     }
 }
 
@@ -571,7 +574,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     let engine = Engine::new(backend, admission, EngineConfig { max_rows: window, max_drafts, cost, drafting }, make);
     let engine = if cache.enabled() { engine.with_prefix_cache(interactive_prefix_config_from_env()?) } else { engine };
     let policy = spec_policy()?;
-    let learn = std::env::var(ENV_SPEC_LEARN).is_ok_and(|v| !v.is_empty() && v != "0");
+    let learn = !matches!(std::env::var(ENV_SPEC_LEARN).as_deref(), Ok("0" | "off" | "false" | "no"));
     let engine = match policy {
         Some(p) if drafting => engine.with_budget(p, round_cost(sp.drafter)).with_learning(learn),
         _ => engine,
