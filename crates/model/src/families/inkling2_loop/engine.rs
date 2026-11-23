@@ -563,6 +563,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
             );
         }
         boot::mark("drafter_loaded", Some(gib(weights + state)));
+        super::bootmem::stage("drafter_loaded");
     }
     // the tower, after the rank's weights (its bytes were taken out of the plan)
     let tower = match vision_options(o) {
