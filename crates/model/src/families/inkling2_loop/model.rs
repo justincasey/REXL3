@@ -55,6 +55,10 @@ use gb_cuda::moe_prefill::PrefillScratch;
 use gb_cuda::rt::HostStage;
 use gb_cuda::graph::{fork, join, wait};
 use gb_cuda::rt::Event;
+use gb_cuda::inkling2::dspark::mini::{
+    MiniDraftWeights, MiniDrafter, MiniHostDrafter, MiniTargetTables, TAPS as DRAFT_TAPS, TAP_ROW as DRAFT_TAP_ROW,
+};
+use gb_cuda::inkling2::dspark::{CommitSeg, DraftError, DrafterOptions, PlaneFmt, ProposeOpts, ProposeReq, DRAFTS};
 use gb_cuda::{glue, CudaError, DevBuf, Stream};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -208,6 +212,27 @@ struct Pending {
 
 type Seg = (usize, usize, usize, usize);
 
+/// A draft error as the rank's: a device error is the device's, a refusal a request error.
+fn draft_err(e: DraftError) -> ModelError {
+    match e {
+        DraftError::Cuda(c) => ModelError::Cuda(c),
+        DraftError::Refused(why) => ModelError::Request(format!("inkling2_loop drafter: {why}")),
+    }
+}
+
+/// The rank's block drafter ([`Inkling2LoopRank::attach_drafter`]): its weights, state and scratch, `embed_norm` as bf16 (a proposal's
+/// anchor row), and the step's taps (`[rows][4][2304]` bf16, every row of the last prefill chunk or window: the partial block entering
+/// visits 5, 23 and 41 as stored, and the final norm's output), from which a prefill chunk and a commit feed the drafter's context.
+struct RankDraft {
+    d: MiniDrafter,
+    embed_norm: DevBuf,
+    taps: DevBuf,
+    /// `tap_of[visit]`: the tap the partial block entering `visit` fills (the last tap, the final norm's output, has no visit).
+    tap_of: Vec<Option<usize>>,
+    /// Proposals one call takes (the drafter's `max_reqs`).
+    max_reqs: usize,
+}
+
 /// A zeroed buffer of `bytes`, counted in `total`.
 fn alloc(bytes: u64, total: &mut u64) -> Result<DevBuf, CudaError> {
     *total += bytes;
@@ -274,6 +299,8 @@ pub struct Inkling2LoopRank {
     len: Vec<usize>,
     /// The prefix cache's snapshot slots ([`Inkling2LoopRank::enable_snapshots`]); `None` without a cache.
     snaps: Option<snapshot::SnapPool>,
+    /// The block drafter ([`Inkling2LoopRank::attach_drafter`]); `None` without one, and then no tap is written and nothing runs.
+    draft: Option<RankDraft>,
     pending: Option<Pending>,
     /// The first error a call that cannot return one hit (`commit`, `end_slot`): reported by the next `flush`.
     error: Option<ModelError>,
@@ -425,6 +452,7 @@ impl Inkling2LoopRank {
             live: vec![false; slots],
             len: vec![0; slots],
             snaps: None,
+            draft: None,
             cfg,
             opts,
             sched,
@@ -526,6 +554,9 @@ impl Inkling2LoopRank {
         }
         self.len[slot] = 0;
         self.live[slot] = true;
+        if let Some(dr) = self.draft.as_mut() {
+            dr.d.reset_slot(slot);
+        }
         Ok(())
     }
 
@@ -616,6 +647,16 @@ impl Inkling2LoopRank {
     /// Applies the commits of the last window (see the module doc). Must run before anything uploads a new row plan.
     fn apply_pending(&mut self) -> Result<(), ModelError> {
         let Some(p) = self.pending.take() else { return Ok(()) };
+        // the drafter takes the kept rows' taps now: the window's are still in the buffer (the next step overwrites them)
+        let feed: Vec<CommitSeg> = p
+            .segs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(slot, row0, _, first))| {
+                p.keep[i].map(|k| CommitSeg { slot, pos0: first, rows: k, tap_row0: row0 })
+            })
+            .collect();
+        self.feed_drafter(&feed)?;
         let mut keep = vec![0i32; self.rows.rows()];
         let mut cds = Vec::new();
         for (i, &(slot, row0, _, _)) in p.segs.iter().enumerate() {
@@ -739,6 +780,8 @@ impl Inkling2LoopRank {
         let par = window && self.overlap;
         let (vl, lctl, lws) = (&self.vlanes, &mut self.lane_ctl, &mut self.lane_ws);
         let mut planes = dump_ops.map(|_| Planes::default());
+        let mut taps = self.draft.as_mut().map(|d| (&mut d.taps, &d.tap_of));
+        let tap_ld = DRAFT_TAP_ROW * 2;
         let ops = dump_ops == Some(true);
         // SAFETY: every pointer is a live device buffer of at least `n` rows of the sizes given
         unsafe {
@@ -783,6 +826,12 @@ impl Inkling2LoopRank {
             }
             if let Some(pl) = planes.as_mut() {
                 grab(st, &b.res[p], n * h * 2, &mut pl.hidden)?;
+            }
+            // the drafter's feature: the partial block entering this visit, as stored
+            if let Some((t, of)) = taps.as_mut() {
+                if let Some(k) = of[v] {
+                    t.copy_2d_from(k * h * 2, tap_ld, &b.res[p], 0, h * 2, h * 2, n, st)?;
+                }
             }
             // the four messages of this core layer from the previous pass's bank
             if vis.messages {
@@ -1020,6 +1069,9 @@ impl Inkling2LoopRank {
         // the final mix and norm
         let srcs: Vec<&DevBuf> = blocks.iter().map(|&i| &b.res[i]).chain([&b.res[p]]).collect();
         mix(&srcs, None, &w.output_query, &[&w.norm], &mut [&mut b.xq], n, h, h, h, st)?;
+        if let Some((t, _)) = taps.as_mut() {
+            t.copy_2d_from((DRAFT_TAPS - 1) * h * 2, tap_ld, &b.xq, 0, h * 2, h * 2, n, st)?;
+        }
         Ok(planes)
     }
 
@@ -1103,6 +1155,9 @@ impl Inkling2LoopRank {
         for &(slot, _, n, first) in &segs {
             self.len[slot] = first + n;
         }
+        let feed: Vec<CommitSeg> =
+            segs.iter().map(|&(slot, row0, rows, pos0)| CommitSeg { slot, pos0, rows, tap_row0: row0 }).collect();
+        self.feed_drafter(&feed)?;
         if let Some(pl) = planes {
             self.write_dump(b, &segs, pl)?;
         }
@@ -1340,6 +1395,141 @@ impl Inkling2LoopRank {
         });
         std::fs::write(stem.with_extension("json"), meta.to_string()).map_err(io)?;
         Ok(())
+    }
+}
+
+/// The block drafter (plan step 4.6): its attachment, the commit of the rows the target kept, and the proposals.
+impl Inkling2LoopRank {
+    /// Uploads the drafter (its weights folded into the target's EXL3 unembed), allocates its state and scratch for this rank's slots and
+    /// pages and the taps buffer, and turns the tap writes of the forward on. Returns the device bytes the drafter holds: its weights, then
+    /// its state and scratch and the taps buffer. Once per rank; `max_reqs` is the most proposals one call takes (at most the slots).
+    pub fn attach_drafter(&mut self, host: &MiniHostDrafter, max_reqs: usize) -> Result<(u64, u64), ModelError> {
+        if self.draft.is_some() {
+            return Err(ModelError::Config("inkling2_loop: the drafter is attached twice".into()));
+        }
+        let (h, visits) = (self.d.hidden, self.d.visits);
+        let ids = &self.cfg.mtp.target_layer_ids;
+        let (last, visit_taps) = ids.split_last().ok_or_else(|| ModelError::Config("inkling2_loop: the drafter taps nothing".into()))?;
+        if *last != visits || visit_taps.len() + 1 != DRAFT_TAPS || visit_taps.iter().any(|&t| t >= visits) {
+            return Err(ModelError::Config(format!(
+                "inkling2_loop: the drafter is built for {DRAFT_TAPS} taps ending at the final norm (visit {visits}), the config names {ids:?}"
+            )));
+        }
+        let mut tap_of = vec![None; visits];
+        for (k, &v) in visit_taps.iter().enumerate() {
+            tap_of[v] = Some(k);
+        }
+        let w = MiniDraftWeights::upload(host, &self.w.unembed, &self.st)
+            .map_err(|e| ModelError::Config(format!("inkling2_loop drafter upload: {e}")))?;
+        self.st.sync()?;
+        let weight_bytes = w.bytes();
+        // `embed_norm` as the bf16 the drafter's anchor row reads: the f32 copy is its widening, so the narrowing is exact
+        let mut f = vec![0f32; h];
+        self.w.embed_norm_f32.download(&mut f)?;
+        let bits: Vec<u16> = f.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
+        let embed_norm = DevBuf::from_slice(&bits)?;
+        let slots = self.opts.slots;
+        let max_reqs = max_reqs.clamp(1, slots);
+        let o = DrafterOptions { slots, pages: self.opts.kv_pages, max_reqs, max_context: self.opts.max_context, plane: PlaneFmt::Int8 };
+        let d = MiniDrafter::new(w, o).map_err(|e| ModelError::Config(format!("inkling2_loop drafter: {e}")))?;
+        let rows = self.opts.prefill_rows.max(self.opts.window_rows);
+        let taps = DevBuf::zeroed(rows * DRAFT_TAP_ROW * 2)?;
+        let state_bytes = d.bytes() + taps.bytes() as u64;
+        self.draft = Some(RankDraft { d, embed_norm, taps, tap_of, max_reqs });
+        self.buffer_bytes += state_bytes;
+        Ok((weight_bytes, state_bytes))
+    }
+
+    /// Whether this rank runs the block drafter.
+    pub fn has_drafter(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// Commits rows of the last step to the drafter (their taps are in the taps buffer). A slot whose drafter context does not reach the
+    /// rows (it was reset after a refusal) is skipped: it drafts again at its next sequence. A commit the drafter refuses costs that slot
+    /// its drafts the same way, never a reply (said once, here). A device error is the rank's.
+    fn feed_drafter(&mut self, segs: &[CommitSeg]) -> Result<(), ModelError> {
+        let Some(dr) = self.draft.as_mut() else { return Ok(()) };
+        let segs: Vec<CommitSeg> = segs.iter().filter(|g| dr.d.kv.book(g.slot).len >= g.pos0).copied().collect();
+        if segs.is_empty() {
+            return Ok(());
+        }
+        match dr.d.commit(&segs, &dr.taps, DRAFT_TAP_ROW, &self.table, &self.st) {
+            Ok(()) => Ok(()),
+            Err(DraftError::Cuda(e)) => Err(ModelError::Cuda(e)),
+            Err(DraftError::Refused(why)) => {
+                for g in &segs {
+                    dr.d.reset_slot(g.slot);
+                }
+                eprintln!(
+                    "rexl3 level=warn event=inkling2_loop_drafter_commit_refused segs={segs:?} reason=\"{why}\" (these slots draft again at \
+                     their next sequence)"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Why `slot` cannot draft a block now whose anchor is at `pos` (None: it can): the drafter's context must end exactly there and hold
+    /// what the block reads. Applies the commits of the last window first.
+    pub fn draft_refusal(&mut self, slot: usize, pos: usize) -> Result<Option<String>, ModelError> {
+        self.apply_pending()?;
+        let Some(dr) = self.draft.as_ref() else { return Ok(Some("this rank runs no drafter".into())) };
+        if slot >= self.opts.slots || !self.live[slot] {
+            return Ok(Some(format!("slot {slot} is not live")));
+        }
+        let len = dr.d.kv.book(slot).len;
+        if len != pos {
+            return Ok(Some(format!("the drafter's context of slot {slot} ends at {len}, the anchor is at {pos}")));
+        }
+        Ok(dr.d.refuse(slot))
+    }
+
+    /// Seven greedy drafts for each `(slot, anchor, position)` whose drafter context ends at its anchor ([`Inkling2LoopRank::draft_refusal`]);
+    /// `None` for a request the drafter cannot serve now (its context is behind, or it was refused). One call for up to `max_reqs` of them.
+    pub fn propose(&mut self, reqs: &[(usize, u32, usize)]) -> Result<Vec<Option<[u32; DRAFTS]>>, ModelError> {
+        self.apply_pending()?;
+        self.upload_table()?;
+        let mut out: Vec<Option<[u32; DRAFTS]>> = vec![None; reqs.len()];
+        let slots = self.opts.slots;
+        let live = &self.live;
+        let Some(dr) = self.draft.as_mut() else { return Err(ModelError::Request("this rank runs no drafter".into())) };
+        let asks: Vec<(usize, ProposeReq)> = reqs
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(slot, _, pos))| {
+                slot < slots && live[slot] && dr.d.kv.book(slot).len == pos && dr.d.refuse(slot).is_none()
+            })
+            .map(|(i, &(slot, anchor, _))| (i, ProposeReq { slot, anchor }))
+            .collect();
+        for part in asks.chunks(dr.max_reqs) {
+            let pr: Vec<ProposeReq> = part.iter().map(|x| x.1).collect();
+            let t = MiniTargetTables { embed: &self.w.embed, embed_norm: &dr.embed_norm, unembed: &self.w.unembed };
+            let res = dr.d.propose(&pr, &t, &self.table, &ProposeOpts::default(), &self.st).map_err(draft_err)?;
+            for ((i, _), tokens) in part.iter().zip(res.tokens) {
+                out[*i] = Some(tokens);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The taps of the last step's first `rows` rows, `[rows][4][2304]` bf16 (tests: what the forward wrote for the drafter).
+    pub fn read_taps(&mut self, rows: usize) -> Result<Vec<u16>, ModelError> {
+        self.st.sync()?;
+        let dr = self.draft.as_ref().ok_or_else(|| ModelError::Request("this rank runs no drafter".into()))?;
+        let mut out = vec![0u16; rows * DRAFT_TAP_ROW];
+        dr.taps.download_range(0, &mut out)?;
+        Ok(out)
+    }
+
+    /// The drafter's committed length of `slot` (None without a drafter).
+    pub fn draft_len(&self, slot: usize) -> Option<usize> {
+        self.draft.as_ref().map(|d| d.d.kv.book(slot).len)
+    }
+
+    /// The drafter itself (tests: its state against a reference).
+    pub fn drafter(&self) -> Option<&MiniDrafter> {
+        self.draft.as_ref().map(|d| &d.d)
     }
 }
 

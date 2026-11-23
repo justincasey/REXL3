@@ -63,9 +63,11 @@ pub const REQUIRED: &[&str] = &[
 /// when it is built ([`drafters`]).
 pub const DRAFTER: &str = "dspark_inkling2_loop";
 
-/// The drafters an engine of this family offers: the block drafter when its component is built, and the copy drafter.
+/// The drafters an engine of this family offers: the block drafter when its component is built (or, for a bring-up run, when
+/// `REXL3_ALLOW_UNGATED_COMPONENTS=1` says the gates are not recorded yet), and the copy drafter.
 pub fn drafters() -> Vec<&'static str> {
-    if crate::family::BUILT_COMPONENTS.contains(&DRAFTER) {
+    let ungated = std::env::var("REXL3_ALLOW_UNGATED_COMPONENTS").as_deref() == Ok("1");
+    if crate::family::BUILT_COMPONENTS.contains(&DRAFTER) || ungated {
         vec!["dspark", "copy"]
     } else {
         vec!["copy"]

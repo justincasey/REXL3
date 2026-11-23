@@ -19,7 +19,9 @@
 //! The fixed bytes of a slot are [`super::super::memory::snapshot_bytes`]: 168,919,040 B of rings and 1,916,928 B of conv state,
 //! 170,835,968 B, checked against the plan at [`Inkling2LoopRank::enable_snapshots`].
 
-use super::{DevBuf, Inkling2LoopRank, KvError, ModelError};
+use super::{draft_err, DevBuf, Inkling2LoopRank, KvError, ModelError};
+use gb_cuda::inkling2::dspark::mini::MiniDrafter;
+use gb_cuda::inkling2::dspark::SlotBook;
 use crate::families::inkling2_loop::memory;
 use gb_cuda::inkling2::conv;
 use gb_cuda::inkling2_attn::{LayerKind, Ring};
@@ -27,11 +29,12 @@ use gb_cuda::inkling2_attn::{LayerKind, Ring};
 /// The window a sliding visit reads back: the positions before a row that its attention reaches.
 const WINDOW: usize = 1024;
 
-/// A held snapshot: the tokens it covers and the pages it holds a reference to.
+/// A held snapshot: the tokens it covers, the pages it holds a reference to and the drafter's book of the slot (None without a drafter).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SnapMeta {
     len: usize,
     pages: Vec<u32>,
+    book: Option<SlotBook>,
 }
 
 /// The snapshot slots: one device buffer of `held.len()` slots of `bytes` each.
@@ -49,11 +52,13 @@ struct Layout {
     out_conv: usize,
     rings: usize,
     visits: usize,
+    /// The drafter's part (its two rings and `f_rnn`, [`MiniDrafter::save_slot`]), last in the slot; 0 without a drafter.
+    draft: usize,
 }
 
 impl Layout {
     fn total(&self) -> usize {
-        self.rings * self.ring + self.visits * (self.kv_conv + 2 * self.out_conv)
+        self.rings * self.ring + self.visits * (self.kv_conv + 2 * self.out_conv) + self.draft
     }
 }
 
@@ -79,6 +84,7 @@ impl Inkling2LoopRank {
             out_conv: conv::STATE_ROWS * self.d.hidden * 2,
             rings,
             visits: self.d.visits,
+            draft: if self.draft.is_some() { MiniDrafter::slot_snapshot_bytes() } else { 0 },
         }
     }
 
@@ -93,7 +99,7 @@ impl Inkling2LoopRank {
             return Err(ModelError::Config(format!("inkling2_loop: snapshot slots enabled twice or with {slots} slots")));
         }
         let bytes = self.snapshot_bytes();
-        let priced = memory::snapshot_bytes(&self.cfg, false);
+        let priced = memory::snapshot_bytes(&self.cfg, self.draft.is_some());
         if bytes as u64 != priced {
             return Err(ModelError::Config(format!(
                 "inkling2_loop: a snapshot holds {bytes} bytes, the memory model priced {priced}"
@@ -122,8 +128,9 @@ impl Inkling2LoopRank {
     }
 
     /// Copies (`save`) or restores (`!save`) `slot`'s ring, conv and output-conv state to or from snapshot slot `idx`, in the order of
-    /// the module doc: the rings in visit order, then each visit's three conv states.
-    fn move_state(&mut self, slot: usize, idx: usize, save: bool) -> Result<(), ModelError> {
+    /// the module doc: the rings in visit order, each visit's three conv states, then the drafter's rings and `f_rnn`. A save returns the
+    /// drafter's book; a restore sets it to `book`.
+    fn move_state(&mut self, slot: usize, idx: usize, save: bool, book: Option<SlotBook>) -> Result<Option<SlotBook>, ModelError> {
         let lay = self.snap_layout();
         let st = &self.st;
         let pool = self.snaps.as_mut().expect("snapshots enabled");
@@ -147,8 +154,17 @@ impl Inkling2LoopRank {
             mv(&mut self.attn_state[v], slot * lay.out_conv, lay.out_conv, &mut off)?;
             mv(&mut self.mlp_state[v], slot * lay.out_conv, lay.out_conv, &mut off)?;
         }
-        debug_assert_eq!(off, (idx + 1) * pool.bytes);
-        Ok(())
+        debug_assert_eq!(off + lay.draft, (idx + 1) * pool.bytes);
+        let mut saved = None;
+        if let Some(dr) = self.draft.as_mut() {
+            if save {
+                saved = Some(dr.d.save_slot(slot, &mut pool.buf, off, st).map_err(draft_err)?);
+            } else {
+                let b = book.ok_or_else(|| ModelError::Request("a snapshot without the drafter's book restored into a drafting rank".into()))?;
+                dr.d.load_slot(slot, &pool.buf, off, b, st).map_err(draft_err)?;
+            }
+        }
+        Ok(saved)
     }
 
     /// A snapshot of `slot` after its first `len` tokens (the pending commits applied first): its state into a free snapshot slot and
@@ -171,9 +187,14 @@ impl Inkling2LoopRank {
                 self.tables.blocks_of(slot).len()
             )));
         }
-        self.move_state(slot, idx, true)?;
+        // a drafter that is not at the snapshot's length (a slot it was refused) is no state to restore: no snapshot of it
+        if self.draft.as_ref().is_some_and(|dr| dr.d.kv.book(slot).len != len) {
+            eprintln!("rexl3 level=warn event=inkling2_loop_snapshot_skipped slot={slot} len={len} reason=\"the drafter's context is not at the snapshot's length\"");
+            return Ok(None);
+        }
+        let book = self.move_state(slot, idx, true, None)?;
         let pages = self.tables.retain_prefix(slot, need);
-        self.snaps.as_mut().expect("checked above").held[idx] = Some(SnapMeta { len, pages: pages.clone() });
+        self.snaps.as_mut().expect("checked above").held[idx] = Some(SnapMeta { len, pages: pages.clone(), book });
         Ok(Some((idx as u32, pages)))
     }
 
@@ -184,8 +205,8 @@ impl Inkling2LoopRank {
         self.check_slot(slot)?;
         self.apply_pending()?;
         let pool = self.snaps.as_ref().ok_or_else(|| ModelError::Request("the prefix cache is not enabled".into()))?;
-        match pool.held.get(snap as usize) {
-            Some(Some(m)) if m.len == len && m.pages == pages => {}
+        let book = match pool.held.get(snap as usize) {
+            Some(Some(m)) if m.len == len && m.pages == pages => m.book,
             other => {
                 return Err(ModelError::Request(format!(
                     "snapshot {snap} of {len} tokens and {} pages is not held (it holds {:?})",
@@ -193,7 +214,7 @@ impl Inkling2LoopRank {
                     other.as_ref().and_then(|o| o.as_ref()).map(|m| (m.len, m.pages.len()))
                 )))
             }
-        }
+        };
         self.end_slot(slot);
         let page = memory::PAGE_TOKENS as usize;
         let full = len / page;
@@ -224,8 +245,11 @@ impl Inkling2LoopRank {
                         kv.v.copy_within(dst * pb, src * pb, pb, &self.st)?;
                     }
                 }
+                if let Some(dr) = self.draft.as_mut() {
+                    dr.d.copy_plane_page(src as u32, dst as u32, &self.st).map_err(draft_err)?;
+                }
             }
-            self.move_state(slot, snap as usize, false)
+            self.move_state(slot, snap as usize, false, book).map(|_| ())
         })();
         if let Err(e) = run {
             self.end_slot(slot);

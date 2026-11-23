@@ -17,7 +17,10 @@ use super::vision::LoopSplice;
 use crate::error::ModelError;
 use crate::forward::Candidates;
 use crate::rows::RowBatch;
-use gb_engine::{Backend, BackendError, CacheBudget, Captured, CutStep, ImageSpan, PrefillStep, PrefixCaps, PrefixHandle, RowOutput, RowRequest};
+use gb_engine::{
+    Backend, BackendError, CacheBudget, Captured, CutStep, ImageSpan, PrefillStep, PrefixCaps, PrefixHandle, Proposal, ProposeRequest,
+    RowOutput, RowRequest,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A slice that resumes at `done` ends at the next multiple of `chunk` (one absolute grid whatever the pieces).
@@ -62,6 +65,15 @@ pub trait LoopRank {
     /// The rank's CUDA-graph cache counters; `None` for a rank without graphs.
     fn graph_counters(&self) -> Option<gb_engine::GraphCounters> {
         None
+    }
+    /// Whether the rank runs the block drafter.
+    fn has_drafter(&self) -> bool {
+        false
+    }
+    /// Seven greedy drafts for each `(slot, anchor, position of the anchor)` the drafter can serve now (its context ends at the anchor);
+    /// `None` for the others. One call for all of them.
+    fn propose(&mut self, reqs: &[(usize, u32, usize)]) -> Result<Vec<Option<Vec<u32>>>, ModelError> {
+        Ok(vec![None; reqs.len()])
     }
 }
 
@@ -441,6 +453,34 @@ impl<R: LoopRank> Backend for Inkling2LoopBackend<R> {
                 self.record(&format!("commit of slot {slot}"), &e);
             }
         }
+    }
+
+    /// The block drafter's drafts for each stream whose drafter context ends at its anchor (the token not yet fed, at `tokens.len() - 1`),
+    /// one rank call for all of them; a stream the drafter cannot serve now gets `None` (the engine goes on without drafts for it). Every
+    /// block is cut to the stream's `max`. A drafting error costs this round its drafts, never a reply.
+    fn propose_batch_scored(&mut self, reqs: &[ProposeRequest]) -> Vec<Option<Proposal>> {
+        let mut out: Vec<Option<Proposal>> = vec![None; reqs.len()];
+        if self.dead() || reqs.is_empty() || !self.rank.has_drafter() {
+            return out;
+        }
+        let asks: Vec<(usize, u32, usize)> =
+            reqs.iter().map(|r| (r.slot, r.tokens.last().copied().unwrap_or(0), r.tokens.len().saturating_sub(1))).collect();
+        match self.rank.propose(&asks) {
+            Ok(blocks) if blocks.len() == reqs.len() => {
+                for ((o, b), r) in out.iter_mut().zip(blocks).zip(reqs) {
+                    if let Some(tokens) = b {
+                        let n = r.max.min(tokens.len());
+                        *o = Some(Proposal { tokens: tokens[..n].to_vec(), ..Default::default() });
+                    }
+                }
+            }
+            Ok(blocks) => {
+                let e = ModelError::Request(format!("{} drafted blocks for {} requests", blocks.len(), reqs.len()));
+                self.record("drafting", &e);
+            }
+            Err(e) => self.record("drafting", &e),
+        }
+        out
     }
 
     fn release(&mut self, slot: usize) {

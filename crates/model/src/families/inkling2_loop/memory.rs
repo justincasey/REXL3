@@ -33,6 +33,12 @@ pub const ACTIVATION_RESERVE: u64 = 5 << 30;
 pub const SLOT_WINDOW_ROWS: usize = 8;
 /// Candidates a row returns at most (the vocabulary top-k's limit).
 pub const MAX_CANDIDATES: usize = 64;
+/// Proposals one drafter call takes at most (the drafter's `max_reqs`); more streams run as further calls.
+pub const DRAFT_MAX_REQS: usize = 4;
+/// Bytes of the drafter's EXL3 workspace (the widest launch's input rotation over the commit's 512-row chunks, a block of
+/// [`DRAFT_MAX_REQS`] requests and the Markov head): measured at boot (`bench/records/*-spec-exact`), because the workspace is a
+/// function of the kernels' plans, not of the config.
+pub const DRAFT_WORKSPACE_BYTES: u64 = 8 << 20;
 /// Completed AttnRes blocks and partials a forward holds beyond the config's `layers / block` blocks: the running partial, the next
 /// one, the prelude's partial every pass restarts from, and the message bank of the previous pass (one block and its final partial).
 pub const RESIDUAL_EXTRA: u64 = 5;
@@ -79,6 +85,23 @@ pub fn draft_ring_bytes(cfg: &Inkling2LoopConfig) -> u64 {
 /// Per-slot bytes of the drafter: its rings and `f_rnn` (one hidden row).
 pub fn draft_slot_bytes(cfg: &Inkling2LoopConfig) -> u64 {
     draft_ring_bytes(cfg) + cfg.mtp.hidden as u64 * BF16
+}
+
+/// Bytes of the drafter's fold of its Markov head into the target's unembed: `fold_w` `[201,088][256]` and `fold_b` `[201,088]`, bf16.
+pub fn draft_fold_bytes(cfg: &Inkling2LoopConfig) -> u64 {
+    (cfg.vocab.next_multiple_of(128) * (cfg.mtp.markov_rank + 1)) as u64 * BF16
+}
+
+/// The drafter's resident weights: the pack's tensors ([`super::weights::weight_bytes`]) and the fold ([`draft_fold_bytes`]).
+pub fn draft_weight_bytes(cfg: &Inkling2LoopConfig, bits: &super::weights::PackBits) -> u64 {
+    super::weights::weight_bytes(cfg, bits).drafter + draft_fold_bytes(cfg)
+}
+
+/// The drafter's scratch for [`DRAFT_MAX_REQS`] proposals at `max_context` (`gb_cuda::inkling2::dspark::mini::planned_bytes` less its state):
+/// the commit's rows, a block's activations and attention partials, the base logits, the Markov step, and the EXL3 workspace.
+pub fn draft_scratch_bytes(max_context: usize) -> u64 {
+    use gb_cuda::inkling2::dspark::mini as m;
+    m::scratch_fixed_bytes() + DRAFT_MAX_REQS as u64 * m::scratch_bytes_per_req(max_context) + DRAFT_WORKSPACE_BYTES
 }
 
 /// Per-slot bytes of every visit's conv history (the last `kernel - 1` raw inputs of the four streams).
@@ -158,6 +181,7 @@ pub fn step_items(cfg: &Inkling2LoopConfig, opts: &MemoryOptions) -> Result<Vec<
     if opts.mtp {
         // every row of the widest step leaves its target features for the drafter's commit
         items.push(("draft_taps", rows * d.draft_tap_row as u64 * BF16));
+        items.push(("draft_scratch", draft_scratch_bytes(opts.max_context)));
     }
     Ok(items)
 }

@@ -13,13 +13,15 @@
 //! window rule: the pages of one full window first), and the capacity line says what it took (`prefix_entries`, `prefix_pages`,
 //! `prefix_gib`, `prefix_reach_tokens`).
 //!
-//! **What is not served.** The engine serves one rank and no drafts, and keeps no cache for images: [`refuse_unsupported`] names each
-//! one asked for (a drafter, a pool-page cache, a prefix cache with images, a tensor-parallel group, a KV format other than int8)
-//! instead of ignoring the flag.
+//! **Drafting.** `--spec dspark` runs the pack's block drafter (`mtp.safetensors`: weights folded into the target's unembed, per-slot rings, a
+//! plane of the pool's pages, the taps the forward writes at visits 5, 23, 41 and the final norm), `--spec auto` the same with the copy
+//! drafter for the streams it cannot serve, `--spec copy` the copy drafter alone, `--spec none` nothing. Drafts change speed, never a byte
+//! of a reply (`gates.py spec`). **What is not served** is refused by name ([`refuse_unsupported`]): a pool-page cache, a prefix cache with
+//! images, the drafter with images, a tensor-parallel group, a KV format other than int8.
 
 use super::backend::{Inkling2LoopBackend, LoopRank};
 use super::config::Inkling2LoopConfig;
-use super::memory::{self, SLOT_WINDOW_ROWS};
+use super::memory::{self, DRAFT_MAX_REQS, SLOT_WINDOW_ROWS};
 use super::model::{Inkling2LoopRank, ModelOptions};
 use super::weights::{self, PackBits};
 use super::vision::{self, LoopEncoder};
@@ -32,7 +34,8 @@ use crate::memory::{MemoryOptions, VisionOptions};
 use crate::plan::{choose_slots, plan_memory_cached_windowed, CacheRequest, MemoryPlan};
 use crate::rows::RowBatch;
 use crate::serve::{gib, interactive_prefix_config_from_env, FeatureBudget, PrefixCacheOption, ServeOptions};
-use gb_engine::{boot, Engine, EngineConfig, NoDrafts, ServeEngine};
+use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts, ServeEngine};
+use gb_spec::mode::SpecMode;
 use gb_sched::{CostModel, MemoryProfile, ModelMemory};
 use std::sync::Arc;
 
@@ -41,6 +44,21 @@ pub const PREFILL_ROWS_MAX: usize = 4096;
 /// Drafts one stream may offer a round (a slot's window is the anchor and these); the engine config's bound, unused without drafts.
 const MAX_DRAFTS: usize = SLOT_WINDOW_ROWS - 1;
 
+/// The env knob that caps the drafts a stream offers a round (1 to 7, the block's 7 by default): the depth experiments of
+/// `bench/records/*-spec-speed` set it; the served default is the block.
+pub const ENV_SPEC_TOKENS: &str = "REXL3_INKLING2_LOOP_SPEC_TOKENS";
+
+/// The drafts a stream may offer a round: the block's 7, or what [`ENV_SPEC_TOKENS`] says.
+fn spec_tokens() -> Result<usize, ModelError> {
+    match std::env::var(ENV_SPEC_TOKENS) {
+        Ok(v) if !v.is_empty() => match v.parse::<usize>() {
+            Ok(n) if (1..=MAX_DRAFTS).contains(&n) => Ok(n),
+            _ => Err(ModelError::Config(format!("{ENV_SPEC_TOKENS}={v:?}: a number of drafts from 1 to {MAX_DRAFTS}"))),
+        },
+        _ => Ok(MAX_DRAFTS),
+    }
+}
+
 /// The plan of the rank.
 #[derive(Clone, Debug)]
 pub struct ServePlan {
@@ -48,13 +66,21 @@ pub struct ServePlan {
     pub model: ModelOptions,
     pub profile: MemoryProfile,
     pub plan: MemoryPlan,
-    /// The weights the rank loads (the tower's and the drafter's are not loaded).
+    /// The weights the rank loads (the tower's is not loaded here; the drafter's are, when it drafts).
     pub weight_bytes: u64,
+    /// Whether the block drafter is loaded and runs (`--spec dspark|auto`): its weights, state, taps and plane are priced.
+    pub drafter: bool,
     pub free_after_weights: u64,
     /// Serving images: the tower's weights and one image's encode buffers (0 without images).
     pub tower_bytes: u64,
     /// Serving images: the features of the images in flight (0 without images).
     pub vision_reserve: u64,
+}
+
+/// Whether these options run the block drafter: `--spec dspark|auto` with drafting on, except `auto` beside images (which is the copy
+/// drafter alone, said at boot: [`refuse_unsupported`] refuses `dspark` with images).
+pub fn dspark_wanted(o: &ServeOptions) -> bool {
+    o.drafting && o.spec.uses_dspark() && super::drafters().contains(&"dspark") && !(o.vision.is_some() && o.spec == SpecMode::Auto)
 }
 
 /// The rows of a prefill chunk for these options.
@@ -103,11 +129,15 @@ pub fn refuse_images_without_tower(o: &ServeOptions, inv: &inventory::PackInvent
 
 /// What this engine does not serve, refused by name: a flag that is silently ignored would let an operator believe it runs.
 pub fn refuse_unsupported(o: &ServeOptions) -> Result<(), ModelError> {
-    if o.drafting {
-        return Err(ModelError::Config(format!(
-            "Inkling 2 Mini: --spec {} asks for drafts, and this engine serves without a drafter; pass --spec none",
-            o.spec
-        )));
+    if o.drafting && o.spec == SpecMode::Mtp {
+        return Err(ModelError::Config("Inkling 2 Mini: --spec mtp: this pack has a block drafter, not an MTP head; pass --spec dspark".into()));
+    }
+    if o.drafting && o.spec == SpecMode::Dspark && o.vision.is_some() {
+        return Err(ModelError::Config(
+            "Inkling 2 Mini: --spec dspark with images is not built (the drafter's context from image rows is unproven); pass --no-vision \
+             or --spec none|copy"
+                .into(),
+        ));
     }
     if o.prefix_pool {
         return Err(ModelError::Config(
@@ -137,13 +167,15 @@ pub fn cache_request(o: &ServeOptions) -> CacheRequest {
     }
 }
 
-/// The key namespace of this pack's snapshots: the pack's identity (its fingerprint), the KV format, the page size and the window
-/// of the rings. A different pack or cache format is a different namespace, so entries are never shared across them.
-pub fn prefix_namespace(pack_fingerprint: &str) -> u64 {
+/// The key namespace of this pack's snapshots: the pack's identity (its fingerprint), the KV format, the page size, the window of the
+/// rings and whether the snapshot carries the block drafter's state (its layout differs). A different pack or cache format is a different
+/// namespace, so entries are never shared across them.
+pub fn prefix_namespace(pack_fingerprint: &str, drafter: bool) -> u64 {
     let text = format!(
-        "rexl3-inkling2-loop-prefix-cache-v1|{pack_fingerprint}|kv=int8|page={}|ring={}|state=bf16-rings+bf16-conv",
+        "rexl3-inkling2-loop-prefix-cache-v1|{pack_fingerprint}|kv=int8|page={}|ring={}|state=bf16-rings+bf16-conv|drafter={}",
         memory::PAGE_TOKENS,
-        gb_cuda::inkling2_attn::RING_ROWS
+        gb_cuda::inkling2_attn::RING_ROWS,
+        if drafter { "dspark-rings+frnn" } else { "none" }
     );
     text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
@@ -160,6 +192,11 @@ pub fn kv_dtype() -> Result<String, ModelError> {
     Ok(d.name().to_string())
 }
 
+/// The block drafter's resident weights: the pack's tensors and the fold of its Markov head into the unembed.
+pub fn drafter_weight_bytes(cfg: &Inkling2LoopConfig, bits: &PackBits) -> u64 {
+    memory::draft_weight_bytes(cfg, bits)
+}
+
 /// The plan from `free` bytes (the memory the box offers before the weights are read).
 pub fn plan_with_free(
     cfg: &Inkling2LoopConfig,
@@ -168,14 +205,15 @@ pub fn plan_with_free(
     cuda_free: u64,
     host: Option<&MemInfo>,
 ) -> Result<ServePlan, ModelError> {
-    let weight_bytes = loaded_weight_bytes(cfg, bits);
+    let drafter = dspark_wanted(o);
+    let weight_bytes = loaded_weight_bytes(cfg, bits) + if drafter { drafter_weight_bytes(cfg, bits) } else { 0 };
     let max_context = o.max_model_len.min(cfg.model_max_length);
     let mo0 = ModelOptions { slots: 1, kv_pages: 1, max_context, prefill_rows: prefill_rows(o), window_rows: o.window_rows };
     let mem = MemoryOptions {
         window_rows: mo0.window_rows,
         prefill_rows: mo0.prefill_rows,
         max_context,
-        mtp: false,
+        mtp: drafter,
         vision: None,
         trees: false,
     };
@@ -198,7 +236,7 @@ pub fn plan_with_free(
             cap(slots),
             vr,
             cache_request(o),
-            memory::snapshot_bytes(cfg, false),
+            memory::snapshot_bytes(cfg, drafter),
             0,
             max_context as u64,
         )
@@ -225,7 +263,7 @@ pub fn plan_with_free(
             "inkling2_loop: --prefix-cache on, and the plan leaves {:.2} GiB beside the KV pool: not enough for a cache (a snapshot slot is \
              {:.0} MiB); lower --max-model-len or --slots, lower the floor (REXL3_MEMORY_FLOOR_GIB) or start with --prefix-cache auto|off",
             gib(p.spare_bytes),
-            memory::snapshot_bytes(cfg, false) as f64 / 1048576.0
+            memory::snapshot_bytes(cfg, drafter) as f64 / 1048576.0
         )));
     }
     // the pool holds the cache's pages on top of the pages admission hands out
@@ -237,6 +275,7 @@ pub fn plan_with_free(
         profile,
         plan: choice.plan,
         weight_bytes,
+        drafter,
         free_after_weights: free,
         tower_bytes: tower,
         vision_reserve,
@@ -258,7 +297,7 @@ pub fn capacity_line(sp: &ServePlan, o: &ServeOptions) -> String {
     format!(
         "rexl3 event=inkling2_loop_plan slots={} max_context={} kv_pages={} kv_tokens={} kv_gib={:.2} lanes_at_max_context={} \
          weights_gib={:.2} free_after_gib={:.2} floor_gib={:.2} reserve_gib={:.2} state_mib_per_slot={:.1} kv_bytes_per_token={} \
-         kv_dtype=int8 drafter=none prefix_cache={} prefix_entries={} prefix_pages={} prefix_gib={:.2} prefix_reach_tokens={} \
+         kv_dtype=int8 drafter={} prefix_cache={} prefix_entries={} prefix_pages={} prefix_gib={:.2} prefix_reach_tokens={} \
          spare_gib={:.2} tower_gib={:.2} vision_reserve_gib={:.2}",
         sp.model.slots,
         sp.model.max_context,
@@ -272,6 +311,7 @@ pub fn capacity_line(sp: &ServePlan, o: &ServeOptions) -> String {
         gib(p.engine_reserve_bytes),
         p.state_bytes_per_slot as f64 / 1048576.0,
         sp.profile.kv_bytes_per_token(),
+        if sp.drafter { "dspark" } else { "none" },
         if p.cache.enabled() { "on" } else { "off" },
         p.cache.snapshot_slots,
         p.cache.page_blocks,
@@ -284,6 +324,12 @@ pub fn capacity_line(sp: &ServePlan, o: &ServeOptions) -> String {
 }
 
 impl LoopRank for Inkling2LoopRank {
+    fn has_drafter(&self) -> bool {
+        Inkling2LoopRank::has_drafter(self)
+    }
+    fn propose(&mut self, reqs: &[(usize, u32, usize)]) -> Result<Vec<Option<Vec<u32>>>, ModelError> {
+        Ok(Inkling2LoopRank::propose(self, reqs)?.into_iter().map(|b| b.map(|a| a.to_vec())).collect())
+    }
     fn vocab_size(&self) -> usize {
         Inkling2LoopRank::vocab_size(self)
     }
@@ -341,6 +387,10 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     refuse_images_without_tower(o, &inv)?;
     let w = bind::bind(cfg, &inv).map_err(|e| ModelError::Config(e.to_string()))?;
     let bits = w.census().pack_bits().map_err(ModelError::Config)?;
+    if dspark_wanted(o) {
+        // the pack's drafter against the kernels' geometry, before any weight is read
+        super::draft::DraftGeometry::from_config(cfg).map_err(ModelError::Config)?;
+    }
     let sp = plan_rank(cfg, &bits, o)?;
     if sp.model.slots < sp.requested_slots {
         eprintln!("rexl3 event=slots_shrunk requested={} granted={}", sp.requested_slots, sp.model.slots);
@@ -350,7 +400,8 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     boot::fact("slots", sp.model.slots.to_string());
     boot::fact("kv_pages", sp.plan.kv_blocks.to_string());
     boot::fact("kv_tokens", sp.plan.kv_tokens.to_string());
-    boot::fact("spec", "none".to_string());
+    boot::fact("spec", o.spec.to_string());
+    boot::fact("drafter", if sp.drafter { "dspark" } else { "none" });
     // the capacity line's cache is what the plan carved out; the boot facts and the log say it again, and why when it is off
     let cache = sp.plan.cache;
     if cache.enabled() {
@@ -377,17 +428,39 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     let dw = device::load(cfg, &fam.dir, &ck, &inv, &w).map_err(|e| {
         crate::serve::allocation_error("the weights", e, sp.weight_bytes, o.floor_bytes, MemInfo::read().as_ref())
     })?;
-    if dw.bytes != sp.weight_bytes {
+    let target_planned = sp.weight_bytes - if sp.drafter { drafter_weight_bytes(cfg, &bits) } else { 0 };
+    if dw.bytes != target_planned {
         eprintln!(
             "rexl3 level=warn event=inkling2_loop_weights_differ planned={} loaded={} delta={} \
              (the plan's weight model and the loader disagree: fix engine::loaded_weight_bytes or device::load, the plan prices the loaded bytes)",
-            sp.weight_bytes,
+            target_planned,
             dw.bytes,
-            sp.weight_bytes as i64 - dw.bytes as i64
+            target_planned as i64 - dw.bytes as i64
         );
     }
     boot::mark("weights_loaded", Some(gib(dw.bytes)));
-    let rank = Inkling2LoopRank::new(cfg.clone(), dw, sp.model.clone())?;
+    let mut rank = Inkling2LoopRank::new(cfg.clone(), dw, sp.model.clone())?;
+    if sp.drafter {
+        let t = std::time::Instant::now();
+        let host = super::draft::load(&fam.dir, &inv, &w.drafter).map_err(ModelError::Config)?;
+        let (weights, state) = rank.attach_drafter(&host, DRAFT_MAX_REQS)?;
+        let planned = drafter_weight_bytes(cfg, &bits);
+        eprintln!(
+            "rexl3 event=inkling2_loop_drafter_loaded weight_bytes={weights} planned_weight_bytes={planned} state_and_scratch_bytes={state} \
+             slots={} pages={} plane=int8 load_s={:.2}",
+            sp.model.slots,
+            sp.model.kv_pages,
+            t.elapsed().as_secs_f64()
+        );
+        if weights != planned {
+            eprintln!(
+                "rexl3 level=warn event=inkling2_loop_drafter_weights_differ planned={planned} loaded={weights} delta={} (fix \
+                 memory::draft_weight_bytes: the plan prices the loaded bytes)",
+                planned as i64 - weights as i64
+            );
+        }
+        boot::mark("drafter_loaded", Some(gib(weights + state)));
+    }
     // the tower, after the rank's weights (its bytes were taken out of the plan)
     let tower = match vision_options(o) {
         Some(v) => {
@@ -408,7 +481,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     };
     let mut backend = Inkling2LoopBackend::new(rank, sp.model.prefill_rows, sp.model.slots, sp.model.window_rows)?;
     if cache.enabled() {
-        backend = backend.with_prefix_cache(prefix_namespace(&crate::fingerprint::fingerprint(&ck)), cache)?;
+        backend = backend.with_prefix_cache(prefix_namespace(&crate::fingerprint::fingerprint(&ck), sp.drafter), cache)?;
     }
     let admission = sp
         .plan
@@ -417,14 +490,18 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     let window = sp.model.window_rows;
     let cost = CostModel::from_table(vec![(1, 1.0), (window, 1.0)]);
     boot::mark("kv_planned", Some(gib(sp.plan.kv_tokens * sp.profile.kv_bytes_per_token())));
-    let engine = Engine::new(
-        backend,
-        admission,
-        EngineConfig { max_rows: window, max_drafts: MAX_DRAFTS, cost, drafting: false },
-        Box::new(|| Box::new(NoDrafts)),
-    );
+    // the copy drafter serves the streams the block drafter cannot (`auto`), or alone (`copy`)
+    let copy = o.drafting && o.spec.uses_copy();
+    let drafting = sp.drafter || copy;
+    let max_drafts = spec_tokens()?;
+    let make: Box<dyn Fn() -> Box<dyn Drafter>> = if copy {
+        Box::new(move || Box::new(gb_spec::CopyDrafter::new(8, max_drafts)))
+    } else {
+        Box::new(|| Box::new(NoDrafts))
+    };
+    let engine = Engine::new(backend, admission, EngineConfig { max_rows: window, max_drafts, cost, drafting }, make);
     let engine = if cache.enabled() { engine.with_prefix_cache(interactive_prefix_config_from_env()?) } else { engine };
-    boot::fact("spec_budget", "none");
+    boot::fact("spec_budget", if drafting { format!("fixed, {max_drafts} drafts") } else { "none".to_string() });
     // the encoder is published only now that the engine exists: a request that carries an image cannot arrive before
     if let (Some((enc, v)), Some(slot)) = (tower, o.vision.as_ref()) {
         let _ = slot.set(Arc::new(crate::serve::VisionService::new(Box::new(enc), v.max_image_tokens)));
@@ -587,10 +664,29 @@ mod tests {
     fn what_the_engine_does_not_serve_is_refused_by_name() {
         let ok = options(1, 4096);
         assert!(refuse_unsupported(&ok).is_ok());
+        // the drafters: copy, the block drafter and auto are served; an MTP head is not this pack's; the block drafter with images is not built
+        for spec in [gb_spec::SpecMode::Copy, gb_spec::SpecMode::Dspark, gb_spec::SpecMode::Auto, gb_spec::SpecMode::None] {
+            let mut o = ok.clone();
+            o.drafting = true;
+            o.spec = spec;
+            assert!(refuse_unsupported(&o).is_ok(), "{spec:?}");
+            let offered = super::super::drafters().contains(&"dspark");
+            assert_eq!(dspark_wanted(&o), offered && matches!(spec, gb_spec::SpecMode::Dspark | gb_spec::SpecMode::Auto), "{spec:?}");
+        }
         let mut o = ok.clone();
         o.drafting = true;
-        o.spec = gb_spec::SpecMode::Copy;
-        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("--spec copy asks for drafts"));
+        o.spec = gb_spec::SpecMode::Mtp;
+        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("--spec mtp"));
+        o.spec = gb_spec::SpecMode::Dspark;
+        o.vision = Some(Default::default());
+        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("--spec dspark with images is not built"));
+        // `auto` beside images is the copy drafter alone: no drafter loaded, nothing refused
+        o.spec = gb_spec::SpecMode::Auto;
+        assert!(refuse_unsupported(&o).is_ok() && !dspark_wanted(&o));
+        // `--no-drafts` wins over any mode
+        o.drafting = false;
+        o.vision = None;
+        assert!(!dspark_wanted(&o));
         // images are served: the tower is not refused, and the cache is served: it is not refused either
         let mut o = ok.clone();
         o.vision = Some(Default::default());
@@ -600,9 +696,13 @@ mod tests {
         assert!(refuse_unsupported(&o).is_ok());
         o.prefix_cache = PrefixCacheOption::Mib(2048);
         assert!(refuse_unsupported(&o).is_ok());
-        // a cache with a drafter, a pool-page cache and a cache with images are not built
+        // the cache carries the block drafter's state (its rings and `f_rnn` ride in the snapshot, its plane pages with the target's)
         o.drafting = true;
-        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("asks for drafts"));
+        for spec in [gb_spec::SpecMode::Dspark, gb_spec::SpecMode::Auto, gb_spec::SpecMode::Copy] {
+            o.spec = spec;
+            assert!(refuse_unsupported(&o).is_ok(), "{spec:?}");
+        }
+        // a pool-page cache and a cache with images are not built
         let mut o = ok.clone();
         o.prefix_cache = PrefixCacheOption::On;
         o.prefix_pool = true;
@@ -672,8 +772,10 @@ mod tests {
 
     #[test]
     fn the_prefix_namespace_follows_the_pack() {
-        let a = prefix_namespace("sha256:aa");
-        assert_eq!(a, prefix_namespace("sha256:aa"));
-        assert_ne!(a, prefix_namespace("sha256:bb"));
+        let a = prefix_namespace("sha256:aa", false);
+        assert_eq!(a, prefix_namespace("sha256:aa", false));
+        assert_ne!(a, prefix_namespace("sha256:bb", false));
+        // a snapshot that carries the drafter's state is another layout
+        assert_ne!(a, prefix_namespace("sha256:aa", true));
     }
 }
