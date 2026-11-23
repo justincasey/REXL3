@@ -22,6 +22,7 @@ pub mod bind;
 pub mod config;
 pub mod device;
 pub mod dims;
+pub mod draft;
 pub mod engine;
 pub mod inventory;
 pub mod memory;
