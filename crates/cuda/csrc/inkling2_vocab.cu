@@ -166,3 +166,31 @@ GB_EXPORT int gb_inkling2_vocab_topk_merge(const void* exch, int ranks, int rows
                         static_cast<const float*>(exch), ranks, rows, k, static_cast<float*>(vals), static_cast<int*>(idx));
     return GB_CHECK_LAUNCH();
 }
+
+// ---- the logit epilogue of an EXL3 unembed -------------------------------------------------------------------------------------------------
+// The Mini's unembed is a dense EXL3 linear that stores raw fp32 logits z (the numerics notes U6: z = fp32(h . U^T)); this finishes them in place:
+// cap * tanh(z / cap) where the global column col_base + c is below `valid`, -inf from there on (the padding columns). It is the
+// expression of the bf16 linear's mode 3 (inkling2_linear.cu: `e.cap * tanhf(v / e.cap)`), compiled with the same flags, so the same z gives
+// the same bits.
+namespace {
+
+__global__ void __launch_bounds__(256) epilogue_kernel(float* __restrict__ logits, int ld, int n, int rows, float cap, int col_base, int valid) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
+    const int col = blockIdx.x * 256 + threadIdx.x, row = blockIdx.y;
+    if (col >= n || row >= rows) return;
+    float* p = logits + (size_t)row * ld + col;
+    const float ninf = __int_as_float(0xff800000);
+    *p = col_base + col < valid ? cap * tanhf(*p / cap) : ninf;
+}
+
+}  // namespace
+
+// logits [rows, ld] f32, n columns a row, finished in place (see above). rows <= 65,535.
+GB_EXPORT int gb_inkling2_logit_epilogue(void* logits, int ld, int n, int rows, float cap, int col_base, int valid, void* stream) {
+    if (rows < 0 || rows > 65535 || n <= 0 || ld < n || col_base < 0 || !(cap > 0.f) || !logits) return (int)cudaErrorInvalidValue;
+    if (rows == 0) return 0;
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), epilogue_kernel, dim3((unsigned)((n + 255) / 256), (unsigned)rows), dim3(256), 0,
+                        gb_stream(stream), static_cast<float*>(logits), ld, n, rows, cap, col_base, valid);
+    return GB_CHECK_LAUNCH();
+}

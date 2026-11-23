@@ -5,9 +5,13 @@
 //! Layouts: `x` bf16 `[m, ldx]` (the first `k` columns used), `w` bf16 `[n, k]` row-major (the checkpoint's `[out, in]`; a TP slice is a
 //! contiguous row range, or a column slice copied out at load), `y` `[m, ldy]` per [`LinOut`]. Constraints: `k % 32 == 0`,
 //! `ldx % 8 == 0`, 16-byte aligned `x` and `w`. No scratch.
+//!
+//! The Mini's 6-bit attention, unembed and vision tensors are dense EXL3 groups, not bf16 matrices: [`exl3_project`] launches one (the
+//! decode kernel up to 128 rows, the large-row kernel above, the same bits for every row) and `vocab::unembed_exl3` finishes the unembed.
 #![allow(clippy::too_many_arguments)]
 
 use super::{check, INVALID};
+use crate::exl3_linear::{Dtype, Exl3Weights, MAX_DECODE_ROWS};
 use crate::rt::{CudaError, DevBuf, Stream};
 
 mod ffi {
@@ -219,4 +223,58 @@ pub fn l2_warm(buf: &DevBuf, bytes: usize, st: &Stream) -> Result<(), CudaError>
     }
     // SAFETY: `buf` is a live device allocation of at least `bytes` bytes; the kernel only reads it
     unsafe { check(ffi::gb_inkling2_l2_warm(buf.ptr(), bytes as i64, st.raw())) }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Dense EXL3 linears (the Mini's 6-bit attention, unembed and vision tensors)
+
+/// What a dense EXL3 projection stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exl3Out {
+    /// bf16 `y` (every projection that feeds another op).
+    Bf16,
+    /// f32 `y`, unrounded (the unembed's raw logits).
+    F32,
+}
+
+impl Exl3Out {
+    fn dtype(self) -> Dtype {
+        match self {
+            Exl3Out::Bf16 => Dtype::BF16,
+            Exl3Out::F32 => Dtype::F32,
+        }
+    }
+}
+
+/// Bytes of the workspace [`exl3_project`] needs for `rows` rows of `w`: the decode path's up to 128 rows, the large-row path's above.
+pub fn exl3_workspace_bytes(w: &Exl3Weights, rows: usize) -> usize {
+    if rows <= MAX_DECODE_ROWS {
+        w.workspace_bytes(rows)
+    } else {
+        w.big_workspace_bytes(rows)
+    }
+}
+
+/// `y [rows, w.n] = layer(x [rows, w.k])` for one dense EXL3 tensor (each of `wq_du`, `wk_dv`, `wv_dv`, `wo_ud`, `gate_attn`, `wr_du`, the
+/// unembed and the vision linears has its own `suh` and `svh`, so each is its own launch: there is nothing to fuse). `x` is bf16, contiguous.
+/// Up to 128 rows run the decode kernel and above that the large-row kernel; the two give every row the same bits (`exl3_big.rs` contract),
+/// so a prefill chunk, a verify window and a single decode row agree bit for bit. `ws` needs [`exl3_workspace_bytes`] bytes (its contents on
+/// entry do not matter). Asynchronous on `st`.
+pub fn exl3_project(
+    w: &Exl3Weights,
+    x: &DevBuf,
+    y: &mut DevBuf,
+    rows: usize,
+    out: Exl3Out,
+    ws: &mut DevBuf,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if rows <= MAX_DECODE_ROWS {
+        w.forward(x, y, rows, Dtype::BF16, out.dtype(), ws, st)
+    } else {
+        w.forward_big(x, y, rows, Dtype::BF16, out.dtype(), ws, st)
+    }
 }

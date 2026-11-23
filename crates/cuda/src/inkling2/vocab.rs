@@ -8,8 +8,9 @@
 //! and every rank merges it ([`topk_merge`]) into the same `[rows, k]` ids and values. With one rank no exchange is needed.
 #![allow(clippy::too_many_arguments)]
 
-use super::linear::{linear, LinOut};
+use super::linear::{exl3_project, exl3_workspace_bytes, linear, Exl3Out, LinOut};
 use super::{check, INVALID, LOGIT_CAP, VOCAB_VALID};
+use crate::exl3_linear::Exl3Weights;
 use crate::rt::{CudaError, DevBuf, Stream};
 
 mod ffi {
@@ -36,6 +37,16 @@ mod ffi {
             k: i32,
             vals: *mut c_void,
             idx: *mut c_void,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_inkling2_logit_epilogue(
+            logits: *mut c_void,
+            ld: i32,
+            n: i32,
+            rows: i32,
+            cap: f32,
+            col_base: i32,
+            valid: i32,
             stream: *mut c_void,
         ) -> i32;
     }
@@ -88,6 +99,64 @@ pub fn unembed(
         LinOut::F32Softcap { cap: LOGIT_CAP, col_base: shard.base, valid: VOCAB_VALID },
         st,
     )
+}
+
+/// Columns of the Mini's EXL3 unembed: the 201,024-token vocabulary padded to a multiple of 128 (the 64 columns past `vocab_size` are
+/// padding the mask turns to `-inf`, like every column from [`VOCAB_VALID`]).
+pub const EXL3_COLUMNS: usize = 201_088;
+
+/// Finishes raw fp32 logits `[rows, ld]` in place: `cap * tanh(z / cap)` where the global column `col_base + c` is below `valid`, `-inf`
+/// from there on. The expression of the bf16 linear's `F32Softcap` mode, so the same `z` gives the same bits (tested). `rows <= 65,535`.
+pub fn logit_epilogue(
+    logits: &mut DevBuf,
+    ld: usize,
+    n: usize,
+    rows: usize,
+    cap: f32,
+    col_base: usize,
+    valid: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if n == 0 || ld < n || rows > 65_535 || logits.bytes() < ((rows - 1) * ld + n) * 4 || ld > i32::MAX as usize / rows.max(1) {
+        return Err(INVALID);
+    }
+    unsafe {
+        check(ffi::gb_inkling2_logit_epilogue(
+            logits.ptr(),
+            ld as i32,
+            n as i32,
+            rows as i32,
+            cap,
+            col_base as i32,
+            valid as i32,
+            st.raw(),
+        ))
+    }
+}
+
+/// The Mini's unembed (the port spec 3.12, the numerics notes U6): `logits [rows, n] f32 = 30 * tanh(z / 30)`, `z = fp32(h . U^T)` from the EXL3 head
+/// `w` (`n` = [`EXL3_COLUMNS`] for the pack's 6-bit head), `-inf` at columns `>= 200,058`. The raw logits are fp32 (not rounded to bf16
+/// first: HF's bf16 round creates argmax ties, the numerics notes U6), then the cap and the mask are applied in place by [`logit_epilogue`].
+/// `h` is bf16 `[rows, w.k]` (the final norm's output); `ws` serves `exl3_workspace_bytes(w, rows)`. One shard, so `logits` has `ld = w.n`.
+pub fn unembed_exl3(
+    w: &Exl3Weights,
+    h: &DevBuf,
+    logits: &mut DevBuf,
+    rows: usize,
+    ws: &mut DevBuf,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if ws.bytes() < exl3_workspace_bytes(w, rows) {
+        return Err(INVALID);
+    }
+    exl3_project(w, h, logits, rows, Exl3Out::F32, ws, st)?;
+    logit_epilogue(logits, w.n, w.n, rows, LOGIT_CAP, 0, VOCAB_VALID, st)
 }
 
 /// This rank's best `k` a row into its block of `exch` (and `-0.0` into the others when `fill`). `logits` `[rows, ld]` f32 over the
