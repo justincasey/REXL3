@@ -166,6 +166,24 @@ fn sum(items: &[(&'static str, u64)]) -> u64 {
     items.iter().map(|x| x.1).sum()
 }
 
+/// Bytes of EXL3 workspace the tower prices per tower row (on top of its listed buffers). Measured, not derived: the workspace of the
+/// largest call is a function of the kernels' plans, and `Inkling2VisionTower::scratch_allocated()` of a loaded tower read 72.1 MiB at
+/// 2,049 rows (8.7 KB of workspace a row; a lab record) and 568.5 MiB at 16,385 rows, the 4,096-token cap
+/// (7.8 KB a row; a lab record). The priced figure is the larger, so the model covers both points.
+pub const TOWER_WORKSPACE_BYTES_PER_ROW: u64 = 8_800;
+
+/// The tower's scratch for one image of `max_tokens` tokens: the listed buffers of its 16,385 rows (patches padded to 1,216 columns,
+/// the residual, the norm, q/k/v, attention, the MLP, one fp32 projection chunk) and the feature rows at the text width, then the
+/// measured EXL3 workspace ([`TOWER_WORKSPACE_BYTES_PER_ROW`]).
+pub fn tower_scratch_bytes(cfg: &Inkling2LoopConfig, max_tokens: usize) -> u64 {
+    let d = Dims::from_config(cfg);
+    let (w, m) = (d.vision_width as u64, cfg.vision.merge_size as u64);
+    let rows = m * m * max_tokens as u64 + 1;
+    // patches, per-row metadata (16 + 4 + 4), then hidden, normed, attn (3 w), qkv (3 w) and the MLP in bf16, the fp32 chunk
+    let per_row = d.patch_k_pad as u64 * BF16 + 16 + 4 + 4 + (6 * w + d.vision_mlp as u64) * BF16 + w * F32;
+    rows * (per_row + TOWER_WORKSPACE_BYTES_PER_ROW) + 4 + (rows / (m * m)) * d.out_hidden as u64 * BF16
+}
+
 /// Bytes of the vision tower's weights at its EXL3 width, from the config.
 pub fn vision_weight_bytes(cfg: &Inkling2LoopConfig, bits: &super::weights::PackBits) -> u64 {
     super::weights::weight_bytes(cfg, bits).vision
@@ -248,14 +266,9 @@ impl MemoryModel for Inkling2LoopMemory<'_> {
         let o = self.opts.vision?;
         let d = Dims::from_config(self.cfg);
         let tokens = o.max_image_tokens as u64;
-        // native patches of the largest image plus its CLS row, at the tower's width (residual, LN, q/k/v, attention, MLP)
-        let native = (self.cfg.vision.merge_size * self.cfg.vision.merge_size) as u64 * tokens + 1;
-        let w = d.vision_width as u64;
-        let per_native = (w * F32 + 6 * w * BF16 + d.vision_mlp as u64 * BF16) + d.patch_k as u64 * F32;
-        let merge = tokens * (d.merged + d.proj_hidden + d.out_hidden) as u64 * BF16;
         Some(VisionMemory {
             weight_bytes: Some(vision_weight_bytes(self.cfg, self.bits)),
-            encoder_scratch_bytes: native * per_native + merge,
+            encoder_scratch_bytes: tower_scratch_bytes(self.cfg, o.max_image_tokens),
             feature_bytes_per_image: tokens * d.out_hidden as u64 * BF16,
         })
     }
@@ -420,6 +433,15 @@ mod tests {
         // the memory-fit notes: the vision tower is 0.226 GiB
         assert_eq!(format!("{:.3}", tower.weight_bytes.unwrap() as f64 / GIB), "0.226");
         assert_eq!(tower.feature_bytes_per_image, 4096 * 2304 * 2);
+        // the scratch covers the measured points: 72.1 MiB at 2,049 rows (512 tokens) and 568.5 MiB at the 4,096-token cap, within 3 %
+        let mib = |b: u64| b as f64 / 1048576.0;
+        let (small, cap) = (mib(tower_scratch_bytes(&c, 512)), mib(tower.encoder_scratch_bytes));
+        assert!((72.1..72.1 * 1.03).contains(&small), "{small}");
+        assert!((568.5..568.5 * 1.03).contains(&cap), "{cap}");
+        // the structural part is the tower's own formula (the Small's buffer list with the Mini's feature width)
+        let rows = 4 * 4096 + 1;
+        let own = gb_cuda::inkling2::vision::Inkling2VisionTower::scratch_bytes(rows) as u64 - 4096 * 4608 * 2 + 4096 * 2304 * 2;
+        assert_eq!(tower.encoder_scratch_bytes, own + rows as u64 * TOWER_WORKSPACE_BYTES_PER_ROW);
         assert!(memory_profile(&c, &shipped_bits(), &opts(false)).unwrap().vision().is_none());
     }
 }

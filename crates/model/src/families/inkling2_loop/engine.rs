@@ -288,10 +288,11 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
                 crate::pack::Pack::open(&fam.dir).map_err(|e| ModelError::Config(format!("{}: {e}", fam.dir.display())))?;
             let enc = LoopEncoder::from_pack(&pack, cfg, o, FeatureBudget::new(sp.vision_reserve))?;
             eprintln!(
-                "rexl3 event=inkling2_loop_vision_loaded tokens={} planned_tower_gib={:.3} scratch_mib={:.1} features_reserve_gib={:.2}",
+                "rexl3 event=inkling2_loop_vision_loaded tokens={} planned_tower_gib={:.3} scratch_mib={:.1} scratch_bytes={} features_reserve_gib={:.2}",
                 v.max_image_tokens,
                 gib(sp.tower_bytes),
                 enc.scratch_allocated() as f64 / 1048576.0,
+                enc.scratch_allocated(),
                 gib(sp.vision_reserve)
             );
             Some((enc, v))

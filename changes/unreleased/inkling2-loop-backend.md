@@ -16,3 +16,5 @@
   (its weights and encode buffers come out of the memory plan, and the features of the images in flight are held back), publishes
   the encoder once the engine exists, and splices each image's 2,304-wide feature rows over its placeholder rows in the prefill
   chunks that meet it. A pack without the tower refuses images by name; `--no-vision` is unchanged.
+- The Inkling 2 Mini memory plan prices the image tower's encode buffers from the measured allocation of a loaded tower (568.5 MiB at the
+  4,096-token cap) instead of an estimate that was 27 MiB short.
