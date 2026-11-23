@@ -129,19 +129,20 @@ fn spec_policy_from(var: &dyn Fn(&str) -> Option<String>) -> Result<Option<Budge
 /// a lab bench tool on a server booted with `REXL3_ROUND_TRACE=1 REXL3_INKLING2_LOOP_CHAIN=0`
 /// (`bench/records/*-round-overhead`). The earlier table (synthetic cycled ids, `crates/model/tests/inkling2_loop_spec_timing.rs`) priced a
 /// window of real text at 60 to 70 % of its cost: real rows reach more distinct experts, so the window grows by about 3.4 ms a row at one
-/// stream (18.7 ms for 1 row, 42.5 for 8) where the table had 1.5. One stream's line blends the three kinds' served windows (they differ by a few percent with the text). Points not measured
+/// stream (18.7 ms for 1 row, 42.5 for 8) where the table had 1.5. One stream's line is the straight line through the served windows of the three kinds (they differ by a few percent with the text, and a table that
+/// charges code's eighth row at json's price trims code's last draft, which loses 5 % on code: measured). Points not measured
 /// (marked) are straight lines between their neighbours' measured ones. Without the block drafter (the copy drafter alone) the draft is free.
 fn round_cost(block_drafter: bool) -> RoundCost {
     // (streams, total rows, ms)
     const WINDOW_MS: [(usize, usize, f64); 33] = [
         (1, 1, 18.9),
-        (1, 2, 22.4), // between its neighbours
-        (1, 3, 25.9),
-        (1, 4, 29.5),
-        (1, 5, 32.6),
-        (1, 6, 35.8), // between its neighbours
-        (1, 7, 38.6),
-        (1, 8, 42.3),
+        (1, 2, 22.1), // a line of 3.15 ms a row (see above)
+        (1, 3, 25.2),
+        (1, 4, 28.4),
+        (1, 5, 31.5),
+        (1, 6, 34.7),
+        (1, 7, 37.8),
+        (1, 8, 41.0),
         (2, 2, 25.5),
         (2, 8, 46.9),
         (2, 9, 48.1),
