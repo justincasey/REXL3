@@ -63,12 +63,15 @@ fn env() -> Option<Env> {
 
 /// A rank over the pack, with the block drafter attached (for 4 requests a call) when `drafter`.
 fn rank(env: &Env, drafter: bool) -> Inkling2LoopRank {
+    rank_with(env, drafter, ModelOptions { slots: 4, kv_pages: 24, max_context: 4096, prefill_rows: 2000, window_rows: 8 })
+}
+
+fn rank_with(env: &Env, drafter: bool, opts: ModelOptions) -> Inkling2LoopRank {
     let cfg = Inkling2LoopConfig::from_json(&serde_json::from_str(&std::fs::read_to_string(env.dir.join("config.json")).unwrap()).unwrap())
         .unwrap();
     let (ck, inv) = inventory::scan(&env.dir).unwrap();
     let w = bind::bind(&cfg, &inv).unwrap();
     let dw = device::load(&cfg, &env.dir, &ck, &inv, &w).unwrap();
-    let opts = ModelOptions { slots: 4, kv_pages: 24, max_context: 4096, prefill_rows: 2000, window_rows: 8 };
     let mut rank = Inkling2LoopRank::new(cfg, dw, opts).unwrap();
     if drafter {
         let host = draft::load(&env.dir, &inv, &w.drafter).unwrap();
@@ -396,4 +399,137 @@ fn draft_equals_the_forced_replay() {
     for s in 0..3 {
         rank.end_slot(s);
     }
+}
+
+/// Seven proposals of `slot` alone at `pos`.
+fn propose_one(rank: &mut Inkling2LoopRank, slot: usize, anchor: u32, pos: usize) -> [u32; 7] {
+    rank.propose(&[(slot, anchor, pos)]).unwrap()[0].unwrap_or_else(|| panic!("slot {slot} has no drafts at {pos}"))
+}
+
+/// Prefills `p[from..to]` into `slot` (begun or restored) in chunks of at most 512 rows.
+fn prefill_range(rank: &mut Inkling2LoopRank, slot: usize, p: &[u32], from: usize, to: usize) {
+    let mut at = from;
+    while at < to {
+        let end = (at + 512).min(to);
+        rank.prefill_chunk(&batch(slot, &p[at..end], at), None).unwrap();
+        at = end;
+    }
+    rank.flush().unwrap();
+}
+
+/// The proposals of slots `a` and `b` (both at `pos`, anchor `anchor`): equal alone and together. Returns the block.
+fn equal_proposals(rank: &mut Inkling2LoopRank, a: usize, b: usize, pos: usize, anchor: u32, what: &str) -> [u32; 7] {
+    let pa = propose_one(rank, a, anchor, pos);
+    let pb = propose_one(rank, b, anchor, pos);
+    assert_eq!(pa, pb, "{what}: the drafts of slot {a} and slot {b} differ");
+    let both = rank.propose(&[(a, anchor, pos), (b, anchor, pos)]).unwrap();
+    assert!(both[0] == Some(pa) && both[1] == Some(pa), "{what}: the drafts differ inside one call: {both:?} against {pa:?}");
+    pa
+}
+
+/// One verify round of two slots in step: equal proposals, one window `[anchor, d1..d7]` of each (one call), the candidates of both equal, the
+/// greedy acceptance, the same commit on both. Returns the drafts, the accepted count and the target's next token.
+fn verify_round(rank: &mut Inkling2LoopRank, a: usize, b: usize, pos: usize, anchor: u32, what: &str) -> ([u32; 7], usize, u32) {
+    let drafts = equal_proposals(rank, a, b, pos, anchor, what);
+    let window: Vec<u32> = std::iter::once(anchor).chain(drafts).collect();
+    let c = rank.window_candidates(&RowBatch::from_requests(&[req(a, &window, pos), req(b, &window, pos)]), COUNT).unwrap();
+    let half = 8 * COUNT;
+    assert!(c.ids[..half] == c.ids[half..2 * half], "{what}: the candidate ids of the two slots' windows differ");
+    assert!(bytes_of(&c.vals[..half]) == bytes_of(&c.vals[half..2 * half]), "{what}: the candidate values of the two slots' windows differ");
+    let acc = (0..7).take_while(|&i| c.ids[i * COUNT] as u32 == drafts[i]).count();
+    let next = c.ids[acc * COUNT] as u32;
+    rank.commit(a, acc + 1);
+    rank.commit(b, acc + 1);
+    (drafts, acc, next)
+}
+
+/// A prompt of 1,400 ids (the id file cycled when it is shorter) and a rank of 2-slot snapshots over it: windows of up to 16 rows (two slots of 8).
+fn snapshot_rank(env: &Env) -> Inkling2LoopRank {
+    let opts = ModelOptions { slots: 4, kv_pages: 48, max_context: 4096, prefill_rows: 2000, window_rows: 16 };
+    let mut rank = rank_with(env, true, opts);
+    let bytes = rank.enable_snapshots(2).unwrap();
+    let priced = gb_model::families::inkling2_loop::memory::snapshot_bytes(&rank.cfg, true);
+    assert_eq!(bytes, priced, "a snapshot slot holds the bytes the memory model priced");
+    println!("LOOP_SPEC_snapshot_bytes {bytes} priced {priced}");
+    rank
+}
+
+fn long_prompt(env: &Env) -> Vec<u32> {
+    env.tokens.iter().cycle().take(1400).copied().collect()
+}
+
+#[test]
+fn a_snapshot_restores_the_drafters_proposals() {
+    let _g = serial();
+    let Some(env) = env() else { return };
+    let p = long_prompt(&env);
+    let n = p.len();
+    let mut rank = snapshot_rank(&env);
+    let anchor = env.tokens[5];
+    for cut in [512usize, 700, 1024, 1100] {
+        // slot 0 prefills the cut, is snapshotted, then prefills the rest; slot 1 restores the snapshot and prefills the same rest
+        rank.begin_slot(0).unwrap();
+        prefill_range(&mut rank, 0, &p, 0, cut);
+        assert_eq!(rank.draft_len(0), Some(cut), "cut {cut}: the drafter's length after the cut");
+        let (snap, pages) = rank.take_snapshot(0, cut).unwrap().unwrap_or_else(|| panic!("cut {cut}: no snapshot was taken"));
+        prefill_range(&mut rank, 0, &p, cut, n);
+        rank.restore_prefix(1, snap, &pages, cut).unwrap();
+        assert_eq!(rank.draft_len(1), Some(cut), "cut {cut}: the restore left the drafter's book empty");
+        prefill_range(&mut rank, 1, &p, cut, n);
+        assert_eq!(rank.draft_len(0), Some(n), "cut {cut}: slot 0's drafter length");
+        assert_eq!(rank.draft_len(1), Some(n), "cut {cut}: slot 1's drafter length");
+        let first = equal_proposals(&mut rank, 0, 1, n, anchor, &format!("cut {cut} after the prefill"));
+        let (drafts, acc, next) = verify_round(&mut rank, 0, 1, n, anchor, &format!("cut {cut} verify round"));
+        assert_eq!(drafts, first);
+        let after = n + acc + 1;
+        assert_eq!(rank.draft_len(0), Some(after), "cut {cut}: slot 0's drafter length after the commit");
+        let again = equal_proposals(&mut rank, 0, 1, after, next, &format!("cut {cut} after the commit"));
+        assert_eq!(rank.draft_len(1), Some(after), "cut {cut}: slot 1's drafter length after the commit");
+        println!("LOOP_SPEC_snapshot cut {cut} pages {} drafts {first:?} accepted {acc} next_drafts {again:?}", pages.len());
+        rank.release_prefix(snap, &pages);
+        rank.end_slot(0);
+        rank.end_slot(1);
+    }
+}
+
+#[test]
+fn a_cached_decode_equals_the_uncached_one_through_windows() {
+    let _g = serial();
+    let Some(env) = env() else { return };
+    let p = long_prompt(&env);
+    let n = p.len();
+    let cut = 700;
+    let mut rank = snapshot_rank(&env);
+    // an earlier prefill of P[..700] in slot 2 leaves the snapshot slot 1 restores
+    rank.begin_slot(2).unwrap();
+    prefill_range(&mut rank, 2, &p, 0, cut);
+    let (snap, pages) = rank.take_snapshot(2, cut).unwrap().expect("a snapshot of the earlier prefill");
+    rank.end_slot(2);
+    // slot 0: uncached, in the chunks the cached slot's two parts make
+    rank.begin_slot(0).unwrap();
+    prefill_range(&mut rank, 0, &p, 0, cut);
+    prefill_range(&mut rank, 0, &p, cut, n);
+    rank.restore_prefix(1, snap, &pages, cut).unwrap();
+    assert_eq!(rank.draft_len(1), Some(cut), "the restore left the drafter's book empty");
+    prefill_range(&mut rank, 1, &p, cut, n);
+    assert_eq!(rank.draft_len(0), Some(n));
+    assert_eq!(rank.draft_len(1), Some(n));
+
+    let (mut pos, mut anchor) = (n, env.tokens[5]);
+    let mut committed: Vec<u32> = Vec::new();
+    for round in 0..6 {
+        let (drafts, acc, next) = verify_round(&mut rank, 0, 1, pos, anchor, &format!("round {round}"));
+        committed.push(anchor);
+        committed.extend_from_slice(&drafts[..acc]);
+        pos += acc + 1;
+        anchor = next;
+        println!("LOOP_SPEC_cached_decode round {round} pos {pos} drafts {drafts:?} accepted {acc} next {next}");
+    }
+    // both slots committed the same tokens by construction of `verify_round` (one acceptance for both, their candidates equal): the drafters
+    // and the target states they left agree on the next block too
+    let last = equal_proposals(&mut rank, 0, 1, pos, anchor, "after the six rounds");
+    println!("LOOP_SPEC_cached_decode committed {} tokens {committed:?} final_drafts {last:?}", committed.len());
+    rank.release_prefix(snap, &pages);
+    rank.end_slot(0);
+    rank.end_slot(1);
 }
