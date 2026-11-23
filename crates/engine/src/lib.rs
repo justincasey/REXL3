@@ -844,9 +844,9 @@ pub struct CopyHybrid {
 /// `min_match` is never drafted.
 const COPY_BUCKET_LO: [usize; 4] = [0, 24, 32, 64];
 /// The cold start of each bucket's acceptance at its first position and its fade per position after it. The numbers are what a copy of this
-/// many matched tokens did on the first sightings of `bench decode`'s four kinds (`bench/records/*-copy-hybrid`, README: the shadow
-/// measurement): right 0.92 of the time a position at 16 to 31 tokens, 0.96 at 32 and more. The stream's own copies and the class's
-/// counters replace them as soon as they have been tested.
+/// many matched tokens did on the first sightings of the four texts of the decode benchmark, measured by logging every round's copy draft
+/// beside what the block drafter did: right 0.92 of the time a position at 16 to 31 tokens, 0.96 at 32 and more. The stream's own copies and
+/// the class's counters replace them as soon as they have been tested.
 const COPY_COLD_FIRST: [f64; 4] = [0.9, 0.93, 0.96, 0.97];
 const COPY_COLD_FADE: f64 = 0.99;
 /// Tests of a position before a bucket's own counters replace the cold start.
