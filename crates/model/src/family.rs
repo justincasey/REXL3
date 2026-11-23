@@ -216,6 +216,16 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // every rank drafts in lockstep over the target's taps, layer 2 int8 on the target's pages; drafted == serial on four GB10
     // (a lab record).
     "dspark_inkling2",
+    // Inkling 2 Mini's kernels at its own shapes (recipe records a lab record, 2026-11-23-kernels-dense and
+    // 2026-11-23-kernels-attn; each against the lab's float64 oracle on the real pack's tensors, rows invariant, graph == eager):
+    // mixed-width routed experts as bands (decode == prefill byte for byte, cosine >= 0.9999 on layers 12, 22 and 23), the dense EXL3
+    // projection and unembed, attention at 24 / 8 / 3 heads over per-visit state, the raw AttnRes mix at four queries, and the loop
+    // message controllers.
+    "inkling2_loop_moe_mixed_k",
+    "inkling2_loop_exl3_linear",
+    "inkling2_loop_attention",
+    "inkling2_loop_attn_res_mix",
+    "inkling2_loop_controllers",
 ];
 
 /// Components of `required` that are not built, in the order given.

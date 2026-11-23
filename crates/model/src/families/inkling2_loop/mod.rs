@@ -9,15 +9,19 @@
 //!   trellis (mixed K inside a layer and inside an expert) and reported as a census;
 //! * [`schedule`]: the 48 visits of one token over the 24 layers, each with its layer, loop pass, global ordinal or ring slot.
 //!
-//! The family is registered and probes a pack, but its engine is not built: [`REQUIRED`] names the components that do not exist yet
-//! (each moves into `family::BUILT_COMPONENTS` in the commit that lands it, with its oracle comparison), and `build` refuses by name
-//! until they all do.
+//! * [`engine`], [`backend`]: the boot (the TP1 memory plan, the capacity line, the rank, the engine) and the backend over the one
+//!   rank. Text only, no drafts, no prefix cache: each is refused by name when asked for.
+//!
+//! [`REQUIRED`] names the components the engine runs on; each moves into `family::BUILT_COMPONENTS` in the commit that lands it, with
+//! its oracle comparison, and `build` refuses by name while one is missing (`REXL3_ALLOW_UNGATED_COMPONENTS=1` is the bring-up
+//! override).
 
 pub mod backend;
 pub mod bind;
 pub mod config;
 pub mod device;
 pub mod dims;
+pub mod engine;
 pub mod inventory;
 pub mod memory;
 pub mod model;
@@ -37,8 +41,9 @@ use std::sync::OnceLock;
 /// The tower's component name.
 pub const VISION_TOWER: &str = "vision_inkling2_loop";
 
-/// Everything an Inkling 2 Mini engine runs on. None is built: the Small's kernels carry the Small's dimensions as compile-time
-/// constants, one EXL3 width for the experts and BF16 dense weights (`dims::device_constant_gaps` lists them).
+/// Everything an Inkling 2 Mini engine runs on. The Small's kernels carry the Small's dimensions as compile-time constants, one EXL3
+/// width for the experts and BF16 dense weights (`dims::device_constant_gaps` lists them): the Mini's own kernels are listed in
+/// `family::BUILT_COMPONENTS` with their records; the short convolution and the forward are not yet.
 pub const REQUIRED: &[&str] = &[
     "inkling2_loop_moe_mixed_k",
     "inkling2_loop_exl3_linear",
@@ -109,12 +114,15 @@ impl ModelFamily for Inkling2LoopFamily {
         Ok(self.plan(dir, cfg))
     }
 
-    fn build(&self, plan: FamilyPlan, _ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
-        if !plan.missing_components().is_empty() {
+    fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
+        // `REXL3_ALLOW_UNGATED_COMPONENTS=1` is the one way past the gate (`serve::start_in` names every ungated component and records
+        // it in the boot facts); the engine is the whole point of the bring-up, so it is built when the operator asks for it
+        let ungated = std::env::var("REXL3_ALLOW_UNGATED_COMPONENTS").as_deref() == Ok("1");
+        if !plan.missing_components().is_empty() && !ungated {
             return Err(plan.not_built("Inkling 2 Mini engine"));
         }
-        // every component exists: the assembly of the 48-visit forward is the last piece and is not written
-        Err(ModelError::NotBuilt("Inkling 2 Mini engine: the loop forward assembly is not written".to_string()))
+        let cfg = Inkling2LoopConfig::from_dir(&plan.dir).map_err(ModelError::Config)?;
+        engine::build(&plan, ctx, &cfg)
     }
 }
 
@@ -172,15 +180,15 @@ mod tests {
         assert_eq!((plan.chat_format, plan.drafters.clone()), ("inkling2", vec!["copy"]));
         let v = plan.vision.clone().unwrap();
         assert_eq!((v.tower, v.patch_size, v.merge_size, v.out_hidden, v.image_token_id), (VISION_TOWER, 20, 2, 2304, 200_054));
-        // nothing is built: the plan lists every component and the engine refuses by name
-        assert_eq!(plan.missing_components(), REQUIRED.to_vec());
+        // the kernels are built, the short convolution's oracle comparison and the forward are not: the engine refuses by name
+        assert_eq!(plan.missing_components(), vec!["inkling2_loop_short_conv", "inkling2_loop_forward"]);
         assert_eq!(plan.unbuilt_vision(), Some(VISION_TOWER));
         let o = crate::serve::ServeOptions::new(dir.clone());
         let e = match fam.build(plan, &BuildCtx { options: &o }) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("built an engine from a family with no components"),
         };
-        assert!(e.contains("Inkling 2 Mini engine: needs inkling2_loop_moe_mixed_k") && e.contains("not built"), "{e}");
+        assert!(e.contains("Inkling 2 Mini engine: needs inkling2_loop_short_conv, inkling2_loop_forward") && e.contains("not built"), "{e}");
         // pricing the plan reads the pack: a folder with a config and no weights is refused by name, not priced from a guess
         let (_, plan) = Registry::global().probe(&dir).unwrap();
         let e = plan.memory_profile(&MemoryOptions::serving_defaults()).unwrap_err().to_string();

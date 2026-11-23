@@ -1,0 +1,347 @@
+//! The boot of the Mini's one rank: the memory plan from the free memory after the weights ([`plan_rank`]), the capacity line, the
+//! rank, the backend and the engine ([`build`]).
+//!
+//! **Capacity.** The KV pool holds every slot's whole context (`--slots` x `--max-model-len`, or `--kv-tokens`): the lanes are
+//! long-context lanes, each admitted at its full window. The plan logs one capacity line (`event=inkling2_loop_plan`).
+//!
+//! **What is not served.** The engine serves text, one rank, no drafts, no prefix cache: [`refuse_unsupported`] names each one
+//! asked for (a drafter, the vision tower, a prefix cache, a tensor-parallel group, a KV format other than int8) instead of
+//! ignoring the flag.
+
+use super::backend::{Inkling2LoopBackend, LoopRank};
+use super::config::Inkling2LoopConfig;
+use super::memory::{self, SLOT_WINDOW_ROWS};
+use super::model::{Inkling2LoopRank, ModelOptions};
+use super::weights::{self, PackBits};
+use super::{bind, device, inventory, VISION_TOWER};
+use crate::error::ModelError;
+use crate::family::{BuildCtx, FamilyPlan};
+use crate::forward::Candidates;
+use crate::hostmem::{self, MemInfo};
+use crate::memory::MemoryOptions;
+use crate::plan::{choose_slots, plan_memory_cached_windowed, MemoryPlan};
+use crate::rows::RowBatch;
+use crate::serve::{gib, PrefixCacheOption, ServeOptions};
+use gb_engine::{boot, Engine, EngineConfig, NoDrafts, ServeEngine};
+use gb_sched::{CostModel, MemoryProfile, ModelMemory};
+
+/// The widest prefill chunk (the MoE prefill path's and the attention plan's limit).
+pub const PREFILL_ROWS_MAX: usize = 4096;
+/// Drafts one stream may offer a round (a slot's window is the anchor and these); the engine config's bound, unused without drafts.
+const MAX_DRAFTS: usize = SLOT_WINDOW_ROWS - 1;
+
+/// The plan of the rank.
+#[derive(Clone, Debug)]
+pub struct ServePlan {
+    pub requested_slots: usize,
+    pub model: ModelOptions,
+    pub profile: MemoryProfile,
+    pub plan: MemoryPlan,
+    /// The weights the rank loads (the tower's and the drafter's are not loaded).
+    pub weight_bytes: u64,
+    pub free_after_weights: u64,
+}
+
+/// The rows of a prefill chunk for these options.
+pub fn prefill_rows(o: &ServeOptions) -> usize {
+    o.prefill_chunk.clamp(1, PREFILL_ROWS_MAX)
+}
+
+/// The resident bytes the rank loads: everything but the vision tower and the drafter.
+pub fn loaded_weight_bytes(cfg: &Inkling2LoopConfig, bits: &PackBits) -> u64 {
+    let w = weights::weight_bytes(cfg, bits);
+    w.total() - w.vision - w.drafter
+}
+
+/// What this engine does not serve, refused by name: a flag that is silently ignored would let an operator believe it runs.
+pub fn refuse_unsupported(o: &ServeOptions) -> Result<(), ModelError> {
+    if o.drafting {
+        return Err(ModelError::Config(format!(
+            "Inkling 2 Mini: --spec {} asks for drafts, and this engine serves without a drafter; pass --spec none",
+            o.spec
+        )));
+    }
+    if o.vision.is_some() {
+        return Err(ModelError::Config(format!(
+            "Inkling 2 Mini: the vision tower ({VISION_TOWER}) is not built; pass --no-vision"
+        )));
+    }
+    if !matches!(o.prefix_cache, PrefixCacheOption::Off | PrefixCacheOption::Mib(0)) || o.prefix_pool {
+        return Err(ModelError::Config(
+            "Inkling 2 Mini: the prefix cache is not built (the backend has no snapshot or restore); pass --prefix-cache off".into(),
+        ));
+    }
+    if o.tp.as_ref().is_some_and(|t| t.is_group()) {
+        return Err(ModelError::Config("Inkling 2 Mini runs on one rank: a tensor-parallel group is not supported".into()));
+    }
+    Ok(())
+}
+
+/// The KV element type the process is configured for: int8 is the only one this family runs.
+pub fn kv_dtype() -> Result<String, ModelError> {
+    let d = gb_cuda::nemotron_attn::configured_kv_dtype().map_err(ModelError::Config)?;
+    if d != gb_cuda::nemotron_attn::KvDtype::Int8 {
+        return Err(ModelError::Config(format!(
+            "Inkling 2 Mini keeps its global visits' KV in int8 pages only: pass --kv-dtype int8 (got {})",
+            d.name()
+        )));
+    }
+    Ok(d.name().to_string())
+}
+
+/// The plan from `free` bytes (the memory the box offers before the weights are read).
+pub fn plan_with_free(
+    cfg: &Inkling2LoopConfig,
+    bits: &PackBits,
+    o: &ServeOptions,
+    cuda_free: u64,
+    host: Option<&MemInfo>,
+) -> Result<ServePlan, ModelError> {
+    let weight_bytes = loaded_weight_bytes(cfg, bits);
+    let max_context = o.max_model_len.min(cfg.model_max_length);
+    let mo0 = ModelOptions { slots: 1, kv_pages: 1, max_context, prefill_rows: prefill_rows(o), window_rows: o.window_rows };
+    let mem = MemoryOptions {
+        window_rows: mo0.window_rows,
+        prefill_rows: mo0.prefill_rows,
+        max_context,
+        mtp: false,
+        vision: None,
+        trees: false,
+    };
+    let profile = memory::memory_profile(cfg, bits, &mem).map_err(|e| ModelError::Config(e.to_string()))?;
+    let free = hostmem::planning_free(cuda_free, host).saturating_sub(weight_bytes);
+    let cap = |slots: usize| o.kv_tokens.map_or(max_context as u64 * slots as u64, |t| t as u64);
+    let plan_at = |slots: usize| {
+        plan_memory_cached_windowed(
+            &profile,
+            free,
+            o.floor_bytes,
+            slots,
+            cap(slots),
+            0,
+            PrefixCacheOption::Off.request(),
+            0,
+            0,
+            max_context as u64,
+        )
+    };
+    let choice = choose_slots(o.slots, o.slots_auto, cap(o.slots), plan_at).map_err(|e| {
+        ModelError::Config(format!(
+            "inkling2_loop memory plan: {e}; MemAvailable after the weights {:.1} GiB",
+            gib(free)
+        ))
+    })?;
+    let p = &choice.plan;
+    if p.kv_tokens < (max_context as u64).min(cap(choice.slots)) {
+        return Err(ModelError::Config(format!(
+            "inkling2_loop memory plan: the KV pool holds {} tokens, less than one {max_context}-token context; lower --max-model-len or \
+             --slots, or free memory (MemAvailable after the weights {:.1} GiB, floor {:.1} GiB)",
+            p.kv_tokens,
+            gib(free),
+            gib(o.floor_bytes)
+        )));
+    }
+    let model = ModelOptions { slots: choice.slots, kv_pages: p.kv_blocks, ..mo0 };
+    Ok(ServePlan {
+        requested_slots: choice.requested,
+        model,
+        profile,
+        plan: choice.plan,
+        weight_bytes,
+        free_after_weights: free,
+    })
+}
+
+/// The plan from the memory the box has now (the pack is read for its widths).
+pub fn plan_rank(cfg: &Inkling2LoopConfig, bits: &PackBits, o: &ServeOptions) -> Result<ServePlan, ModelError> {
+    kv_dtype()?;
+    let (cuda_free, _) = gb_cuda::rt::mem_info()?;
+    let host = MemInfo::read();
+    eprintln!("{}", hostmem::memory_view_line(cuda_free as u64, host.as_ref(), o.floor_bytes));
+    plan_with_free(cfg, bits, o, cuda_free as u64, host.as_ref())
+}
+
+/// The capacity line of a plan.
+pub fn capacity_line(sp: &ServePlan, o: &ServeOptions) -> String {
+    let p = &sp.plan;
+    format!(
+        "rexl3 event=inkling2_loop_plan slots={} max_context={} kv_pages={} kv_tokens={} kv_gib={:.2} lanes_at_max_context={} \
+         weights_gib={:.2} free_after_gib={:.2} floor_gib={:.2} reserve_gib={:.2} state_mib_per_slot={:.1} kv_bytes_per_token={} \
+         kv_dtype=int8 drafter=none prefix_cache=off spare_gib={:.2}",
+        sp.model.slots,
+        sp.model.max_context,
+        p.kv_blocks,
+        p.kv_tokens,
+        gib(p.kv_blocks as u64 * p.block_bytes),
+        p.kv_tokens / sp.model.max_context as u64,
+        gib(sp.weight_bytes),
+        gib(sp.free_after_weights),
+        gib(o.floor_bytes),
+        gib(p.engine_reserve_bytes),
+        p.state_bytes_per_slot as f64 / 1048576.0,
+        sp.profile.kv_bytes_per_token(),
+        gib(p.spare_bytes),
+    )
+}
+
+impl LoopRank for Inkling2LoopRank {
+    fn vocab_size(&self) -> usize {
+        Inkling2LoopRank::vocab_size(self)
+    }
+    fn begin_slot(&mut self, slot: usize) -> Result<(), ModelError> {
+        Inkling2LoopRank::begin_slot(self, slot)
+    }
+    fn end_slot(&mut self, slot: usize) {
+        Inkling2LoopRank::end_slot(self, slot)
+    }
+    fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
+        Inkling2LoopRank::prefill_chunk(self, b, want)
+    }
+    fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
+        Inkling2LoopRank::window_candidates(self, b, count)
+    }
+    fn commit(&mut self, slot: usize, keep: usize) {
+        Inkling2LoopRank::commit(self, slot, keep)
+    }
+    fn flush(&mut self) -> Result<(), ModelError> {
+        Inkling2LoopRank::flush(self)
+    }
+}
+
+/// The boot: the pack read and bound, the plan, the weights on the device, the rank, the engine.
+pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> Result<Box<dyn ServeEngine>, ModelError> {
+    let o = ctx.options;
+    refuse_unsupported(o)?;
+    let (ck, inv) = inventory::scan(&fam.dir).map_err(ModelError::Config)?;
+    let w = bind::bind(cfg, &inv).map_err(|e| ModelError::Config(e.to_string()))?;
+    let bits = w.census().pack_bits().map_err(ModelError::Config)?;
+    let sp = plan_rank(cfg, &bits, o)?;
+    if sp.model.slots < sp.requested_slots {
+        eprintln!("rexl3 event=slots_shrunk requested={} granted={}", sp.requested_slots, sp.model.slots);
+    }
+    eprintln!("{}", capacity_line(&sp, o));
+    boot::fact("kv_dtype", "int8".to_string());
+    boot::fact("slots", sp.model.slots.to_string());
+    boot::fact("kv_pages", sp.plan.kv_blocks.to_string());
+    boot::fact("kv_tokens", sp.plan.kv_tokens.to_string());
+    boot::fact("spec", "none".to_string());
+    boot::fact("prefix_cache", "off");
+    let dw = device::load(cfg, &fam.dir, &ck, &inv, &w).map_err(|e| {
+        crate::serve::allocation_error("the weights", e, sp.weight_bytes, o.floor_bytes, MemInfo::read().as_ref())
+    })?;
+    if dw.bytes != sp.weight_bytes {
+        eprintln!("rexl3 level=warn event=inkling2_loop_weights_differ planned={} loaded={}", sp.weight_bytes, dw.bytes);
+    }
+    boot::mark("weights_loaded", Some(gib(dw.bytes)));
+    let rank = Inkling2LoopRank::new(cfg.clone(), dw, sp.model.clone())?;
+    let backend = Inkling2LoopBackend::new(rank, sp.model.prefill_rows, sp.model.slots, sp.model.window_rows)?;
+    let admission = sp
+        .plan
+        .admission(ModelMemory::from_profile(&sp.profile, 0, 0), sp.model.slots, sp.model.max_context)
+        .map_err(|e| ModelError::Config(e.to_string()))?;
+    let window = sp.model.window_rows;
+    let cost = CostModel::from_table(vec![(1, 1.0), (window, 1.0)]);
+    boot::mark("kv_planned", Some(gib(sp.plan.kv_tokens * sp.profile.kv_bytes_per_token())));
+    let engine = Engine::new(
+        backend,
+        admission,
+        EngineConfig { max_rows: window, max_drafts: MAX_DRAFTS, cost, drafting: false },
+        Box::new(|| Box::new(NoDrafts)),
+    );
+    boot::fact("spec_budget", "none");
+    Ok(Box::new(engine))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::config::tests::cfg;
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const LANE: usize = 1_048_576;
+
+    /// The widths of the shipped pack (the weights test's): 7,944 routed tensors at 4 bits and 1,272 at 5, 6-bit attention.
+    fn shipped_bits() -> PackBits {
+        PackBits { routed: BTreeMap::from([(4, 7944), (5, 1272)]), attention: 6, unembed: 6, vision: 6, drafter: 4 }
+    }
+
+    fn options(slots: usize, max_len: usize) -> ServeOptions {
+        let mut o = ServeOptions::new(std::path::PathBuf::from("/nonexistent"));
+        o.slots = slots;
+        o.slots_auto = false;
+        o.max_model_len = max_len;
+        o.drafting = false;
+        o.vision = None;
+        o.prefix_cache = PrefixCacheOption::Off;
+        o
+    }
+
+    fn host(avail_gib: f64) -> MemInfo {
+        let bytes = (avail_gib * (1u64 << 30) as f64) as u64;
+        MemInfo { total: 121 << 30, free: bytes, available: bytes, cached: 0 }
+    }
+
+    #[test]
+    fn the_loaded_weights_leave_out_the_tower_and_the_drafter() {
+        // the memory-fit notes: 14.000 GiB less the tower's 0.226 and the drafter's 0.220
+        let b = loaded_weight_bytes(&cfg(), &shipped_bits());
+        assert_eq!(format!("{:.3}", b as f64 / (1u64 << 30) as f64), "13.553");
+    }
+
+    /// the memory-fit notes, "KV per token": 16,512 B a token in int8 without the drafter's plane; four 262,144-token lanes are 16.125 GiB.
+    #[test]
+    fn the_bootstrap_plan_holds_four_lanes_at_the_fit_md_kv_size() {
+        let o = options(4, 262_144);
+        let sp = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        assert_eq!((sp.model.slots, sp.model.max_context), (4, 262_144));
+        assert_eq!(sp.profile.kv_bytes_per_token(), 16_512);
+        assert_eq!(sp.plan.kv_tokens, 4 * 262_144);
+        // the planner rounds the pool up by a block a slot
+        assert_eq!((sp.model.kv_pages, sp.plan.kv_blocks), (4100, 4100));
+        assert_eq!(format!("{:.2}", sp.plan.kv_blocks as f64 * sp.plan.block_bytes as f64 / (1u64 << 30) as f64), "16.14");
+        let line = capacity_line(&sp, &o);
+        assert!(line.contains("slots=4 max_context=262144 kv_pages=4100 kv_tokens=1048576"), "{line}");
+        assert!(line.contains("lanes_at_max_context=4") && line.contains("kv_dtype=int8 drafter=none prefix_cache=off"), "{line}");
+    }
+
+    #[test]
+    fn a_box_too_small_for_one_context_is_refused_by_name() {
+        let o = options(1, LANE);
+        let e = plan_with_free(&cfg(), &shipped_bits(), &o, 20 << 30, Some(&host(20.0))).unwrap_err().to_string();
+        assert!(e.contains("memory plan"), "{e}");
+        // the pool of a one-lane window is 16.1 GiB, so 50 GiB holds it
+        assert!(plan_with_free(&cfg(), &shipped_bits(), &o, 50 << 30, Some(&host(50.0))).is_ok());
+    }
+
+    /// A pool that cannot hold every lane's whole window is allowed to hold fewer tokens than `slots x max_context`, never less
+    /// than one context.
+    #[test]
+    fn a_pool_short_of_every_lane_still_holds_one_whole_context() {
+        let o = options(4, LANE);
+        let sp = plan_with_free(&cfg(), &shipped_bits(), &o, 60 << 30, Some(&host(60.0))).unwrap();
+        assert!(sp.plan.kv_tokens >= LANE as u64 && sp.plan.kv_tokens < 4 * LANE as u64, "{}", sp.plan.kv_tokens);
+        assert_eq!(sp.model.slots, 4);
+    }
+
+    #[test]
+    fn what_the_engine_does_not_serve_is_refused_by_name() {
+        let ok = options(1, 4096);
+        assert!(refuse_unsupported(&ok).is_ok());
+        let mut o = ok.clone();
+        o.drafting = true;
+        o.spec = gb_spec::SpecMode::Copy;
+        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("--spec copy asks for drafts"));
+        let mut o = ok.clone();
+        o.vision = Some(Default::default());
+        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("--no-vision"));
+        let mut o = ok.clone();
+        o.prefix_cache = PrefixCacheOption::On;
+        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("prefix cache is not built"));
+        let mut o = ok.clone();
+        o.prefix_pool = true;
+        assert!(refuse_unsupported(&o).is_err());
+        let mut o = ok;
+        o.tp = Some(crate::serve::TpOptions::new(2, 0, "127.0.0.1:1"));
+        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("one rank"));
+    }
+}

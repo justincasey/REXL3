@@ -3,3 +3,12 @@
 - Added the serving backend of the Inkling 2 Mini family: prompts are sliced on an absolute grid of the prefill chunk, each slot's
   window and commit are tracked, and a failed call is answered with NaN rows and a latched error the engine reads. The Mini serves
   text without drafts and without a prefix cache; the backend reports neither.
+- Added the boot of the Inkling 2 Mini engine: the one-rank memory plan (KV pool in int8 pages, per-slot state, step buffers), its
+  capacity line, and the engine over the rank. A drafter, the vision tower, a prefix cache and a tensor-parallel group are each refused
+  by name when asked for. The kernels (mixed-width experts, dense EXL3, attention, the attention-residual mix and the loop
+  controllers) are listed as built; the engine still refuses to build until the short convolution and the forward have passed their
+  oracle comparison, unless `REXL3_ALLOW_UNGATED_COMPONENTS=1` is set for a bring-up, which names the ungated components at boot.
+
+## Known issues
+
+- Single stream only in practice: no drafts and no prefix cache for this family yet.
