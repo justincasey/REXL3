@@ -66,6 +66,8 @@ struct Args {
     drafting: bool,
     /// `--spec auto|mtp|dspark|copy|none` (`none` is `--no-drafts`).
     spec: gb_model::serve::SpecMode,
+    /// `--spec` was given: a family default for the drafter applies only when it was not.
+    spec_given: bool,
     prefill_chunk: usize,
     window_rows: usize,
     kv_tokens: Option<usize>,
@@ -181,6 +183,7 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         slots_auto: true,
         drafting: true,
         spec: gb_model::serve::SpecMode::Auto,
+        spec_given: false,
         prefill_chunk: 4096,
         window_rows: gb_model::forward::WINDOW_ROWS,
         kv_tokens: None,
@@ -264,7 +267,10 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.slots_auto = false;
             }
             "--no-drafts" => a.drafting = false,
-            "--spec" => a.spec = val("--spec")?.parse()?,
+            "--spec" => {
+                a.spec = val("--spec")?.parse()?;
+                a.spec_given = true;
+            }
             "--prefill-chunk" => {
                 a.prefill_chunk = val("--prefill-chunk")?.parse().map_err(|_| "--prefill-chunk must be a number")?
             }
@@ -853,9 +859,10 @@ fn apply_family_defaults(a: &mut Args) {
         if std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none() {
             std::env::set_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV, gb_cuda::nemotron_attn::KvDtype::Int8.name());
         }
-        // the engine serves without drafts: `auto` (the default) is none, an explicit drafter is refused by the engine
-        if a.spec == gb_model::serve::SpecMode::Auto {
-            a.spec = gb_model::serve::SpecMode::None;
+        // the pack's block drafter is built: it is the default drafter. An explicit `--spec auto|copy|dspark|none` (and `--no-drafts`) is the
+        // operator's and passes through untouched; the engine refuses `mtp` by name (this pack has a block drafter, not an MTP head)
+        if !a.spec_given {
+            a.spec = gb_model::serve::SpecMode::Dspark;
         }
         // four long-context lanes, each admitted at its whole window
         if a.slots_auto {
@@ -1194,6 +1201,8 @@ fn fail(msg: &str) -> ! {
 
 #[cfg(test)]
 mod tests {
+    /// Tests that set process environment variables (the KV dtype) take this lock.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::*;
 
     #[test]
@@ -1464,13 +1473,14 @@ mod tests {
     }
 
     #[test]
-    fn inkling2_loop_bare_model_flag_applies_int8_kv_four_lanes_no_drafts_and_aliases() {
+    fn inkling2_loop_bare_model_flag_applies_int8_kv_four_lanes_the_block_drafter_and_aliases() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/inkling2_loop");
         std::env::remove_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV);
         let mut a = parse_from(["--model", dir.to_str().unwrap()].into_iter().map(String::from)).unwrap();
-        assert_eq!(a.spec, gb_model::serve::SpecMode::Auto);
+        assert_eq!((a.spec, a.spec_given), (gb_model::serve::SpecMode::Auto, false));
         apply_family_defaults(&mut a);
-        assert_eq!((a.slots, a.spec), (4, gb_model::serve::SpecMode::None));
+        assert_eq!((a.slots, a.spec), (4, gb_model::serve::SpecMode::Dspark));
         assert_eq!(std::env::var(gb_cuda::nemotron_attn::KV_DTYPE_ENV).as_deref(), Ok("int8"));
         assert!(a.vision, "the Mini's tower is built: vision stays on unless --no-vision");
         for alias in ["inkling2-mini", "Inkling-2-Mini-SAGE-REXL3-4.23bpw", "default"] {
@@ -1491,11 +1501,35 @@ mod tests {
         assert_eq!((d.request_timeout_secs, d.prefill_budget_secs), (900, 14_400));
         // the bootstrap window keeps the defaults
         assert_eq!((a.request_timeout_secs, a.queue_timeout_secs), (1800, 300));
-        // an explicit slot count and an explicit drafter are the operator's: the engine refuses the drafter by name
-        let mut b = parse_from(["--model", dir.to_str().unwrap(), "--slots", "2", "--spec", "copy"].into_iter().map(String::from))
-            .unwrap();
+        // an explicit slot count is the operator's
+        let mut b = parse_from(["--model", dir.to_str().unwrap(), "--slots", "2"].into_iter().map(String::from)).unwrap();
         apply_family_defaults(&mut b);
-        assert_eq!((b.slots, b.spec), (2, gb_model::serve::SpecMode::Copy));
+        assert_eq!(b.slots, 2);
         std::env::remove_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV);
+    }
+
+    /// Every drafter mode through the real argument parser and the family defaults, to the options the engine is handed: the default is the
+    /// block drafter, and an explicit `--spec` (`auto` included, which used to be coerced to `none`) or `--no-drafts` is untouched.
+    #[test]
+    fn the_minis_spec_default_is_the_block_drafter_and_every_explicit_mode_passes_through() {
+        use gb_model::serve::SpecMode;
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/inkling2_loop");
+        let run = |extra: &[&str]| {
+            let mut args = vec!["--model", dir.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            let mut a = parse_from(args.into_iter().map(String::from)).unwrap();
+            apply_family_defaults(&mut a);
+            let o = serve_options(&a, None);
+            (o.spec, o.drafting)
+        };
+        assert_eq!(run(&[]), (SpecMode::Dspark, true), "the default");
+        assert_eq!(run(&["--spec", "dspark"]), (SpecMode::Dspark, true));
+        assert_eq!(run(&["--spec", "auto"]), (SpecMode::Auto, true), "auto reaches the engine");
+        assert_eq!(run(&["--spec", "copy"]), (SpecMode::Copy, true));
+        assert_eq!(run(&["--spec", "none"]), (SpecMode::None, false));
+        assert_eq!(run(&["--spec", "mtp"]), (SpecMode::Mtp, true), "refused by the engine, not rewritten here");
+        assert_eq!(run(&["--no-drafts"]), (SpecMode::Dspark, false), "--no-drafts switches drafting off whatever the mode");
+        assert_eq!(run(&["--spec", "auto", "--no-drafts"]), (SpecMode::Auto, false));
     }
 }
