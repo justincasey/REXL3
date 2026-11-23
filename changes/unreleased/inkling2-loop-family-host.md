@@ -9,5 +9,4 @@
 
 ## Known issues
 
-- The Mini pack's chat template uses a `{% generation %}` block that the server's template engine does not support, so the chat
-  format cannot open it yet.
+- The family still refuses to build by name: its kernels are separate changes and the loop assembly is not written yet.
