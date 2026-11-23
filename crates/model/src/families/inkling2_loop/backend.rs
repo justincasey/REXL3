@@ -59,6 +59,10 @@ pub trait LoopRank {
     fn commit(&mut self, slot: usize, keep: usize);
     /// Waits for the device to finish what was issued.
     fn flush(&mut self) -> Result<(), ModelError>;
+    /// The rank's CUDA-graph cache counters; `None` for a rank without graphs.
+    fn graph_counters(&self) -> Option<gb_engine::GraphCounters> {
+        None
+    }
 }
 
 fn nan_row(n: usize) -> RowOutput {
@@ -310,6 +314,10 @@ impl<R: LoopRank> Backend for Inkling2LoopBackend<R> {
 
     fn vocab_size(&self) -> usize {
         self.rank.vocab_size()
+    }
+
+    fn graph_counters(&self) -> Option<gb_engine::GraphCounters> {
+        self.rank.graph_counters()
     }
 
     fn take_error(&mut self) -> Option<BackendError> {

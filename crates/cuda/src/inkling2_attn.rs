@@ -511,6 +511,12 @@ impl Rows {
         self.chunk_bound[1] = self.chunk_bound[1].max(global_chunks);
     }
 
+    /// The launch bounds the rows as last uploaded give (plus any [`Rows::set_bounds`] floor): `(row blocks, global chunks)`. A captured
+    /// graph bakes these into its grids.
+    pub fn bounds(&self) -> (usize, usize) {
+        (self.blocks, self.chunk_bound[1])
+    }
+
     /// Chunk partials a [`Mode::Partial`] attention over these rows writes on a `kind` layer.
     pub fn partials(&self, kind: LayerKind) -> usize {
         self.partials[kind as usize]

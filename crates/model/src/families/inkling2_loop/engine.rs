@@ -328,6 +328,9 @@ impl LoopRank for Inkling2LoopRank {
     fn flush(&mut self) -> Result<(), ModelError> {
         Inkling2LoopRank::flush(self)
     }
+    fn graph_counters(&self) -> Option<gb_engine::GraphCounters> {
+        Some(super::graphs::counters_of(&self.graph_stats()))
+    }
 }
 
 /// The boot: the pack read and bound, the plan, the weights on the device, the rank, the engine.

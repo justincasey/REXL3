@@ -25,6 +25,7 @@ pub mod device;
 pub mod dims;
 pub mod draft;
 pub mod engine;
+pub mod graphs;
 pub mod inventory;
 pub mod memory;
 pub mod model;

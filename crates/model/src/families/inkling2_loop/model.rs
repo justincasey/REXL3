@@ -38,7 +38,10 @@ use crate::error::ModelError;
 use crate::forward::Candidates;
 use crate::kvtables::{KvError, KvTables};
 use crate::rows::RowBatch;
+use super::graphs::{self, LoopGraphKey};
+use crate::window_graph::{Decision, Slot, WindowGraphs, WindowGraphStats, GRAPH_LIMIT};
 use gb_cuda::attention::BlockTable;
+use gb_cuda::graph::{CaptureError, Graph};
 use gb_cuda::inkling2::conv::{self, CommitDesc, ConvIn, Residual, RowDesc};
 use gb_cuda::inkling2::linear::{exl3_project, exl3_workspace_bytes, linear, Exl3Out, LinOut};
 use gb_cuda::inkling2::loop_ctl::Scratch as CtlScratch;
@@ -52,6 +55,7 @@ use gb_cuda::moe_prefill::PrefillScratch;
 use gb_cuda::rt::HostStage;
 use gb_cuda::{glue, CudaError, DevBuf, Stream};
 use std::path::PathBuf;
+use std::time::Instant;
 
 /// Sizing of the rank, from the memory plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,6 +246,16 @@ pub struct Inkling2LoopRank {
     /// The first error a call that cannot return one hit (`commit`, `end_slot`): reported by the next `flush`.
     error: Option<ModelError>,
     dump: Option<Dump>,
+    /// The CUDA graphs of the decode windows ([`super::graphs`]) and the non-blocking stream a capture runs on.
+    graphs: WindowGraphs<Graph, LoopGraphKey>,
+    graph_cap: Option<Stream>,
+    /// Global chunks the context reaches: the ceiling of a graph's chunk bucket.
+    chunk_cap: usize,
+    /// Nodes of the last graph captured, and the timing diagnostic ([`graphs::ENV_TIMING`]).
+    graph_nodes: usize,
+    /// Test hook: a host synchronisation inside a capture, which the runtime refuses ([`Inkling2LoopRank::set_capture_sync_mutant`]).
+    capture_sync_mutant: bool,
+    timing: Option<graphs::WindowTiming>,
     /// Device bytes of the slots' state, the window records and the step buffers.
     pub buffer_bytes: u64,
 }
@@ -356,6 +370,7 @@ impl Inkling2LoopRank {
         total += moe_pf.bytes() as u64;
         let own = OwnScratch::new(&moe, rows)?;
         total += OwnScratch::bytes_for(&moe, rows) as u64;
+        let opts_max_context = opts.max_context;
         let ops = std::env::var(DUMP_OPS_ENV).is_ok_and(|v| !v.is_empty() && v != "0");
         let dump = std::env::var_os(DUMP_ENV).map(|dir| Dump { dir: PathBuf::from(dir), chunk: 0, ops });
         let mut rank = Self {
@@ -389,6 +404,12 @@ impl Inkling2LoopRank {
             pending: None,
             error: None,
             dump: None,
+            graphs: WindowGraphs::from_env(graphs::ENV, graphs::ENV_AT),
+            graph_cap: Stream::new_nonblocking().ok(),
+            chunk_cap: graphs::chunk_cap(opts_max_context),
+            graph_nodes: 0,
+            capture_sync_mutant: false,
+            timing: std::env::var(graphs::ENV_TIMING).is_ok_and(|v| !v.is_empty() && v != "0").then(graphs::WindowTiming::default),
             buffer_bytes: total,
         };
         if let Some(dp) = dump {
@@ -895,20 +916,32 @@ impl Inkling2LoopRank {
         Ok(planes)
     }
 
-    /// The gathered top `count` of rows `0..m` of `b.h_rows` (or of `b.xq` when `from_xq`).
-    fn vocab_tail(&mut self, m: usize, count: usize, from_xq: bool) -> Result<Candidates, ModelError> {
+    /// The tail's launches: the unembed of rows `0..m` of `b.h_rows` (or of `b.xq` when `from_xq`), the per-block top-k and its merge into
+    /// the top `count` of each row. No host wait: a captured window holds them.
+    fn vocab_launch(&mut self, m: usize, count: usize, from_xq: bool) -> Result<(), ModelError> {
         let (st, b) = (&self.st, &mut self.b);
         let x = if from_xq { &b.xq } else { &b.h_rows };
         vocab::unembed_exl3(&self.w.unembed, x, &mut b.logits, m, &mut b.ws, st)?;
         let shard = Shard { base: 0, n: vocab::EXL3_COLUMNS };
         vocab::topk_local(&b.logits, shard.n, shard, count, 0, 1, m, true, &mut b.exch, st)?;
         vocab::topk_merge(&b.exch, 1, m, count, &mut b.tvals, &mut b.tids, st)?;
-        self.stage.sync(st)?;
+        Ok(())
+    }
+
+    /// The gathered top `count` of rows `0..m` the tail's launches ([`Inkling2LoopRank::vocab_launch`]) ranked.
+    fn vocab_download(&mut self, m: usize, count: usize) -> Result<Candidates, ModelError> {
+        self.stage.sync(&self.st)?;
         let mut vals = vec![0f32; m * count];
         let mut ids = vec![0i32; m * count];
-        b.tvals.download_range(0, &mut vals)?;
-        b.tids.download_range(0, &mut ids)?;
+        self.b.tvals.download_range(0, &mut vals)?;
+        self.b.tids.download_range(0, &mut ids)?;
         Ok(Candidates { rows: m, count, ids, vals })
+    }
+
+    /// The gathered top `count` of rows `0..m` of `b.h_rows` (or of `b.xq` when `from_xq`).
+    fn vocab_tail(&mut self, m: usize, count: usize, from_xq: bool) -> Result<Candidates, ModelError> {
+        self.vocab_launch(m, count, from_xq)?;
+        self.vocab_download(m, count)
     }
 
     /// The soft-capped logits of rows `0..rows` of the step's final-norm output (`b.xq`), the first 200,058 columns of each, in chunks of
@@ -981,6 +1014,145 @@ impl Inkling2LoopRank {
         }
     }
 
+    /// A window's launches (the forward, and with `count > 0` the tail): what a graph holds and what the eager arm runs.
+    fn window_body(&mut self, n: usize, nseg: usize, count: usize) -> Result<(), ModelError> {
+        self.forward(n, nseg, true, None, &[])?;
+        if count > 0 {
+            self.vocab_launch(n, count, true)?;
+        }
+        Ok(())
+    }
+
+    /// The window's launches after `prepare`, through the graph cache ([`super::graphs`]): replay the shape's graph, capture it on the
+    /// second sighting, or run the same launches eagerly. A capture that fails for a non-sticky reason is logged and counted, marks the
+    /// shape eager for the rest of the process, and the window runs eagerly; a sticky device error is returned by name.
+    fn run_window(&mut self, n: usize, nseg: usize, count: usize) -> Result<(), ModelError> {
+        if !self.graphs.on || self.graph_cap.is_none() {
+            self.graphs.stats.eager_windows += 1;
+            return self.window_body(n, nseg, count);
+        }
+        let (blocks, need) = self.rows.bounds();
+        let key = LoopGraphKey { rows: n, blocks, chunks: graphs::chunk_bucket(need, self.chunk_cap), count };
+        match self.graphs.decide(key) {
+            Decision::Replay => {
+                self.graphs.stats.replays += 1;
+                self.launch_graph(key)
+            }
+            Decision::Warmup | Decision::Eager => {
+                self.graphs.stats.eager_windows += 1;
+                self.window_body(n, nseg, count)
+            }
+            Decision::Capture => {
+                if self.graphs.ready_len() >= GRAPH_LIMIT {
+                    // a graph still executing must not be destroyed
+                    self.st.sync()?;
+                    self.graphs.demote_oldest();
+                }
+                let t = Instant::now();
+                match self.capture_window(key, n, nseg, count) {
+                    Ok(g) => {
+                        self.graphs.stats.captures += 1;
+                        self.graphs.stats.capture_ms += t.elapsed().as_secs_f64() * 1e3;
+                        self.graph_nodes = g.nodes();
+                        eprintln!(
+                            "rexl3 event=inkling2_loop_graph_captured rows={} blocks={} chunks={} count={} nodes={} capture_ms={:.1}",
+                            key.rows,
+                            key.blocks,
+                            key.chunks,
+                            key.count,
+                            g.nodes(),
+                            t.elapsed().as_secs_f64() * 1e3
+                        );
+                        self.graphs.mark_ready(key, g);
+                        self.launch_graph(key)
+                    }
+                    Err(e) => {
+                        if let Some(fatal) = e.fatal() {
+                            return Err(ModelError::Cuda(fatal.clone()));
+                        }
+                        let why = match e {
+                            CaptureError::Refused(c) => format!("the runtime refused the capture: {c}"),
+                            CaptureError::Closure(m) => {
+                                if graphs::closure_is_fatal(&m) {
+                                    return Err(m);
+                                }
+                                format!("a launch failed while capturing: {m}")
+                            }
+                        };
+                        eprintln!(
+                            "rexl3 level=warn event=inkling2_loop_graph_capture_failed rows={} blocks={} chunks={} count={} {why} (this window shape runs eagerly)",
+                            key.rows, key.blocks, key.chunks, key.count
+                        );
+                        self.graphs.stats.capture_failures += 1;
+                        self.graphs.stats.last_failure = Some(why);
+                        self.graphs.mark_failed(key);
+                        self.graphs.stats.eager_windows += 1;
+                        self.window_body(n, nseg, count)
+                    }
+                }
+            }
+        }
+    }
+
+    fn launch_graph(&mut self, key: LoopGraphKey) -> Result<(), ModelError> {
+        let Self { graphs, st, .. } = self;
+        match graphs.slots.get(&key) {
+            Some(Slot::Ready(g, _)) => g.launch(st).map_err(ModelError::from),
+            _ => unreachable!("the cache said Replay for a shape without a graph"),
+        }
+    }
+
+    /// Captures a window's launches on the capture stream (the rank's own stream trades places with it for the capture; nothing runs), with
+    /// the launch bounds raised to the key's bucket. On `Err` nothing was captured and nothing is left behind.
+    fn capture_window(&mut self, key: LoopGraphKey, n: usize, nseg: usize, count: usize) -> Result<Graph, CaptureError<ModelError>> {
+        let Some(mut cap) = self.graph_cap.take() else {
+            return Err(CaptureError::Refused(CudaError(-1)));
+        };
+        std::mem::swap(&mut self.st, &mut cap);
+        self.rows.set_bounds(key.blocks, key.chunks);
+        let out = match Graph::begin(&self.st) {
+            Ok(c) => {
+                let sync = self.capture_sync_mutant;
+                let ran = (|| {
+                    if sync {
+                        self.st.sync()?;
+                    }
+                    self.window_body(n, nseg, count)
+                })();
+                c.finish(ran)
+            }
+            Err(e) => Err(CaptureError::Refused(e)),
+        };
+        std::mem::swap(&mut self.st, &mut cap);
+        self.graph_cap = Some(cap);
+        out
+    }
+
+    /// Switches the window graphs on or off for the windows that follow (the same launches either way; the bit tests run both).
+    pub fn set_graphs(&mut self, on: bool) {
+        self.graphs.on = on && self.graph_cap.is_some();
+    }
+
+    /// Test only: makes every capture include a host synchronisation, which the runtime refuses (the shape then runs eagerly, counted).
+    pub fn set_capture_sync_mutant(&mut self, on: bool) {
+        self.capture_sync_mutant = on;
+    }
+
+    pub fn graphs_on(&self) -> bool {
+        self.graphs.on
+    }
+
+    pub fn graph_stats(&self) -> WindowGraphStats {
+        self.graphs.stats.clone()
+    }
+
+    /// Forgets every captured graph (a test of the capture path; the stream is drained first).
+    pub fn clear_graphs(&mut self) -> Result<(), ModelError> {
+        self.st.sync()?;
+        self.graphs.clear();
+        Ok(())
+    }
+
     /// A window: candidates for every row; the conv states wait for `commit`.
     pub fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
         self.apply_pending()?;
@@ -988,9 +1160,17 @@ impl Inkling2LoopRank {
             return Err(ModelError::Request(format!("candidate count must be 1..={MAX_CANDIDATES}, got {count}")));
         }
         let segs = self.segments(b, true)?;
+        let t0 = Instant::now();
         self.prepare(b, &segs, true)?;
-        self.forward(b.rows, segs.len(), true, None, &[])?;
-        let c = self.vocab_tail(b.rows, count, true)?;
+        let t1 = Instant::now();
+        self.run_window(b.rows, segs.len(), count)?;
+        let t2 = Instant::now();
+        let c = self.vocab_download(b.rows, count)?;
+        if let Some(t) = self.timing.as_mut() {
+            if let Some(line) = t.record(t1 - t0, t2 - t1, t2.elapsed(), b.rows, self.graph_nodes, self.graphs.stats.replays) {
+                eprintln!("{line}");
+            }
+        }
         self.pending = Some(Pending { keep: vec![None; segs.len()], segs });
         Ok(c)
     }
@@ -1000,7 +1180,7 @@ impl Inkling2LoopRank {
         self.apply_pending()?;
         let segs = self.segments(b, true)?;
         self.prepare(b, &segs, true)?;
-        self.forward(b.rows, segs.len(), true, None, &[])?;
+        self.run_window(b.rows, segs.len(), 0)?;
         let logits = self.download_logits(b.rows)?;
         self.pending = Some(Pending { keep: vec![None; segs.len()], segs });
         Ok(logits)

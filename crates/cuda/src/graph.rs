@@ -25,6 +25,7 @@ mod ffi {
         pub fn cudaGraphLaunch(exec: *mut c_void, s: *mut c_void) -> i32;
         pub fn cudaGraphExecDestroy(exec: *mut c_void) -> i32;
         pub fn cudaGraphDestroy(g: *mut c_void) -> i32;
+        pub fn cudaGraphGetNodes(g: *mut c_void, nodes: *mut *mut c_void, n: *mut usize) -> i32;
         pub fn cudaGetLastError() -> i32;
         pub fn cudaStreamWaitEvent(s: *mut c_void, e: *mut c_void, flags: u32) -> i32;
     }
@@ -77,6 +78,7 @@ impl<E: std::fmt::Display> std::fmt::Display for CaptureError<E> {
 /// An instantiated graph, owned: destroyed when dropped. Replayable many times; one stream at a time.
 pub struct Graph {
     exec: *mut c_void,
+    nodes: usize,
 }
 
 // An opaque runtime handle; the model that owns it drives one stream from one thread.
@@ -119,6 +121,11 @@ impl Graph {
         cap.finish(launches())
     }
 
+    /// Nodes the captured graph holds (kernel launches, copies, memsets: one launch each), 0 when the runtime would not say.
+    pub fn nodes(&self) -> usize {
+        self.nodes
+    }
+
     /// Replay on `stream` (asynchronous). The error is the launch's own: classify it like any launch (`CudaError::is_fatal`).
     pub fn launch(&self, stream: &Stream) -> Result<(), CudaError> {
         #[cfg(not(gb_no_cuda))]
@@ -157,6 +164,11 @@ impl Capture {
                 discard(g);
                 return Err(CaptureError::Refused(CudaError(if end != 0 { end } else { 901 })));
             }
+            let mut nodes = 0usize;
+            if ffi::cudaGraphGetNodes(g, core::ptr::null_mut(), &mut nodes) != 0 {
+                ffi::cudaGetLastError();
+                nodes = 0;
+            }
             let mut exec: *mut c_void = core::ptr::null_mut();
             let inst = ffi::cudaGraphInstantiate(&mut exec, g, 0);
             ffi::cudaGraphDestroy(g);
@@ -164,7 +176,7 @@ impl Capture {
                 ffi::cudaGetLastError();
                 return Err(CaptureError::Refused(CudaError(if inst != 0 { inst } else { 1 })));
             }
-            Ok(Graph { exec })
+            Ok(Graph { exec, nodes })
         }
         #[cfg(gb_no_cuda)]
         {
