@@ -19,7 +19,13 @@ use crate::tools::{ToolCall, ToolSchemas, ToolSyntax};
 use serde_json::{Map, Value};
 use std::path::Path;
 
-pub const ENTRY: FormatEntry = FormatEntry { id: "inkling2", names: &["Inkling2ForConditionalGeneration", "inkling2"], open };
+/// One format for both Inkling 2 families: the Small (`Inkling2ForConditionalGeneration`) and the looped Mini
+/// (`Inkling2LoopForConditionalGeneration`) write the same message framing; each pack's own `chat_template.jinja` is what renders.
+pub const ENTRY: FormatEntry = FormatEntry {
+    id: "inkling2",
+    names: &["Inkling2ForConditionalGeneration", "inkling2", "Inkling2LoopForConditionalGeneration", "inkling2_loop"],
+    open,
+};
 
 pub const MESSAGE_USER: &str = "<|message_user|>";
 pub const MESSAGE_MODEL: &str = "<|message_model|>";

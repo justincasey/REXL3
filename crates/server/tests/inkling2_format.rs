@@ -60,7 +60,16 @@ fn the_format_is_found_by_architecture_model_type_and_id() {
     assert_eq!(r.for_config(&config).unwrap().id, "inkling2");
     assert_eq!(r.for_config(&json!({"architectures": ["Inkling2ForConditionalGeneration"]})).unwrap().id, "inkling2");
     assert_eq!(r.for_config(&json!({"model_type": "inkling2"})).unwrap().id, "inkling2");
-    assert_eq!(r.by_id("inkling2").unwrap().names, &["Inkling2ForConditionalGeneration", "inkling2"]);
+    // the looped Mini writes the same framing: its architecture and model type resolve to the same format
+    let mini: Value =
+        serde_json::from_str(&std::fs::read_to_string(testdata().join("../inkling2_loop/config.json")).unwrap()).unwrap();
+    assert_eq!(r.for_config(&mini).unwrap().id, "inkling2");
+    assert_eq!(r.for_config(&json!({"architectures": ["Inkling2LoopForConditionalGeneration"]})).unwrap().id, "inkling2");
+    assert_eq!(r.for_config(&json!({"model_type": "inkling2_loop"})).unwrap().id, "inkling2");
+    assert_eq!(
+        r.by_id("inkling2").unwrap().names,
+        &["Inkling2ForConditionalGeneration", "inkling2", "Inkling2LoopForConditionalGeneration", "inkling2_loop"]
+    );
     let f = r.open(&testdata(), None).unwrap();
     assert_eq!(f.id(), "inkling2");
     assert_eq!(f.chat_template().map(|t| t.source()), Some(TEMPLATE));
