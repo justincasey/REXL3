@@ -334,7 +334,11 @@ pub fn qkv_post3(
     st: &Stream,
 ) -> Result<(), CudaError> {
     let need = rows.saturating_sub(1) * lda * 4 + WIDTH * 4;
-    if lda < WIDTH || [q, k, v].iter().any(|b| b.bytes() < need) || qkv.bytes() < (row0 + rows) * 3 * WIDTH * 2 || meta.bytes() < (row0 + rows) * 16 {
+    if lda < WIDTH
+        || [q, k, v].iter().any(|b| b.bytes() < need)
+        || qkv.bytes() < (row0 + rows) * 3 * WIDTH * 2
+        || meta.bytes() < (row0 + rows) * 16
+    {
         return Err(super::INVALID);
     }
     unsafe {
@@ -388,7 +392,11 @@ fn lin_from(
                 return Err(format!("`{name}`: an EXL3 group of {} x {}, the tower wants {k} x {n}", lg.group.k, lg.group.n));
             }
             if lg.bias.is_some() != bias {
-                return Err(format!("`{name}`: the group {} a bias, the tower expects it {}", if lg.bias.is_some() { "has" } else { "has no" }, if bias { "to" } else { "not to" }));
+                return Err(format!(
+                    "`{name}`: the group {} a bias, the tower expects it {}",
+                    if lg.bias.is_some() { "has" } else { "has no" },
+                    if bias { "to" } else { "not to" }
+                ));
             }
             let bits = match (*mode, lg.bias.take()) {
                 (BiasMode::Exact, Some(b)) => {
@@ -484,7 +492,13 @@ impl Inkling2VisionTower {
         Self::load_from(load, &mut Source::Exl3 { group, bias }, layers, max_rows, out_hidden)
     }
 
-    fn load_from(load: &mut Load<'_>, src: &mut Source<'_, '_>, layers: usize, max_rows: usize, out_hidden: usize) -> Result<Self, String> {
+    fn load_from(
+        load: &mut Load<'_>,
+        src: &mut Source<'_, '_>,
+        layers: usize,
+        max_rows: usize,
+        out_hidden: usize,
+    ) -> Result<Self, String> {
         let p = format!("{PREFIX}backbone.");
         let w = WIDTH;
         let mut get = |name: &str, shape: &[usize]| -> Result<Vec<u16>, String> {
@@ -570,7 +584,9 @@ impl Inkling2VisionTower {
                 if let Qkv::Split(t) = &l.qkv {
                     all.extend(t.iter());
                 }
-                all.extend([&l.wo, &l.wfc, &l.wproj].into_iter().filter_map(|x| if let Lin::Exl3(e) = x { Some(e) } else { None }));
+                all.extend(
+                    [&l.wo, &l.wfc, &l.wproj].into_iter().filter_map(|x| if let Lin::Exl3(e) = x { Some(e) } else { None }),
+                );
             }
             all.extend([&proj_in, &proj_out].into_iter().filter_map(|x| if let Lin::Exl3(e) = x { Some(e) } else { None }));
             workspace_for(all.into_iter(), r)
@@ -660,7 +676,13 @@ impl Inkling2VisionTower {
         s.meta.upload(&plan.meta)?;
         s.prow.upload(&plan.prow)?;
         s.cu.upload(&plan.cu)?;
-        Ok(Staged { rows, tokens, image_tokens: images.iter().map(TowerImage::tokens).collect(), cu: plan.cu, max_len: plan.max_len })
+        Ok(Staged {
+            rows,
+            tokens,
+            image_tokens: images.iter().map(TowerImage::tokens).collect(),
+            cu: plan.cu,
+            max_len: plan.max_len,
+        })
     }
 
     /// Encode `images` (asynchronous on `st`); returns the total tokens, whose rows are [`Self::features`]. [`Self::stage`] then
@@ -769,7 +791,19 @@ impl Inkling2VisionTower {
             for t0 in (0..tokens).step_by(c) {
                 let n = c.min(tokens - t0);
                 let xin = rv(&x, t0 * MERGE * MERGE, w, 2, n * MERGE * MERGE);
-                project(&self.proj_in, &xin, MERGED, &mut s.acc, PROJ_HIDDEN, n, MERGED, PROJ_HIDDEN, LinOut::F32, &mut s.ws, st)?;
+                project(
+                    &self.proj_in,
+                    &xin,
+                    MERGED,
+                    &mut s.acc,
+                    PROJ_HIDDEN,
+                    n,
+                    MERGED,
+                    PROJ_HIDDEN,
+                    LinOut::F32,
+                    &mut s.ws,
+                    st,
+                )?;
                 bias_gelu(&s.acc, None, &s.mlp, t0, n, PROJ_HIDDEN, st)?;
             }
             let mut out = rv(&s.feats, tok0, out_hidden, 2, tokens);

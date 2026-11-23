@@ -34,8 +34,15 @@ fn the_pack_s_processor_settings_are_the_ones_the_engine_assumes() {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(dir().join("processor_config.json")).unwrap()).unwrap();
     let p = &v["image_processor"];
     assert_eq!(p["image_processor_type"], "Inkling2ImageProcessor");
-    assert_eq!((p["size"]["height"].as_u64(), p["size"]["width"].as_u64()), (Some(CELL as u64), Some(CELL as u64)), "one 40 x 40 cell is one token");
-    assert_eq!((p["do_convert_rgb"].as_bool(), p["do_rescale"].as_bool(), p["do_normalize"].as_bool()), (Some(true), Some(true), Some(true)));
+    assert_eq!(
+        (p["size"]["height"].as_u64(), p["size"]["width"].as_u64()),
+        (Some(CELL as u64), Some(CELL as u64)),
+        "one 40 x 40 cell is one token"
+    );
+    assert_eq!(
+        (p["do_convert_rgb"].as_bool(), p["do_rescale"].as_bool(), p["do_normalize"].as_bool()),
+        (Some(true), Some(true), Some(true))
+    );
     // HF's own normalisation: (v / 255 - 0.5) / 0.5 over the raw value (the engine's tower reads vLLM's CLIP-form bf16 midpoint, tested below
     // against the digest of the tensor it builds)
     assert_eq!(p["image_mean"], serde_json::json!([0.5, 0.5, 0.5]));

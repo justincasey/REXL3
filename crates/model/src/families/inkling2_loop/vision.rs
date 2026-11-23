@@ -92,7 +92,12 @@ pub fn check_config(cfg: &Inkling2LoopConfig) -> Result<(), ModelError> {
 
 /// Load the tower from the pack with scratch for one image of `max_tokens` tokens: the plain tensors (patch embedding, positions, CLS,
 /// norms, layer scales) as stored and every linear as its EXL3 group (`bias`: [`BIAS_MODE`] unless a test asks otherwise).
-pub fn load_tower(pack: &Pack, cfg: &Inkling2LoopConfig, max_tokens: usize, bias: BiasMode) -> Result<Inkling2VisionTower, ModelError> {
+pub fn load_tower(
+    pack: &Pack,
+    cfg: &Inkling2LoopConfig,
+    max_tokens: usize,
+    bias: BiasMode,
+) -> Result<Inkling2VisionTower, ModelError> {
     check_config(cfg)?;
     let mut plain = |name: &str, shape: &[usize]| pack.bf16(name, shape).map_err(|e| e.to_string());
     let mut group = |name: &str| pack.group(name).map_err(|e| e.to_string());
@@ -243,7 +248,12 @@ impl LoopEncoder {
     }
 
     /// Load the tower from the pack and wrap it: the preprocessing of `o` names the cache key, `o.max_image_tokens` sizes the scratch.
-    pub fn from_pack(pack: &Pack, cfg: &Inkling2LoopConfig, o: &ServeOptions, budget: Arc<FeatureBudget>) -> Result<Self, ModelError> {
+    pub fn from_pack(
+        pack: &Pack,
+        cfg: &Inkling2LoopConfig,
+        o: &ServeOptions,
+        budget: Arc<FeatureBudget>,
+    ) -> Result<Self, ModelError> {
         let tower = load_tower(pack, cfg, o.max_image_tokens, BIAS_MODE)?;
         let id = Inkling2Preprocessing::new(o.max_image_tokens).id();
         Self::new(tower, budget, &id, o.max_image_tokens)
@@ -364,7 +374,8 @@ mod tests {
     fn a_request_s_image_tokens_are_planned_from_the_preprocessor() {
         let pre = Inkling2Preprocessing::new(4096);
         // the fixture sizes: ceil(H / 40) x ceil(W / 40)
-        for ((w, h), (rows, cols)) in [((333, 517), (13, 9)), ((480, 320), (8, 12)), ((300, 220), (6, 8)), ((150, 1000), (25, 4))] {
+        for ((w, h), (rows, cols)) in [((333, 517), (13, 9)), ((480, 320), (8, 12)), ((300, 220), (6, 8)), ((150, 1000), (25, 4))]
+        {
             let p = pre.plan(w, h).unwrap();
             assert_eq!((p.tokens, p.grid), (rows * cols, (1, 2 * rows, 2 * cols)), "{w}x{h}");
         }
