@@ -167,7 +167,7 @@ fn round_cost(block_drafter: bool) -> RoundCost {
         (4, 26, 87.3),
         (4, 27, 88.0),
         (4, 28, 89.2),
-        (4, 32, 90.0), // C4Plan's model of real routes: 89 to 90 ms
+        (4, 32, 92.0), // 4 x 8 rows, served: 94 ms (C4Plan's model: 89 to 90)
     ];
     // past 4 streams the planner extends the line by its slope (`StepCost`)
     let grid: Vec<(usize, usize, f64)> = WINDOW_MS.to_vec();
@@ -176,7 +176,7 @@ fn round_cost(block_drafter: bool) -> RoundCost {
         tree_verify: None,
         // the proposal costs the same whatever depth is asked of it (the block runs whole), so its head table is flat
         draft: block_drafter
-            .then(|| DraftCost::new(vec![(1, 7.4), (2, 7.9), (3, 8.7), (4, 9.3)], vec![(1, 0.01), (DRAFTS_FLAT_ROWS, 0.01)], 0.0)),
+            .then(|| DraftCost::new(vec![(1, 6.4), (2, 7.0), (3, 7.7), (4, 8.3)], vec![(1, 0.01), (DRAFTS_FLAT_ROWS, 0.01)], 0.0)),
         kv_ms_per_token: 7.6e-5,
         kv_pass_ms_per_token: 0.0,
         fixed_ms: if block_drafter { 0.2 } else { 0.0 },
