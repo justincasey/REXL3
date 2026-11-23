@@ -203,6 +203,7 @@ pub fn load(
     let mut total = 0u64;
     let t0 = std::time::Instant::now();
     let embed = rd.dev(&w.embed, &mut total)?;
+    super::bootmem::stage("weights_embedding");
     let embed_norm_f32 = rd.f32_of_bf16(&w.embed_norm, &mut total)?;
     let moe = d.moe_dims(cfg.route_scale);
     // `[n_core x 2, hidden]` rows are (q, mlp) per core layer and (k, v) in the second table
@@ -312,6 +313,7 @@ pub fn load(
         evict(files.into_iter().map(|f| rd.path_of(f)));
         layers.push(layer);
         if l % 4 == 3 {
+            super::bootmem::stage(&format!("weights_layer_{}", l + 1));
             eprintln!(
                 "rexl3 event=inkling2_loop_load layers={} gib={:.2} s={:.1}",
                 l + 1,
