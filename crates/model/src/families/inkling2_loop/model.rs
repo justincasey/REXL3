@@ -718,6 +718,7 @@ impl Inkling2LoopRank {
             })
             .collect();
         self.feed_drafter(&feed)?;
+        gb_engine::round_trace::mark("c_fed");
         let mut keep = vec![0i32; self.rows.rows()];
         let mut cds = Vec::new();
         for (i, &(slot, row0, _, _)) in p.segs.iter().enumerate() {
@@ -738,6 +739,7 @@ impl Inkling2LoopRank {
         self.stage.upload(&mut self.b.cdesc, &cds, &self.st)?;
         self.vs.commit(&self.rows, Some(&self.keep), &self.st)?;
         conv::commit_layers(&self.commit_tab, 2 * self.d.visits, ConvIn::Bf16, h, &self.b.cdesc, cds.len(), h, &self.st)?;
+        gb_engine::round_trace::mark("c_committed");
         Ok(())
     }
 
@@ -1181,6 +1183,7 @@ impl Inkling2LoopRank {
     /// The gathered top `count` of rows `0..m` the tail's launches ([`Inkling2LoopRank::vocab_launch`]) ranked.
     fn vocab_download(&mut self, m: usize, count: usize) -> Result<Candidates, ModelError> {
         self.stage.sync(&self.st)?;
+        gb_engine::round_trace::mark("w_synced");
         let mut vals = vec![0f32; m * count];
         let mut ids = vec![0i32; m * count];
         self.b.tvals.download_range(0, &mut vals)?;
@@ -1442,7 +1445,9 @@ impl Inkling2LoopRank {
         let t0 = Instant::now();
         self.prepare(b, &segs, true)?;
         let t1 = Instant::now();
+        gb_engine::round_trace::mark("w_prepared");
         self.run_window(b.rows, segs.len(), count)?;
+        gb_engine::round_trace::mark("w_launched");
         let t2 = Instant::now();
         let c = self.vocab_download(b.rows, count)?;
         if let Some(t) = self.timing.as_mut() {

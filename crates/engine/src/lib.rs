@@ -11,6 +11,7 @@ pub mod boot;
 pub mod harness;
 pub mod mock;
 pub mod prefix;
+pub mod round_trace;
 pub mod score;
 
 pub use prefix::{CacheBudget, Captured, CutPolicy, Eviction, PoolRoom, PrefixCaps, PrefixConfig, PrefixHandle, PrefixStats};
@@ -1963,6 +1964,7 @@ impl<B: Backend> Engine<B> {
         if self.verifies_trees() {
             return self.decode_round_trees();
         }
+        round_trace::begin();
         let maxes: Vec<usize> = self
             .active
             .iter()
@@ -2000,6 +2002,7 @@ impl<B: Backend> Engine<B> {
         };
         // one backend call for every sequence that wants drafts, so a drafter that batches reads its weights once
         let asks: Vec<usize> = (0..self.active.len()).filter(|&i| ask_max[i] > 0).collect();
+        round_trace::mark("plan0");
         let t_draft = Instant::now();
         let native = {
             let reqs: Vec<ProposeRequest> = asks
@@ -2022,6 +2025,7 @@ impl<B: Backend> Engine<B> {
                 None => Proposal { tokens: s.drafter.propose(&s.tokens, &s.req.sampling, ask_max[i]), ..Default::default() },
             };
         }
+        round_trace::mark("proposed");
         let draft_ns = t_draft.elapsed().as_nanos() as u64;
         // what the draft that ran is modelled to have cost: a decision made after it holds the round to its whole-round rate
         let spent_draft_ms = self.round_cost.draft_ms(asks.len(), proposals.iter().map(|p| p.tokens.len()).sum());
@@ -2091,9 +2095,11 @@ impl<B: Backend> Engine<B> {
         // the backend may verify all-greedy windows on the device (fewer readback bytes); the flag of
         // each request is exactly "samples at temperature 0" and a backend must ignore it if it cannot
         let greedy: Vec<bool> = self.active.iter().map(|s| s.req.sampling.temperature == 0.0).collect();
+        round_trace::mark("planned");
         let t_verify = Instant::now();
         let outs = self.backend.step_verified(&reqs, cand, &greedy);
         let verify_ns = t_verify.elapsed().as_nanos() as u64;
+        round_trace::mark("verified");
         // the backend's own account of the step comes first: a step that reported an error has no usable rows
         if let Some(m) = self.backend_fault()? {
             return Err(StepError::Backend(m));
@@ -2200,6 +2206,8 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
+        round_trace::mark("accepted");
+        round_trace::end(streams, rows);
         self.spec.phases.record(streams, rows, asks.len(), draft_ns, verify_ns, commit_ns);
         self.active = still;
         match fatal {
