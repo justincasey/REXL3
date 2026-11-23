@@ -784,17 +784,17 @@ mod tests {
         assert_eq!(a.check(262_145), Err(gb_sched::AdmitError::ContextTooLong { tokens: 262_145, max: 262_144 }));
     }
 
-    /// The plan against three boots on one GB10 (node-1, vision off, cache off, `--spec none`; recipe record `memory-plan`, engine
-    /// `91c05af`..`04d4d60` with this plan's items priced from their `mem_stage` lines): MemAvailable the box offered at `boot_start`, the
-    /// profile, and MemAvailable the controller read once the server was ready. The plan predicts all three within 1 GiB (it was 9 GiB
-    /// high before the weights' allocation padding and the step buffers were priced).
+    /// The plan against three boots on one GB10 (node-1, vision off, cache off, `--spec none`, the experts in the arena; recipe record
+    /// `expert-arena`, engine `0a6b7e2`): MemAvailable the box offered at `boot_start`, the profile, and MemAvailable the controller read
+    /// once the server was ready. The plan predicts all three within 1 GiB (it was 9 GiB high before the step buffers and the weights'
+    /// allocation padding were priced, record `memory-plan`; the padding has since gone to the arena's one unused block).
     #[test]
     fn the_plan_predicts_memavailable_at_ready_within_a_gib_at_three_profiles() {
         const MEASURED: [(&str, usize, usize, u64, u64); 3] = [
             // (profile, slots, window, MemAvailable at boot_start MiB, MemAvailable at ready MiB)
-            ("bootstrap", 4, 262_144, 106_508, 65_072),
-            ("long", 2, 1_048_576, 106_166, 47_309),
-            ("max", 4, 1_048_576, 106_755, 15_997),
+            ("bootstrap", 4, 262_144, 118_812, 84_577),
+            ("long", 2, 1_048_576, 118_925, 67_549),
+            ("max", 4, 1_048_576, 119_330, 33_545),
         ];
         for (name, slots, win, avail, ready) in MEASURED {
             let mut o = options(slots, win);
@@ -808,8 +808,9 @@ mod tests {
         }
     }
 
-    /// The fixed overhead the capacity line prints, from the same boots: the weights' padding 6.70 GiB (the experts' 2 MiB allocations and
-    /// the residual) and the step buffers 2.6 GiB (bootstrap) to 3.7 GiB (a 1,048,576-token window: the attention partials grow with it).
+    /// The fixed overhead the capacity line prints, from the same boots: the weights' padding 0.06 GiB (the experts' arena leaves at
+    /// most one 64 MiB block unused; it was 6.70 GiB with one 2 MiB-granular allocation per expert tensor) and the step buffers 2.6 GiB
+    /// (bootstrap) to 3.7 GiB (a 1,048,576-token window: the attention partials grow with it).
     #[test]
     fn the_fixed_overhead_is_priced_and_grows_with_the_window() {
         let at = |win: usize| {
@@ -819,7 +820,7 @@ mod tests {
         };
         let (b, m) = (at(262_144), at(1_048_576));
         let g = |x: u64| x as f64 / (1u64 << 30) as f64;
-        assert_eq!(format!("{:.2}", g(b.weight_padding_bytes)), "6.70");
+        assert_eq!(format!("{:.2}", g(b.weight_padding_bytes)), "0.06");
         assert!((2.4..2.8).contains(&g(b.profile.scratch_bytes())), "{}", g(b.profile.scratch_bytes()));
         assert!((3.5..3.9).contains(&g(m.profile.scratch_bytes())), "{}", g(m.profile.scratch_bytes()));
         // the reserve is the priced buffers and a full window of history plus the variable part, never less

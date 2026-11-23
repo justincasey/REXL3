@@ -33,3 +33,7 @@
   window), and a 2 GiB variable part for graph captures and the first requests, instead of a 5 GiB blanket over everything unpriced.
   The capacity line prints the fixed overhead and the MemAvailable the plan predicts at ready (within 1 GiB of the measured at three
   profiles), `--prefix-cache auto` leaves at least the floor plus that variable part, and a plan that would leave less is refused by name.
+- The Inkling 2 Mini loader carves every expert trellis, scale stack and table from 64 MiB arena blocks instead of making one allocation of
+  each (the driver rounded each of the 9,216 expert tensors up to 2 MiB): the weights now take 13.7 GiB of the device instead of 20.3 GiB,
+  the computation is byte for byte unchanged, and the memory plan's weight padding is the arena's one unused block. The Small's loader
+  is unchanged (its experts still use plain allocations).
