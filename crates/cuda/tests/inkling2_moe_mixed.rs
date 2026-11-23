@@ -36,6 +36,15 @@ use gb_exl3::Codebook;
 
 /// The Mini pack: `REXL3_INKLING2_LOOP_DIR` (the node scripts set it) or `REXL3_INKLING2_DIR`, scanned once.
 mod pk {
+
+/// `REXL3_REQUIRE_GPU=1`: a missing device or pack fails the test instead of letting it pass by not running (set by every gate run).
+#[allow(dead_code)]
+fn not_run(why: &str) {
+    if std::env::var("REXL3_REQUIRE_GPU").as_deref() == Ok("1") {
+        panic!("REXL3_REQUIRE_GPU=1 and {why}");
+    }
+    eprintln!("{why}: not run");
+}
     use gb_exl3::checkpoint::{scan_indexed, Checkpoint};
     use std::sync::LazyLock;
 
@@ -56,7 +65,7 @@ mod pk {
 macro_rules! gpu {
     () => {
         if !device_available() {
-            eprintln!("no CUDA device: not run");
+            not_run("no CUDA device");
             return;
         }
     };
@@ -639,7 +648,7 @@ fn real_bank(layer: usize, ktab: Option<&[i32]>) -> MoeExperts {
 fn real_mini_layers_equal_the_oracle() {
     gpu!();
     if pk::pack().is_none() {
-        eprintln!("REXL3_INKLING2_LOOP_DIR and REXL3_INKLING2_DIR unset (or no pack there): not run");
+        not_run("REXL3_INKLING2_LOOP_DIR and REXL3_INKLING2_DIR unset (or no pack there)");
         return;
     }
     let st = Stream::new().unwrap();
@@ -855,5 +864,40 @@ fn bench_prefill_layers() {
             flops / med / 1e9
         );
       }
+    }
+}
+
+/// A bank built into an arena (the loader's `from_groups_arena`: one carve per tensor, 256-byte aligned, blocks shared by the layers) is the
+/// bank `from_groups` builds: the same bands with the same members (so the same `local_of`), and the same bits from the decode chain, the
+/// prefill chain and the pairs, on a mixed layer with a one-expert band and at the Mini's widths.
+#[test]
+fn an_arena_bank_equals_the_from_groups_bank() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    for (d, tiny, rows) in [(small_dims(), false, 5usize), (small_dims(), true, 3), (mini_dims(), false, 4)] {
+        let gs: Vec<Groups> = CLASSES.iter().enumerate().map(|(i, &c)| groups(&d, c, Codebook::Mul1, 90 + i as u64)).collect();
+        let class_of = layout(d.experts, tiny);
+        let plain = mixed_bank(&d, &gs, &class_of);
+        let pick = |f: fn(&Groups) -> &Vec<LoadedGroup>| -> Vec<LoadedGroup> { (0..d.experts).map(|e| f(&gs[class_of[e]])[e].clone()).collect() };
+        // a small block size makes the carves spill over several blocks, like a layer after layer of the real pack
+        let arena = gb_cuda::arena::Arena::new(8 << 20);
+        let arena_bank = MoeExperts::from_groups_arena(&pick(|g| &g.0), &pick(|g| &g.1), &pick(|g| &g.2), d, &arena).unwrap();
+        assert_eq!(plain.bands_desc(), arena_bank.bands_desc(), "the bands (widths, codebook, members) of the arena bank");
+        let mut r = Rng(555);
+        let mut s = Scratch::new(&d, rows);
+        set_mode(&mut s, (true, true));
+        for hot in [false, true] {
+            let x = rand_bf16(&mut r, rows * d.hidden, 1.5);
+            let (pk, wts) = picks(&mut r, rows, &d, None, hot);
+            let a = decode(&plain, &mut s, &x, &pk, &wts, rows, true, &st);
+            let b = decode(&arena_bank, &mut s, &x, &pk, &wts, rows, true, &st);
+            same_bits("decode out", &a.out, &b.out);
+            same_bits("decode pairs", &a.pairs, &b.pairs);
+            let a = prefill(&plain, &mut s, &x, &pk, &wts, rows, &st);
+            let b = prefill(&arena_bank, &mut s, &x, &pk, &wts, rows, &st);
+            same_bits("prefill out", &a.out, &b.out);
+            same_bits("prefill pairs", &a.pairs, &b.pairs);
+        }
+        eprintln!("arena bank == from_groups bank (hidden {}, {} experts, tiny bands {tiny}, {rows} rows)", d.hidden, d.experts);
     }
 }

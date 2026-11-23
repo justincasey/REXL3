@@ -29,12 +29,21 @@ use gb_exl3::checkpoint::{Group, LoadedGroup};
 use gb_exl3::f16::{f16_to_f64, f64_to_f16};
 use gb_exl3::{Bits, Codebook};
 
+/// `REXL3_REQUIRE_GPU=1`: a missing device or pack fails the test instead of letting it pass by not running (set by every gate run).
+#[allow(dead_code)]
+fn not_run(why: &str) {
+    if std::env::var("REXL3_REQUIRE_GPU").as_deref() == Ok("1") {
+        panic!("REXL3_REQUIRE_GPU=1 and {why}");
+    }
+    eprintln!("{why}: not run");
+}
+
 const OUT: usize = 2304;
 
 macro_rules! gpu {
     () => {
         if !device_available() {
-            eprintln!("no CUDA device: not run");
+            not_run("no CUDA device");
             return;
         }
     };

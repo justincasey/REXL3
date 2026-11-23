@@ -33,10 +33,19 @@ use gb_exl3::checkpoint::LoadedGroup;
 use gb_exl3::Codebook;
 use inkling2_support as pk;
 
+/// `REXL3_REQUIRE_GPU=1`: a missing device or pack fails the test instead of letting it pass by not running (set by every gate run).
+#[allow(dead_code)]
+fn not_run(why: &str) {
+    if std::env::var("REXL3_REQUIRE_GPU").as_deref() == Ok("1") {
+        panic!("REXL3_REQUIRE_GPU=1 and {why}");
+    }
+    eprintln!("{why}: not run");
+}
+
 macro_rules! gpu {
     () => {
         if !device_available() {
-            eprintln!("no CUDA device: not run");
+            not_run("no CUDA device");
             return;
         }
     };
@@ -538,7 +547,7 @@ fn mlp_in(r: &mut Rng, layer: usize, rows: usize) -> Vec<f64> {
 fn real_layers_equal_the_reference_and_the_oracle() {
     gpu!();
     if pk::pack().is_none() {
-        eprintln!("REXL3_INKLING2_DIR unset: not run");
+        not_run("REXL3_INKLING2_DIR unset");
         return;
     }
     let st = Stream::new().unwrap();
@@ -592,7 +601,7 @@ fn real_layers_equal_the_reference_and_the_oracle() {
 fn bench_real_moe_layer() {
     gpu!();
     if pk::pack().is_none() {
-        eprintln!("REXL3_INKLING2_DIR unset: not run");
+        not_run("REXL3_INKLING2_DIR unset");
         return;
     }
     let st = Stream::new().unwrap();

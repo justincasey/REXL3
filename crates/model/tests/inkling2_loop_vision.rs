@@ -27,12 +27,20 @@ use gb_vision::preprocessor::ImagePreprocessor;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+/// `REXL3_REQUIRE_GPU=1`: a missing device, pack or ids file fails the test instead of letting it pass by not running (set by every gate run).
+fn not_run(why: &str) {
+    if std::env::var("REXL3_REQUIRE_GPU").as_deref() == Ok("1") {
+        panic!("REXL3_REQUIRE_GPU=1 and {why}");
+    }
+    eprintln!("{why}: not run");
+}
+
 const OUT: usize = 2304;
 
 macro_rules! gpu {
     () => {
         if !device_available() {
-            eprintln!("no CUDA device: not run");
+            not_run("no CUDA device");
             return;
         }
     };
@@ -47,7 +55,7 @@ fn repo() -> PathBuf {
 fn pack_dir() -> Option<PathBuf> {
     let d = std::env::var_os("REXL3_INKLING2_LOOP_DIR").map(PathBuf::from).filter(|d| d.is_dir());
     if d.is_none() {
-        eprintln!("REXL3_INKLING2_LOOP_DIR is not a directory: not run");
+        not_run("REXL3_INKLING2_LOOP_DIR is not a directory");
     }
     d
 }

@@ -23,6 +23,14 @@ use gb_model::rows::RowBatch;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+/// `REXL3_REQUIRE_GPU=1`: a missing device, pack or ids file fails the test instead of letting it pass by not running (set by every gate run).
+fn not_run(why: &str) {
+    if std::env::var("REXL3_REQUIRE_GPU").as_deref() == Ok("1") {
+        panic!("REXL3_REQUIRE_GPU=1 and {why}");
+    }
+    eprintln!("{why}: not run");
+}
+
 const COUNT: usize = 64;
 /// Elements of one tap plane of a row, and of the four of them.
 const H: usize = 2304;
@@ -44,16 +52,16 @@ struct Env {
 
 fn env() -> Option<Env> {
     if !device_available() {
-        eprintln!("no CUDA device: not run");
+        not_run("no CUDA device");
         return None;
     }
     let (Some(dir), Some(file)) = (std::env::var_os("REXL3_INKLING2_LOOP_DIR").map(PathBuf::from), std::env::var_os("LOOP_LONG_IDS_FILE"))
     else {
-        eprintln!("REXL3_INKLING2_LOOP_DIR or LOOP_LONG_IDS_FILE unset: not run");
+        not_run("REXL3_INKLING2_LOOP_DIR or LOOP_LONG_IDS_FILE unset");
         return None;
     };
     if !dir.join("config.json").exists() {
-        eprintln!("{}: no config.json: not run", dir.display());
+        not_run(&format!("{}: no config.json", dir.display()));
         return None;
     }
     let tokens: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
@@ -391,11 +399,11 @@ fn draft_equals_the_forced_replay() {
     let q1 = rank.propose(&[(1, anchor, pos)]).unwrap()[0].expect("slot 1 drafts after the rounds");
     assert_eq!(q0, q1, "after {rounds} rounds the drafts of the two slots differ");
     println!("LOOP_SPEC_replay rounds {rounds} drafted {drafted} accepted {accepted} final_drafts {q0:?} previous {last:?}");
-    // the drafter fed by the windows' taps against one fed by a prefill of the same ids (informative: the two paths' taps need not agree bit for
-    // bit, the verify window keeps every committed token the target's own either way)
+    // the drafter fed by the windows' taps against one fed by a prefill of the same ids (recorded equal; asserted so a drift of either path fails)
     prefill(&mut rank, 2, &seq, &[seq.len()]);
     let q2 = rank.propose(&[(2, anchor, pos)]).unwrap()[0].expect("slot 2 drafts");
     println!("LOOP_SPEC_replay_vs_prefill_context equal {} window_fed {q0:?} prefill_fed {q2:?}", q0 == q2);
+    assert_eq!(q0, q2, "the drafter fed by the windows' taps proposes differently from one fed by a prefill of the same ids");
     for s in 0..3 {
         rank.end_slot(s);
     }
@@ -533,4 +541,63 @@ fn a_cached_decode_equals_the_uncached_one_through_windows() {
     rank.release_prefix(snap, &pages);
     rank.end_slot(0);
     rank.end_slot(1);
+}
+
+/// The chat prompt of `inkling2_loop_rank.rs`, tokenized with the pack's tokenizer.
+const SKY: [u32; 26] = [
+    200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 24, 200010, 200000, 200004, 100887, 149881, 150011, 156021, 151661,
+    149876, 158808, 149884, 152978, 152778, 13, 200010,
+];
+
+/// A drafter that proposes nothing a verify window accepts is a drafter with wrong weights or taps: on a real chat prompt some drafts of 16 rounds
+/// are accepted (the replay test above runs noise prompts, where none are).
+#[test]
+fn drafts_are_accepted_on_a_chat_prompt() {
+    let _g = serial();
+    let Some(env) = env() else { return };
+    // two slots of an 8-row window each
+    let mut rank = rank_with(&env, true, ModelOptions { slots: 4, kv_pages: 24, max_context: 4096, prefill_rows: 2000, window_rows: 16 });
+    rank.begin_slot(0).unwrap();
+    rank.begin_slot(1).unwrap();
+    let c = rank.prefill_chunk(&batch(0, &SKY, 0), Some(SKY.len() - 1)).unwrap().expect("candidates of the last row");
+    rank.prefill_chunk(&batch(1, &SKY, 0), None).unwrap();
+    rank.flush().unwrap();
+    let (mut pos, mut anchor) = (SKY.len(), c.ids[0] as u32);
+    let (mut accepted, mut rounds) = (0usize, 0usize);
+    for round in 0..16 {
+        let (drafts, acc, next) = verify_round(&mut rank, 0, 1, pos, anchor, &format!("round {round}"));
+        println!("LOOP_SPEC_chat round {round} pos {pos} drafts {drafts:?} accepted {acc} next {next}");
+        accepted += acc;
+        rounds += 1;
+        pos += acc + 1;
+        anchor = next;
+    }
+    println!("LOOP_SPEC_chat rounds {rounds} accepted {accepted}");
+    assert!(accepted > 0, "no draft of {rounds} rounds on a chat prompt was accepted: the drafter's weights or taps are wrong");
+    rank.end_slot(0);
+    rank.end_slot(1);
+}
+
+/// The rank's and the drafter's host staging is released by `flush` (the step's own sync) even when no stream proposes: the drafter's copies of
+/// every commit used to wait for a proposal's sync that never came, a leak of a few small buffers a window.
+#[test]
+fn flush_releases_the_drafters_staging_when_nothing_proposes() {
+    let _g = serial();
+    let Some(env) = env() else { return };
+    let mut rank = rank(&env, true);
+    prefill(&mut rank, 0, &env.tokens[..600], &[600]);
+    let mut worst = 0;
+    for w in 0..40 {
+        let pos = 600 + w;
+        // what the backend does each step: flush, a window, its commit; the drafter is fed by the commit at the next call and never asked
+        rank.flush().unwrap();
+        rank.window_candidates(&batch(0, &env.tokens[pos..pos + 1], pos), COUNT).unwrap();
+        rank.commit(0, 1);
+        rank.flush().unwrap();
+        worst = worst.max(rank.draft_staged().unwrap());
+        assert_eq!(rank.staged(), 0, "window {w}: the rank's staging after a flush");
+    }
+    println!("LOOP_SPEC_staged worst_after_flush {worst}");
+    assert_eq!(worst, 0, "the drafter's staging was not released by flush");
+    rank.end_slot(0);
 }

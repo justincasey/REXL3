@@ -33,6 +33,15 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, LazyLock, Mutex};
 
+/// `REXL3_REQUIRE_GPU=1`: a missing device or pack fails the test instead of letting it pass by not running (set by every gate run).
+#[allow(dead_code)]
+fn not_run(why: &str) {
+    if std::env::var("REXL3_REQUIRE_GPU").as_deref() == Ok("1") {
+        panic!("REXL3_REQUIRE_GPU=1 and {why}");
+    }
+    eprintln!("{why}: not run");
+}
+
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn to_bf(x: f32) -> u16 {
@@ -89,12 +98,12 @@ static PACK: LazyLock<Option<Pack>> = LazyLock::new(|| {
 
 fn pack() -> Option<&'static Pack> {
     if !device_available() {
-        eprintln!("no CUDA device: not run");
+        not_run("no CUDA device");
         return None;
     }
     let p = PACK.as_ref();
     if p.is_none() {
-        eprintln!("REXL3_INKLING2_DIR unset: not run");
+        not_run("REXL3_INKLING2_DIR unset");
     }
     p
 }
@@ -988,8 +997,8 @@ mod mini_drafter {
     use gb_cuda::graph::Graph;
     use gb_cuda::inkling2::dspark::mini::*;
     use gb_cuda::inkling2::dspark::{
-        CommitSeg, DraftError, DrafterOptions, PlaneFmt, ProposeOpts, ProposeOut, ProposeReq, Trace, BLOCK, DRAFTS, HEAD_DIM, MARKOV_RANK,
-        PAGE_TOKENS, WINDOW,
+        attn_parts, CommitSeg, DraftError, DrafterOptions, PlaneFmt, ProposeOpts, ProposeOut, ProposeReq, Trace, BLOCK, DRAFTS, HEAD_DIM,
+        MARKOV_RANK, PAGE_TOKENS, WINDOW,
     };
     use gb_cuda::inkling2::VOCAB_VALID;
     use gb_cuda::{device_available, DevBuf, Stream};
@@ -1065,11 +1074,11 @@ mod mini_drafter {
 
     fn world() -> Option<(&'static MiniHostDrafter, World)> {
         if !device_available() {
-            eprintln!("no CUDA device: not run");
+            super::not_run("no CUDA device");
             return None;
         }
         let Some(host) = HOST.as_ref() else {
-            eprintln!("REXL3_INKLING2_LOOP_DIR unset: not run");
+            super::not_run("REXL3_INKLING2_LOOP_DIR unset");
             return None;
         };
         let ck = pk::mini_pack().unwrap();
@@ -1649,6 +1658,137 @@ mod mini_drafter {
             }
         }
         gb_cuda::exl3_linear::set_pdl_mask(0).unwrap();
+    }
+
+    /// A proposal for 0 or for more requests than the scratch was sized for is refused by the graph-capture entry too (its scratch is
+    /// `max_reqs * 8` rows: a larger batch would write past it).
+    #[test]
+    fn mini_enqueue_proposal_refuses_a_batch_the_scratch_cannot_hold() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let taps = synth_taps(64, 41);
+        let tables = interleaved(5, 1);
+        let mut r = Run::new(host, &w, PlaneFmt::Bf16, &tables, 4, 64, &taps);
+        let t = Run::t(&w);
+        for b in [0usize, 5, 9] {
+            let e = r.d.enqueue_proposal(b, &t, &r.table, false, &r.st);
+            assert!(matches!(e, Err(DraftError::Refused(_))), "a proposal of {b} requests with max_reqs 4 was accepted: {e:?}");
+        }
+        gb_cuda::rt::device_sync().unwrap();
+    }
+
+    /// Contexts past the one-group range of the global layer: p = 4,095, 4,096, 4,097 and 5,000 (the global layer reads its context in groups of
+    /// 4,096 keys: a second group from p = 4,097 and a merge over 3 or more partials with the block), four requests in ONE launch (the
+    /// rank's `max_reqs`). Every request alone, in a reversed batch and repeated equals the batch (drafts and traces), on both planes, and the
+    /// int8 plane's drafts track the bf16 plane's.
+    #[test]
+    fn mini_contexts_past_one_group_and_a_full_launch_are_row_invariant() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let lens = [4095usize, 4096, 4097, 5000];
+        let n = 5000;
+        assert!(attn_parts(false, 4097) >= 3, "the global layer at 4,097 merges 3 or more partials: {}", attn_parts(false, 4097));
+        assert!(attn_parts(false, 4096) < attn_parts(false, 4097), "4,097 is where the second group starts");
+        let taps = synth_taps(n, 81);
+        let toks = synth_tokens(n + 1, 82);
+        let tables = interleaved(lens.len(), (n + BLOCK).div_ceil(PAGE_TOKENS));
+        let mut drafts = vec![];
+        for plane in [PlaneFmt::Bf16, PlaneFmt::Int8] {
+            let mut r = Run::new(host, &w, plane, &tables, lens.len(), n + BLOCK, &taps);
+            let segs: Vec<CommitSeg> =
+                lens.iter().enumerate().map(|(s, &l)| CommitSeg { slot: s, pos0: 0, rows: l, tap_row0: 0 }).collect();
+            r.commit(&segs);
+            let reqs: Vec<ProposeReq> = lens.iter().enumerate().map(|(s, &l)| ProposeReq { slot: s, anchor: toks[l] }).collect();
+            let one = |r: &mut Run, q: &[ProposeReq]| {
+                let o = r.propose(&w, q, &TRACE);
+                (o.tokens, o.trace.unwrap())
+            };
+            let all = one(&mut r, &reqs);
+            assert_sane(&format!("{plane:?} full launch"), &all.0, &all.1);
+            let rev: Vec<ProposeReq> = reqs.iter().rev().copied().collect();
+            let rev = one(&mut r, &rev);
+            same(&format!("{plane:?} repeat"), &all, &one(&mut r, &reqs));
+            for (i, q) in reqs.iter().enumerate() {
+                let alone = one(&mut r, std::slice::from_ref(q));
+                same(&format!("{plane:?} length {} alone", lens[i]), &(vec![all.0[i]], vec![all.1[i].clone()]), &alone);
+                let j = lens.len() - 1 - i;
+                same(&format!("{plane:?} length {} reversed", lens[i]), &(vec![all.0[i]], vec![all.1[i].clone()]), &(vec![rev.0[j]], vec![rev.1[j].clone()]));
+            }
+            eprintln!("{plane:?}: lengths {lens:?} in one launch: alone == reversed == repeated == batch; drafts {:?}", all.0);
+            drafts.push(all.0);
+        }
+        let agree = (0..lens.len()).map(|i| (0..DRAFTS).filter(|&j| drafts[0][i][j] == drafts[1][i][j]).count()).sum::<usize>();
+        eprintln!("int8 vs bf16 plane at long contexts: {agree} of {} drafts agree", lens.len() * DRAFTS);
+    }
+
+    /// A replayed proposal graph follows the positions it is re-staged with: slots whose contexts grew by 3 rows after the capture give the
+    /// drafts an eager proposal at the new positions gives (and not the captured positions' drafts: those differ).
+    #[test]
+    fn mini_graph_replay_follows_restaged_positions() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let taps = synth_taps(SYN, 91);
+        let toks = synth_tokens(SYN + 1, 92);
+        let lens = [40usize, 700, 1024, 1290];
+        let tables = interleaved(lens.len(), (SYN + BLOCK).div_ceil(PAGE_TOKENS));
+        for plane in [PlaneFmt::Bf16, PlaneFmt::Int8] {
+            let mut r = Run::new(host, &w, plane, &tables, lens.len(), SYN + BLOCK, &taps);
+            let segs: Vec<CommitSeg> =
+                lens.iter().enumerate().map(|(s, &n)| CommitSeg { slot: s, pos0: 0, rows: n, tap_row0: 0 }).collect();
+            r.commit(&segs);
+            let t = Run::t(&w);
+            let propose = |r: &mut Run, lens: &[usize]| -> (usize, Vec<ProposeReq>) {
+                let reqs: Vec<ProposeReq> = lens.iter().enumerate().map(|(s, &n)| ProposeReq { slot: s, anchor: toks[n] }).collect();
+                let b = r.d.stage_proposal(&reqs, None, &t, &r.st).unwrap();
+                (b, reqs)
+            };
+            let (b, _) = propose(&mut r, &lens);
+            let g = {
+                let (d, table, st) = (&mut r.d, &r.table, &r.st);
+                Graph::capture(st, || d.enqueue_proposal(b, &t, table, false, st)).map_err(|_| "capture").unwrap()
+            };
+            g.launch(&r.st).unwrap();
+            let before = r.d.finish_proposal(b, false, &r.st).unwrap();
+            // every slot grows by 3 rows: new positions, the same shapes
+            let grown: Vec<usize> = lens.iter().map(|n| n + 3).collect();
+            let more: Vec<CommitSeg> = lens.iter().enumerate().map(|(s, &n)| CommitSeg { slot: s, pos0: n, rows: 3, tap_row0: n }).collect();
+            r.commit(&more);
+            let (b2, _) = propose(&mut r, &grown);
+            r.d.enqueue_proposal(b2, &t, &r.table, false, &r.st).unwrap();
+            let eager = r.d.finish_proposal(b2, false, &r.st).unwrap();
+            propose(&mut r, &grown);
+            g.launch(&r.st).unwrap();
+            let replay = r.d.finish_proposal(b2, false, &r.st).unwrap();
+            assert_eq!(replay, eager, "{plane:?}: the replay at the new positions differs from the eager proposal there");
+            assert_ne!(eager, before, "{plane:?}: the grown contexts draft the same as the captured ones (the test pins no position)");
+            eprintln!("{plane:?}: a graph captured at {lens:?} replays at {grown:?} as the eager proposal does");
+        }
+    }
+
+    /// A million positions: the global layer's context in 256 groups of 4,096 keys plus the block (`max_parts` 257), one slot filled by 256
+    /// commits of 4,096 rows over one reused feature buffer. The proposal is deterministic, sane, and its partial count is the host twin's.
+    #[test]
+    fn mini_a_million_positions_use_257_partials() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        const CTX: usize = 1_048_576;
+        assert_eq!(attn_parts(false, CTX), 257, "the host twin's partial count at a million positions");
+        assert_eq!(gb_cuda::inkling2::dspark::attn_parts_device(false, CTX), 257, "the kernel's own count");
+        let taps = synth_taps(4096, 101);
+        let toks = synth_tokens(64, 102);
+        let tables = interleaved(1, (CTX + BLOCK).div_ceil(PAGE_TOKENS));
+        let mut r = Run::new(host, &w, PlaneFmt::Int8, &tables, 1, CTX + BLOCK, &taps);
+        let t0 = std::time::Instant::now();
+        for c in 0..CTX / 4096 {
+            r.commit(&[CommitSeg { slot: 0, pos0: c * 4096, rows: 4096, tap_row0: 0 }]);
+        }
+        eprintln!("a million positions committed in {:.1} s", t0.elapsed().as_secs_f64());
+        let req = [ProposeReq { slot: 0, anchor: toks[0] }];
+        let a = r.propose(&w, &req, &TRACE);
+        let b = r.propose(&w, &req, &TRACE);
+        assert_sane("a million positions", &a.tokens, a.trace.as_ref().unwrap());
+        same("a million positions, twice", &(a.tokens.clone(), a.trace.clone().unwrap()), &(b.tokens, b.trace.unwrap()));
+        eprintln!("a million positions: drafts {:?}", a.tokens[0]);
     }
 
     /// Golden hashes of one run on the pinned pack (`testdata/gpu/golden_inkling2_loop_dspark.txt`; `REXL3_GOLDEN_OUT=FILE` writes them

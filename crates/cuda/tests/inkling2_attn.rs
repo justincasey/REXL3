@@ -50,6 +50,8 @@ const OUT_LD: usize = Q_ROW + 64;
 
 fn gpu() -> Option<Stream> {
     if !device_available() {
+        // `REXL3_REQUIRE_GPU=1` (set by every gate run): a missing device fails the test instead of passing it by not running
+        assert!(std::env::var("REXL3_REQUIRE_GPU").as_deref() != Ok("1"), "REXL3_REQUIRE_GPU=1 and no CUDA device");
         eprintln!("no CUDA device: skipping");
         return None;
     }

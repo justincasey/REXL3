@@ -34,10 +34,19 @@ use gb_exl3::checkpoint::{Group, LoadedGroup};
 use gb_exl3::f16::{f16_to_f64, f64_to_f16};
 use gb_exl3::{Bits, Codebook};
 
+/// `REXL3_REQUIRE_GPU=1`: a missing device or pack fails the test instead of letting it pass by not running (set by every gate run).
+#[allow(dead_code)]
+fn not_run(why: &str) {
+    if std::env::var("REXL3_REQUIRE_GPU").as_deref() == Ok("1") {
+        panic!("REXL3_REQUIRE_GPU=1 and {why}");
+    }
+    eprintln!("{why}: not run");
+}
+
 macro_rules! gpu {
     () => {
         if !device_available() {
-            eprintln!("no CUDA device: not run");
+            not_run("no CUDA device");
             return;
         }
     };
@@ -443,7 +452,8 @@ fn mix_gpu(src: &[DevBuf], ad: Option<&DevBuf>, q: &DevBuf, gam: &[DevBuf], rows
 #[test]
 fn mix_equals_the_float64_reference_and_rows_are_invariant() {
     gpu!();
-    for h in [HIDDEN, MINI_HIDDEN_] {
+    // 256 is a block of 32 threads: fewer than the 36 totals of 9 sources and 3 queries (each total must still be written)
+    for h in [256, HIDDEN, MINI_HIDDEN_] {
         mix_case_at(h);
     }
 }
@@ -845,7 +855,7 @@ fn ops_equal_the_oracle_on_the_real_weights() {
         return;
     };
     if pk::pack().is_none() {
-        eprintln!("REXL3_INKLING2_DIR unset: not run");
+        not_run("REXL3_INKLING2_DIR unset");
         return;
     }
     let st = Stream::new().unwrap();

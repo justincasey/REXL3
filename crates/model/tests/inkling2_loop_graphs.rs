@@ -23,7 +23,7 @@
 use gb_cuda::device_available;
 use gb_engine::RowRequest;
 use gb_model::families::inkling2_loop::config::Inkling2LoopConfig;
-use gb_model::families::inkling2_loop::model::{load_pack, Inkling2LoopRank, ModelOptions};
+use gb_model::families::inkling2_loop::model::{load_pack, Inkling2LoopRank, Lane, Launch, ModelOptions, Mutant};
 use gb_model::forward::Candidates;
 use gb_model::rows::RowBatch;
 use sha2::{Digest, Sha256};
@@ -36,13 +36,26 @@ fn pack_dir() -> Option<PathBuf> {
     dir.join("config.json").exists().then_some(dir)
 }
 
+/// A missing device, pack or ids file is a pass unless `REXL3_REQUIRE_GPU=1`, which makes it a failure (a gate must not pass by not running).
+fn skip(why: &str) -> bool {
+    if std::env::var("REXL3_REQUIRE_GPU").as_deref() == Ok("1") {
+        panic!("REXL3_REQUIRE_GPU=1 and {why}");
+    }
+    eprintln!("{why}: not run");
+    true
+}
+
 fn rank_and_tokens() -> Option<(Inkling2LoopRank, Vec<u32>)> {
+    rank_with(ModelOptions { slots: 4, kv_pages: 24, max_context: 4096, prefill_rows: 2000, window_rows: 8 })
+}
+
+fn rank_with(opts: ModelOptions) -> Option<(Inkling2LoopRank, Vec<u32>)> {
     if !device_available() {
-        eprintln!("no CUDA device: not run");
+        skip("no CUDA device");
         return None;
     }
     let (Some(dir), Some(file)) = (pack_dir(), std::env::var_os("LOOP_LONG_IDS_FILE")) else {
-        eprintln!("REXL3_INKLING2_LOOP_DIR or LOOP_LONG_IDS_FILE unset: not run");
+        skip("REXL3_INKLING2_LOOP_DIR or LOOP_LONG_IDS_FILE unset");
         return None;
     };
     let tokens: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
@@ -50,7 +63,6 @@ fn rank_and_tokens() -> Option<(Inkling2LoopRank, Vec<u32>)> {
     let cfg = Inkling2LoopConfig::from_json(&serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap())
         .unwrap();
     let w = load_pack(&cfg, &dir).unwrap();
-    let opts = ModelOptions { slots: 4, kv_pages: 24, max_context: 4096, prefill_rows: 2000, window_rows: 8 };
     Some((Inkling2LoopRank::new(cfg, w, opts).unwrap(), tokens))
 }
 
@@ -77,23 +89,31 @@ impl Checked {
     /// The window `reqs` run eagerly, then three times through the graph cache: logits and candidates equal bit for bit. Returns the eager candidates.
     fn check(&mut self, rank: &mut Inkling2LoopRank, name: &str, reqs: &[RowRequest]) -> Candidates {
         let b = RowBatch::from_requests(reqs);
-        // the reference: no graph, no side streams (every chain one after another on the rank's stream)
+        // the reference: no graph, and every sixth window also no side streams (every chain one after another on the rank's stream; switching the
+        // overlap forgets the graphs, so the windows in between keep replaying at their new positions against the overlapped eager reference)
         rank.set_graphs(false);
-        rank.set_overlap(false);
+        let seq = self.windows % 6 == 0;
+        rank.set_overlap(!seq);
         let logits = rank.window_logits(&b).unwrap();
         let cand = rank.window_candidates(&b, COUNT).unwrap();
-        // eager with the side streams
-        rank.set_overlap(true);
-        let l = rank.window_logits(&b).unwrap();
-        assert!(bytes_of(&l) == bytes_of(&logits), "{name}: the overlapped eager window's logits differ from the sequential one's");
-        assert!(rank.window_candidates(&b, COUNT).unwrap() == cand, "{name}: the overlapped eager window's candidates differ");
+        if seq {
+            // eager with the side streams equals the sequential window
+            rank.set_overlap(true);
+            let l = rank.window_logits(&b).unwrap();
+            assert!(bytes_of(&l) == bytes_of(&logits), "{name}: the overlapped eager window's logits differ from the sequential one's");
+            assert!(rank.window_candidates(&b, COUNT).unwrap() == cand, "{name}: the overlapped eager window's candidates differ");
+        }
         rank.set_graphs(true);
+        let replays_before = rank.graph_stats().replays;
         for run in 0..3 {
             let l = rank.window_logits(&b).unwrap();
             assert!(bytes_of(&l) == bytes_of(&logits), "{name} run {run}: the graph window's logits differ from the eager window's");
             let c = rank.window_candidates(&b, COUNT).unwrap();
             assert!(c == cand, "{name} run {run}: the graph window's candidates differ from the eager window's");
         }
+        // every shape replayed: its logits window and its candidates window each replay at least once in the three runs
+        let replays = rank.graph_stats().replays - replays_before;
+        assert!(replays >= 2, "{name}: the three graph runs of each of the two windows replayed {replays} times (a shape that never replays pins nothing)");
         self.hasher.update(bytes_of(&logits));
         self.windows += 1;
         cand
@@ -180,8 +200,7 @@ fn graph_replay_equals_eager() {
         st.evictions
     );
     assert_eq!(st.capture_failures, 0, "no capture failed: {:?}", st.last_failure);
-    assert!(st.captures >= 10, "the shapes captured ({} captures)", st.captures);
-    assert!(st.replays > st.captures, "the shapes replayed ({} replays, {} captures)", st.replays, st.captures);
+    assert!(st.replays >= 2 * ck.windows as u64, "every window shape replayed ({} replays for {} windows)", st.replays, ck.windows);
     for s in 0..4 {
         rank.end_slot(s);
     }
@@ -268,5 +287,178 @@ fn decode_step_timing() {
         );
     }
     rank.flush().unwrap();
+    rank.end_slot(0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// the review's findings: behaviour that failed before the fixes
+
+/// One-row reference of `reqs` (graphs off, side streams off) and what the same window answers under the current settings.
+fn reference(rank: &mut Inkling2LoopRank, b: &RowBatch) -> (Vec<f32>, Candidates) {
+    rank.set_graphs(false);
+    rank.set_overlap(false);
+    let l = rank.window_logits(b).unwrap();
+    let c = rank.window_candidates(b, COUNT).unwrap();
+    (l, c)
+}
+
+/// A refused capture on the prologue's two-launch wrapper and on the split top-k's: the runtime's own 900-series code reaches the cache as a
+/// capture refusal (the shape runs eagerly, counted), not as the constant of a device fault.
+#[test]
+fn a_capture_refused_inside_the_two_launch_wrappers_runs_eager() {
+    let Some((mut rank, tokens)) = rank_and_tokens() else { return };
+    prefill(&mut rank, 0, &tokens[..600]);
+    for (i, at) in [Launch::Prologue, Launch::TopK].into_iter().enumerate() {
+        let rows = 1 + i;
+        let b = RowBatch::from_requests(&[req(0, &tokens[600..600 + rows], 600)]);
+        let (_, want) = reference(&mut rank, &b);
+        rank.set_overlap(true);
+        rank.set_graphs(true);
+        rank.clear_graphs().unwrap();
+        rank.set_mutant(Some(Mutant::InvalidateBefore(at)));
+        let before = rank.graph_stats();
+        for run in 0..4 {
+            let c = rank.window_candidates(&b, COUNT).unwrap_or_else(|e| panic!("{at:?} run {run}: a refused capture failed the window: {e}"));
+            assert!(c == want, "{at:?} run {run}: a refused capture changed the answer");
+        }
+        let st = rank.graph_stats();
+        println!("LOOP_GRAPH_refusal_{at:?} capture_failures {} last_failure {:?}", st.capture_failures, st.last_failure);
+        assert_eq!(st.capture_failures - before.capture_failures, 1, "{at:?}: the shape's capture failed once and is eager for good");
+        assert_eq!(st.captures - before.captures, 0, "{at:?}: nothing was captured");
+        rank.set_mutant(None);
+    }
+    rank.end_slot(0);
+}
+
+/// A capture that fails AFTER the lanes were forked (and before any join) leaves the rank and its lane streams usable: the window answers, the
+/// shape runs eagerly, and another shape captures and replays.
+#[test]
+fn a_capture_that_fails_after_the_fork_leaves_the_lanes_usable() {
+    let Some((mut rank, tokens)) = rank_and_tokens() else { return };
+    prefill(&mut rank, 0, &tokens[..600]);
+    let b1 = RowBatch::from_requests(&[req(0, &tokens[600..601], 600)]);
+    let b2 = RowBatch::from_requests(&[req(0, &tokens[600..603], 600)]);
+    let (_, want1) = reference(&mut rank, &b1);
+    let (_, want2) = reference(&mut rank, &b2);
+    rank.set_overlap(true);
+    rank.set_graphs(true);
+    rank.clear_graphs().unwrap();
+    rank.set_mutant(Some(Mutant::FailAfterFork));
+    for run in 0..3 {
+        assert!(rank.window_candidates(&b1, COUNT).unwrap() == want1, "run {run}: a capture that failed after the fork changed the answer");
+    }
+    let st = rank.graph_stats();
+    assert_eq!((st.capture_failures, st.captures), (1, 0), "the capture failed after the fork and the shape is eager: {st:?}");
+    rank.set_mutant(None);
+    for run in 0..3 {
+        assert!(rank.window_candidates(&b2, COUNT).unwrap() == want2, "run {run}: another shape after the failed capture differs");
+    }
+    let st = rank.graph_stats();
+    assert_eq!((st.captures, st.replays, st.capture_failures), (1, 1, 1), "the lanes still capture and replay: {st:?}");
+    rank.end_slot(0);
+}
+
+/// The lane joins are pinned by slow-side mutants: a lane that spins before its join gives the sequential bits when the join is made, and a
+/// join that is not made gives other bits, so a fork, join or wait that is too weak (and usually wins the race) fails this test.
+#[test]
+fn a_slow_lane_is_waited_for_and_a_dropped_join_is_seen() {
+    let Some((mut rank, tokens)) = rank_and_tokens() else { return };
+    prefill(&mut rank, 0, &tokens[..600]);
+    let b = RowBatch::from_requests(&[req(0, &tokens[600..604], 600)]);
+    let (want, _) = reference(&mut rank, &b);
+    for lane in [Lane::K, Lane::V, Lane::Band(0)] {
+        rank.set_graphs(false);
+        rank.set_overlap(true);
+        rank.set_mutant(Some(Mutant::SlowLane { lane, cycles: 2_000_000, drop_join: false }));
+        let l = rank.window_logits(&b).unwrap();
+        assert!(bytes_of(&l) == bytes_of(&want), "{lane:?}: with its join made a slow lane changed the bits");
+        rank.set_mutant(Some(Mutant::SlowLane { lane, cycles: 2_000_000, drop_join: true }));
+        let l = rank.window_logits(&b).unwrap();
+        rank.set_mutant(None);
+        rank.flush().unwrap();
+        gb_cuda::rt::device_sync().unwrap();
+        assert!(bytes_of(&l) != bytes_of(&want), "{lane:?}: a join that is not made went unseen (the test pins nothing)");
+        println!("LOOP_GRAPH_slow_lane {lane:?} join_made equal join_dropped differs");
+    }
+    // the rank recovers: an ordinary overlapped window is the sequential one again
+    assert!(bytes_of(&rank.window_logits(&b).unwrap()) == bytes_of(&want), "after the mutants the overlapped window differs");
+    rank.end_slot(0);
+}
+
+/// A graph holds the structure it was captured with, so changing the overlap forgets the graphs: the next window of a captured shape is a first
+/// sighting again (eager), not a replay of the old structure.
+#[test]
+fn changing_the_overlap_forgets_the_captured_graphs() {
+    let Some((mut rank, tokens)) = rank_and_tokens() else { return };
+    prefill(&mut rank, 0, &tokens[..600]);
+    let b = RowBatch::from_requests(&[req(0, &tokens[600..601], 600)]);
+    let (_, want) = reference(&mut rank, &b);
+    rank.set_overlap(true);
+    rank.set_graphs(true);
+    for _ in 0..3 {
+        assert!(rank.window_candidates(&b, COUNT).unwrap() == want);
+    }
+    let a = rank.graph_stats();
+    assert_eq!((a.captures, a.replays), (1, 1), "captured with the lanes and replayed once: {a:?}");
+    rank.set_overlap(false);
+    assert!(rank.window_candidates(&b, COUNT).unwrap() == want);
+    let c = rank.graph_stats();
+    assert_eq!(c.replays, a.replays, "a graph captured with the lanes replayed after the lanes were switched off");
+    assert_eq!(c.eager_windows, a.eager_windows + 1, "the shape is a first sighting again");
+    for _ in 0..2 {
+        assert!(rank.window_candidates(&b, COUNT).unwrap() == want);
+    }
+    let d = rank.graph_stats();
+    assert_eq!((d.captures, d.replays), (2, 2), "captured again without the lanes, and replayed: {d:?}");
+    rank.end_slot(0);
+}
+
+/// The partial scratch holds a sliding row's 5 chunks at any context, and a graph baked in the partial-merge mode at p = 520 replays at every
+/// position of its key (the same chunk bucket) with the eager bits: at a context of 1,024 the old bound (16 partials for 8 rows) was exceeded by a
+/// 5-row window from p = 768, where the kernel dropped partials and the merge produced NaN.
+#[test]
+fn a_graph_captured_early_replays_late_at_a_small_context() {
+    for (max_context, rows) in [(1024usize, 5usize), (2048, 5)] {
+        let opts = ModelOptions { slots: 1, kv_pages: 8, max_context, prefill_rows: 1024, window_rows: 8 };
+        let Some((mut rank, tokens)) = rank_with(opts) else { return };
+        prefill(&mut rank, 0, &tokens[..520]);
+        let mut pos = 520;
+        let mut replayed = 0;
+        while pos + rows + 1 < max_context.min(1000) {
+            let toks: Vec<u32> = (0..rows).map(|j| tokens[(pos + j) % tokens.len()]).collect();
+            let b = RowBatch::from_requests(&[req(0, &toks, pos)]);
+            rank.set_graphs(false);
+            let want = rank.window_logits(&b).unwrap();
+            assert!(want.iter().all(|x| x.is_finite() || *x == f32::NEG_INFINITY), "ctx {max_context} p {pos}: the eager logits hold NaN");
+            rank.set_graphs(true);
+            let r0 = rank.graph_stats().replays;
+            for _ in 0..2 {
+                let got = rank.window_logits(&b).unwrap();
+                assert!(bytes_of(&got) == bytes_of(&want), "ctx {max_context} p {pos}: the graph window differs from the eager one (partials past the scratch?)");
+            }
+            replayed += rank.graph_stats().replays - r0;
+            rank.commit(0, rows);
+            pos += rows;
+        }
+        assert!(replayed > 20, "ctx {max_context}: the windows replayed one graph ({replayed} replays)");
+        let st = rank.graph_stats();
+        println!("LOOP_GRAPH_small_context ctx {max_context} rows {rows} last_p {pos} replays {} captures {}", st.replays, st.captures);
+        rank.end_slot(0);
+    }
+}
+
+/// The commits of a window that cannot be applied are a fatal error of the rank (the slots' state is behind their lengths and nothing is left to
+/// retry), not a retryable error of whichever request called next.
+#[test]
+fn commits_that_cannot_be_applied_are_a_fatal_error() {
+    let Some((mut rank, tokens)) = rank_and_tokens() else { return };
+    prefill(&mut rank, 0, &tokens[..300]);
+    let b = RowBatch::from_requests(&[req(0, &tokens[300..304], 300)]);
+    rank.window_candidates(&b, COUNT).unwrap();
+    rank.commit(0, 3);
+    rank.inject_commit_failure();
+    let e = rank.window_candidates(&b, COUNT).expect_err("the next call applies the commits and the injected failure surfaces");
+    assert!(e.is_fatal(), "a lost window's commits are fatal, not a request error: {e}");
+    assert!(e.to_string().contains("could not be applied"), "{e}");
     rank.end_slot(0);
 }

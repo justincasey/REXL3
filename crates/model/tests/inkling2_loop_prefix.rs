@@ -13,7 +13,6 @@
 //! * `prefix_restore_beside_decoding_streams`: a restore and the prefill after it between the windows of two decoding streams, then
 //!   windows of both together: every stream equals its solo run.
 //! * `prefix_long_prompt`: a 12,300-token prompt cut at 12,000.
-//! * `prefix_snapshot_costs`: the time of a snapshot and a restore (a measurement; no assertion on time).
 //!
 //! Lines starting `LOOP_PFX` are the measured values. Prompts are pseudo-random token ids (`LOOP_PFX_SEED`): the invariant is bitwise, not
 //! semantic.
@@ -30,6 +29,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// `REXL3_REQUIRE_GPU=1`: a missing device, pack or ids file fails the test instead of letting it pass by not running (set by every gate run).
+fn not_run(why: &str) {
+    if std::env::var("REXL3_REQUIRE_GPU").as_deref() == Ok("1") {
+        panic!("REXL3_REQUIRE_GPU=1 and {why}");
+    }
+    eprintln!("{why}: not run");
+}
+
 const KV_PAGES: usize = 400;
 
 fn pack_dir() -> Option<PathBuf> {
@@ -40,11 +47,11 @@ fn pack_dir() -> Option<PathBuf> {
 /// A rank with 4 slots on the real pack, or `None` (and a line saying why) without a device or the pack.
 fn open(snapshots: usize) -> Option<Inkling2LoopRank> {
     if !device_available() {
-        eprintln!("no CUDA device: not run");
+        not_run("no CUDA device");
         return None;
     }
     let Some(dir) = pack_dir() else {
-        eprintln!("REXL3_INKLING2_LOOP_DIR unset: not run");
+        not_run("REXL3_INKLING2_LOOP_DIR unset");
         return None;
     };
     let cfg =
@@ -569,39 +576,6 @@ fn prefix_restore_beside_decoding_streams() {
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[v.len() / 2]
-}
-
-#[test]
-fn prefix_snapshot_costs() {
-    let Some(mut rank) = open(1) else { return };
-    println!("LOOP_PFX_clock see the record's meta (the GPU clock is locked by the controller)");
-    for len in [300usize, 1500, 4096, 12_000] {
-        let toks = tokens(300 + len as u64, len);
-        prefill(&mut rank, 0, &toks, 0, len, 2048, false);
-        let (mut snap_ms, mut rest_ms) = (Vec::new(), Vec::new());
-        for run in 0..6 {
-            let t = Instant::now();
-            let (snap, pages) = rank.take_snapshot(0, len).unwrap().unwrap();
-            rank.flush().unwrap();
-            let s = t.elapsed().as_secs_f64() * 1e3;
-            let t = Instant::now();
-            rank.restore_prefix(1, snap, &pages, len).unwrap();
-            rank.flush().unwrap();
-            let r = t.elapsed().as_secs_f64() * 1e3;
-            rank.end_slot(1);
-            rank.release_prefix(snap, &pages);
-            if run > 0 {
-                (snap_ms.push(s), rest_ms.push(r));
-            }
-        }
-        println!(
-            "LOOP_PFX_cost len {len} snapshot_ms_median {:.3} restore_ms_median {:.3} runs 5 (one warm-up discarded) bytes {}",
-            median(snap_ms),
-            median(rest_ms),
-            rank.snapshot_bytes()
-        );
-        rank.end_slot(0);
-    }
 }
 
 /// A 1,800-token prompt with two images (rows 300..364 and 1,200..1,300) and the placeholders in its ids.
