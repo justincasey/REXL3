@@ -12,12 +12,17 @@
 //! | [`vocab`] | `csrc/inkling2_vocab.cu` (+ [`linear`] mode `F32Softcap`) | `logit_softcap_vocab_tp` |
 //! | [`vision`] | `csrc/inkling2_vision.cu` (+ [`linear`]) | `vision_inkling2` |
 //! | [`dspark`] | `csrc/inkling2_dspark.cu` (+ [`linear`], [`vocab`]) | `dspark_inkling2` (the drafter of one rank) |
+//! | [`loop_ctl`] | `csrc/inkling2_loop.cu` (+ [`linear`], [`mix::mix_raw`]) | the Mini's loop message controllers (pair-norm, blend + RMSNorm) |
+//!
+//! The Mini (`inkling2_loop`) reuses these kernels with its own dimensions ([`mini`]): the bf16 ops take every size as a parameter, the dense
+//! EXL3 projections go through [`linear::exl3_project`] and [`vocab::unembed_exl3`]. The constants below are the Small's and unchanged.
 //!
 //! [`reference`] holds the float64 CPU references of every op (the oracle's formulas, the Python reference oracle) the tests compare with.
 
 pub mod conv;
 pub mod dspark;
 pub mod linear;
+pub mod loop_ctl;
 pub mod mix;
 pub mod moe;
 pub mod reference;
@@ -54,4 +59,17 @@ pub(crate) const INVALID: CudaError = CudaError(1);
 
 pub(crate) fn check(rc: i32) -> Result<(), CudaError> {
     CudaError::check(rc)
+}
+
+/// The Mini's dimensions the dense ops in this directory use (`config.json` of the pack, the port spec A.1; the host half's `dims.rs` holds the
+/// whole table). The Small's constants above stay as they are: its family and kernels use them.
+pub mod mini {
+    /// Model width.
+    pub const HIDDEN: usize = 2304;
+    /// Columns of the 6-bit EXL3 unembed (the 201,024-token vocabulary padded to a multiple of 128).
+    pub const VOCAB_EXL3: usize = 201_088;
+    /// Message queries of a loop layer (q, k, v, mlp).
+    pub const MESSAGE_QUERIES: usize = 4;
+    /// Width of a controller's hidden layer (`loop_config.gate_rank`).
+    pub const GATE_RANK: usize = 64;
 }

@@ -57,14 +57,13 @@ pub fn route(logits: &[f64], bias: &[f64], rows: usize, e: usize, k: usize, scal
     (idx, w, margin)
 }
 
-/// The AttnRes mix + RMSNorm (§3.2) of one row: `sources` `[n][h]` (the last already `P + a` in fp32 when an addend applies), `q`
-/// `[nq][h]` pre-scaled fp32 values, `gammas` `[nq][h]`; returns `[nq][h]` bf16 values.
-pub fn mix_row(sources: &[&[f64]], q: &[&[f64]], gammas: &[&[f64]], eps: f64) -> Vec<Vec<f64>> {
+/// The AttnRes mix (§3.3) of one row before any norm: `sources` `[n][h]` (the last already `P + a` in fp32 when an addend applies), `q`
+/// `[nq][h]` pre-scaled fp32 values; returns `[nq][h]` in float64, unrounded (round to fp32 at the consumer: [`f32r`]).
+pub fn mix_raw_row(sources: &[&[f64]], q: &[&[f64]]) -> Vec<Vec<f64>> {
     let h = sources[0].len();
     let rho: Vec<f64> = sources.iter().map(|x| 1.0 / (x.iter().map(|v| v * v).sum::<f64>() / h as f64 + 1e-6).sqrt()).collect();
     q.iter()
-        .zip(gammas)
-        .map(|(qv, g)| {
+        .map(|qv| {
             let l: Vec<f64> =
                 sources.iter().zip(&rho).map(|(x, r)| x.iter().zip(qv.iter()).map(|(a, b)| a * b).sum::<f64>() * r).collect();
             let mx = l.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -77,10 +76,60 @@ pub fn mix_row(sources: &[&[f64]], q: &[&[f64]], gammas: &[&[f64]], eps: f64) ->
                     *mj += c * xj;
                 }
             }
+            m
+        })
+        .collect()
+}
+
+/// The AttnRes mix + RMSNorm (§3.2) of one row: `sources` `[n][h]` (the last already `P + a` in fp32 when an addend applies), `q`
+/// `[nq][h]` pre-scaled fp32 values, `gammas` `[nq][h]`; returns `[nq][h]` bf16 values.
+pub fn mix_row(sources: &[&[f64]], q: &[&[f64]], gammas: &[&[f64]], eps: f64) -> Vec<Vec<f64>> {
+    let h = sources[0].len();
+    mix_raw_row(sources, q)
+        .into_iter()
+        .zip(gammas)
+        .map(|(m, g)| {
             let rr = 1.0 / (m.iter().map(|v| v * v).sum::<f64>() / h as f64 + eps).sqrt();
             m.iter().zip(g.iter()).map(|(v, gv)| bf16(v * rr * gv)).collect()
         })
         .collect()
+}
+
+/// The plain (weightless) RMSNorm factor form `x * rsqrt(mean(x^2) + eps)` of one row.
+pub fn rms_plain(x: &[f64], eps: f64) -> Vec<f64> {
+    let r = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + eps).sqrt();
+    x.iter().map(|v| v * r).collect()
+}
+
+/// The stages of one loop controller on one row (§3.4, the oracle's `Inkling2LoopRef.blend`): `dest`, `msg` fp32 values `[h]`, `down`
+/// `[rank, 2h]`, `gain` and `forget` `[h, rank]` the stored bf16 values. Returns `(pair bf16 [2h], hdn bf16 [rank], gain fp32 [h],
+/// forget fp32 [h], blend fp32 [h])`.
+pub fn controller_row(
+    dest: &[f64],
+    msg: &[f64],
+    down: &[f64],
+    gain: &[f64],
+    forget: &[f64],
+    rank: usize,
+    eps: f64,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let h = dest.len();
+    let (d, m): (Vec<f64>, Vec<f64>) = (dest.iter().map(|&v| f32r(v)).collect(), msg.iter().map(|&v| f32r(v)).collect());
+    let pair: Vec<f64> = rms_plain(&d, eps).into_iter().chain(rms_plain(&m, eps)).map(bf16).collect();
+    let hdn: Vec<f64> =
+        (0..rank).map(|j| bf16(pair.iter().zip(&down[j * 2 * h..(j + 1) * 2 * h]).map(|(a, b)| a * b).sum())).collect();
+    let proj = |w: &[f64]| -> Vec<f64> {
+        (0..h).map(|c| f32r(hdn.iter().zip(&w[c * rank..(c + 1) * rank]).map(|(a, b)| a * b).sum())).collect()
+    };
+    let (g, f) = (proj(gain), proj(forget));
+    let blend: Vec<f64> = (0..h).map(|c| f32r((1.0 - f32r(f[c].tanh())) * d[c] + f32r(g[c].tanh()) * m[c])).collect();
+    (pair, hdn, g, f, blend)
+}
+
+/// The RMSNorm that consumes a mix or a blend (§3.2): `bf16(x * rsqrt(mean(x^2) + eps) * gamma)` of fp32 values.
+pub fn rmsnorm_w(x: &[f64], gamma: &[f64], eps: f64) -> Vec<f64> {
+    let r = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + eps).sqrt();
+    x.iter().zip(gamma).map(|(v, g)| bf16(v * r * g)).collect()
 }
 
 /// The static conv (§3.4) of `t` rows of one window: `x` `[t, c]` bf16 values, `w` `[c, 4]` (tap 3 = current), `state` `[3, c]`

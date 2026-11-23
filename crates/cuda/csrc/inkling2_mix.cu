@@ -164,6 +164,107 @@ int launch_n(const MixArgs& a, int rows, cudaStream_t st) {
     return GB_CHECK_LAUNCH();
 }
 
+
+// ---- the raw (fp32, no norm) mix: the loop's message mix and the controllers' `dest` -----------------------------------------------------
+// m_q = sum_n (p_qn * rho_n) * x_n, stored fp32 and unrounded (the numerics notes: a message and a controller's destination are fp32 values that
+// reach the pair-norm / blend as they are). The arithmetic up to m_q is the normed kernel's, line for line (same sums, same trees); only the
+// tail differs (no RMSNorm, no gamma, an fp32 store). A separate kernel, so the normed one the Small runs is untouched.
+constexpr int kMaxQRaw = 4;      // the loop message mix: q, k, v, mlp
+constexpr int kMaxNRaw = 5;      // sources a mix has at most (the port spec A.13)
+static_assert(kMaxNRaw + kMaxQRaw * kMaxNRaw <= kVals, "the raw mix's partial sums fit the shared reduction arrays");
+
+struct MixRawArgs {
+    const __nv_bfloat16* src[kMaxNRaw];
+    const __nv_bfloat16* addend;   // null: none
+    const float* q;                // [Q, H]
+    float* out[kMaxQRaw];          // [rows, ldo]
+    int n, nq, H, lds, ldo;
+};
+
+template <int N, int Q>
+__global__ void __launch_bounds__(kMaxThreads) mix_raw_kernel(MixRawArgs a) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
+    __shared__ float red[kMaxWarps][kVals];
+    __shared__ float tot[kVals];
+    const int row = blockIdx.x, c0 = 8 * threadIdx.x;
+    const float inv_h = 1.0f / (float)a.H;
+    float x[N][8];
+#pragma unroll
+    for (int n = 0; n < N; ++n) load8(a.src[n] + (size_t)row * a.lds + c0, x[n]);
+    if (a.addend) {
+        float ad[8];
+        load8(a.addend + (size_t)row * a.lds + c0, ad);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) x[N - 1][j] = x[N - 1][j] + ad[j];
+    }
+    float vals[N + Q * N];
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        float s = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s = fmaf(x[n][j], x[n][j], s);
+        vals[n] = s;
+    }
+#pragma unroll
+    for (int q = 0; q < Q; ++q) {
+        float qv[8];
+        const float4 q0 = *reinterpret_cast<const float4*>(a.q + (size_t)q * a.H + c0);
+        const float4 q1 = *reinterpret_cast<const float4*>(a.q + (size_t)q * a.H + c0 + 4);
+        qv[0] = q0.x; qv[1] = q0.y; qv[2] = q0.z; qv[3] = q0.w; qv[4] = q1.x; qv[5] = q1.y; qv[6] = q1.z; qv[7] = q1.w;
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+            float s = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s = fmaf(qv[j], x[n][j], s);
+            vals[N + q * N + n] = s;
+        }
+    }
+    block_sums<N + Q * N>(vals, red, tot);
+    float rho[N];
+#pragma unroll
+    for (int n = 0; n < N; ++n) rho[n] = 1.0f / sqrtf(tot[n] * inv_h + 1e-6f);
+#pragma unroll
+    for (int q = 0; q < Q; ++q) {
+        float l[N], mx = __int_as_float(0xff800000);
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+            l[n] = tot[N + q * N + n] * rho[n];
+            mx = fmaxf(mx, l[n]);
+        }
+        float den = 0.f;
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+            l[n] = expf(l[n] - mx);
+            den += l[n];
+        }
+        float m[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) m[j] = 0.f;
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+            const float c = (l[n] / den) * rho[n];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) m[j] = fmaf(c, x[n][j], m[j]);
+        }
+        float4* o = reinterpret_cast<float4*>(a.out[q] + (size_t)row * a.ldo + c0);
+        o[0] = make_float4(m[0], m[1], m[2], m[3]);
+        o[1] = make_float4(m[4], m[5], m[6], m[7]);
+    }
+}
+
+template <int N>
+int launch_raw_n(const MixRawArgs& a, int rows, cudaStream_t st) {
+    const dim3 grid((unsigned)rows), block((unsigned)(a.H / 8));
+    switch (a.nq) {
+        case 1: gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), mix_raw_kernel<N, 1>, grid, block, 0, st, a); break;
+        case 2: gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), mix_raw_kernel<N, 2>, grid, block, 0, st, a); break;
+        case 3: gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), mix_raw_kernel<N, 3>, grid, block, 0, st, a); break;
+        default: gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), mix_raw_kernel<N, 4>, grid, block, 0, st, a); break;
+    }
+    return GB_CHECK_LAUNCH();
+}
+
 }  // namespace
 
 // out[q] [rows, ldo] bf16 = the mix of src[0..n) (each [rows, lds] bf16; addend, when not null, [rows, lds] bf16 added to the LAST source in
@@ -203,5 +304,39 @@ GB_EXPORT int gb_inkling2_mix(const void* const* src, int n, const void* addend,
         case 7: return launch_n<7>(a, rows, st);
         case 8: return launch_n<8>(a, rows, st);
         default: return launch_n<9>(a, rows, st);
+    }
+}
+
+// out[q] [rows, ldo] f32 = the unrounded mix of src[0..n) under query q [nq, H] fp32 (pre-scaled): no norm, no gamma. 1 <= n <= 5,
+// 1 <= nq <= 4, H % 256 == 0, H <= 4608, lds % 8 == 0, ldo % 8 == 0 (the f32 rows are written in 16-byte pieces: out 16-byte aligned).
+GB_EXPORT int gb_inkling2_mix_raw(const void* const* src, int n, const void* addend, const void* q, int nq, void* const* out, int rows,
+                                  int H, int lds, int ldo, void* stream) {
+    if (rows < 0 || n < 1 || n > kMaxNRaw || nq < 1 || nq > kMaxQRaw || H <= 0 || H % 256 || H / 8 > kMaxThreads || lds < H || lds % 8 ||
+        ldo < H || ldo % 8 || !src || !q || !out)
+        return (int)cudaErrorInvalidValue;
+    MixRawArgs a{};
+    for (int i = 0; i < n; ++i) {
+        if (!src[i]) return (int)cudaErrorInvalidValue;
+        a.src[i] = static_cast<const __nv_bfloat16*>(src[i]);
+    }
+    for (int i = 0; i < nq; ++i) {
+        if (!out[i]) return (int)cudaErrorInvalidValue;
+        a.out[i] = static_cast<float*>(out[i]);
+    }
+    a.addend = static_cast<const __nv_bfloat16*>(addend);
+    a.q = static_cast<const float*>(q);
+    a.n = n;
+    a.nq = nq;
+    a.H = H;
+    a.lds = lds;
+    a.ldo = ldo;
+    if (rows == 0) return 0;
+    cudaStream_t st = gb_stream(stream);
+    switch (n) {
+        case 1: return launch_raw_n<1>(a, rows, st);
+        case 2: return launch_raw_n<2>(a, rows, st);
+        case 3: return launch_raw_n<3>(a, rows, st);
+        case 4: return launch_raw_n<4>(a, rows, st);
+        default: return launch_raw_n<5>(a, rows, st);
     }
 }
