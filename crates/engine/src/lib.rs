@@ -893,6 +893,8 @@ pub struct Engine<B: Backend> {
     /// The margin table of each sampling mode when not learning (built once: it never changes).
     frozen_margin: [MarginTable; 2],
     round_cost: RoundCost,
+    /// Factor a stream's acceptance curve fades by in a round that gave it no drafts (`None`: the curve's own decay).
+    idle_relax: Option<f64>,
     make_drafter: Box<dyn Fn() -> Box<dyn Drafter>>,
     active: Vec<Seq>,
     /// Admitted sequences whose prompt is still being prefilled, in turn: each `step` runs one slice of the front one and sends it
@@ -973,6 +975,7 @@ impl<B: Backend> Engine<B> {
             learn: false,
             frozen_margin: Mode::ALL.map(|_| MarginTable::measured(MARGIN_PRIOR_WEIGHT)),
             round_cost,
+            idle_relax: None,
             make_drafter,
             active: Vec::new(),
             prefilling: std::collections::VecDeque::new(),
@@ -1010,6 +1013,15 @@ impl<B: Backend> Engine<B> {
     pub fn with_budget(mut self, policy: BudgetPolicy, cost: RoundCost) -> Self {
         self.policy = policy;
         self.round_cost = cost;
+        self
+    }
+
+    /// A stream the budget has stopped drafting forgets what stopped it by `factor` a round (0 to 1; the default is its curve's own decay, 0.9: a
+    /// retry after about ten rounds). A drafter that is cheap to be wrong about wants a slower fade, so that a stream whose drafts keep missing
+    /// is retried rarely: a retry costs more than a serial round. Replies are the same bytes whatever the factor.
+    pub fn with_idle_relax(mut self, factor: f64) -> Self {
+        assert!(factor > 0.0 && factor <= 1.0, "an idle relax factor is in (0, 1]");
+        self.idle_relax = Some(factor);
         self
     }
 
@@ -2228,7 +2240,10 @@ impl<B: Backend> Engine<B> {
                 // a stream budgeted no drafts learns nothing from this round: every estimate that could keep it at zero drifts back
                 // to its prior (the legacy rate, the measured curve and the margin model's calibration)
                 s.stats.relax();
-                s.curve.relax();
+                match self.idle_relax {
+                    Some(f) => s.curve.relax_by(f),
+                    None => s.curve.relax(),
+                }
                 s.cal.relax();
             }
             s.cal.update(preds, drafts.len(), a);

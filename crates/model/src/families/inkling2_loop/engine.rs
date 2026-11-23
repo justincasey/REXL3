@@ -80,6 +80,22 @@ fn spec_learn_from(var: &dyn Fn(&str) -> Option<String>) -> Result<bool, ModelEr
     }
 }
 
+/// The factor a stream's acceptance curve fades by in a round that drafted nothing for it ([`ENV_SPEC_RELAX`]): 0.99 by default (the engine's
+/// own is 0.9). A drafter round costs 7 to 9 ms and a verify row 3.5, so a stream the plan has stopped drafting (prose) that retries after
+/// ten rounds loses about 9 % to its retries; at 0.99 it retries after about seventy and loses about 2 % (`bench/records/*-round-overhead`).
+pub const ENV_SPEC_RELAX: &str = "REXL3_INKLING2_LOOP_SPEC_RELAX";
+
+fn spec_relax_from(var: &dyn Fn(&str) -> Option<String>) -> Result<f64, ModelError> {
+    match var(ENV_SPEC_RELAX) {
+        None => Ok(0.99),
+        Some(v) if v.is_empty() => Ok(0.99),
+        Some(v) => match v.parse::<f64>() {
+            Ok(f) if f > 0.0 && f <= 1.0 => Ok(f),
+            _ => Err(ModelError::Config(format!("{ENV_SPEC_RELAX}={v:?}: a number in (0, 1]"))),
+        },
+    }
+}
+
 /// With a budget policy the budget reads its class priors and margin table from the traffic the engine sees (on by default; `0` freezes them
 /// at the tables measured on other models, `gb_spec::measured`): the number of drafts a request is offered then depends on what the server
 /// ran before it, never what text it gets, and never a byte of a reply. Measured: the frozen priors keep drafting on prose that the block
@@ -113,19 +129,19 @@ fn spec_policy_from(var: &dyn Fn(&str) -> Option<String>) -> Result<Option<Budge
 /// a lab bench tool on a server booted with `REXL3_ROUND_TRACE=1 REXL3_INKLING2_LOOP_CHAIN=0`
 /// (`bench/records/*-round-overhead`). The earlier table (synthetic cycled ids, `crates/model/tests/inkling2_loop_spec_timing.rs`) priced a
 /// window of real text at 60 to 70 % of its cost: real rows reach more distinct experts, so the window grows by about 3.4 ms a row at one
-/// stream (18.7 ms for 1 row, 42.5 for 8) where the table had 1.5. Points not measured (marked) are straight lines between their
-/// neighbours' measured ones. Without the block drafter (the copy drafter alone) the draft is free.
+/// stream (18.7 ms for 1 row, 42.5 for 8) where the table had 1.5. One stream's line blends the three kinds' served windows (they differ by a few percent with the text). Points not measured
+/// (marked) are straight lines between their neighbours' measured ones. Without the block drafter (the copy drafter alone) the draft is free.
 fn round_cost(block_drafter: bool) -> RoundCost {
     // (streams, total rows, ms)
     const WINDOW_MS: [(usize, usize, f64); 33] = [
-        (1, 1, 18.7),
-        (1, 2, 22.1), // between its neighbours
-        (1, 3, 25.5),
-        (1, 4, 29.4),
-        (1, 5, 31.8),
-        (1, 6, 34.4), // between its neighbours
-        (1, 7, 37.1),
-        (1, 8, 42.5),
+        (1, 1, 18.9),
+        (1, 2, 22.4), // between its neighbours
+        (1, 3, 25.9),
+        (1, 4, 29.5),
+        (1, 5, 32.6),
+        (1, 6, 35.8), // between its neighbours
+        (1, 7, 38.6),
+        (1, 8, 42.3),
         (2, 2, 25.5),
         (2, 8, 46.9),
         (2, 9, 48.1),
@@ -133,7 +149,7 @@ fn round_cost(block_drafter: bool) -> RoundCost {
         (2, 11, 52.4),
         (2, 13, 56.0),
         (2, 14, 58.5),
-        (2, 16, 63.0), // the slope of its last segment
+        (2, 16, 61.5), // a slope of 1.5 ms a row past its last measurement (the windows flatten as the experts saturate)
         (3, 3, 31.9),
         (3, 14, 60.7),
         (3, 15, 65.4),
@@ -143,14 +159,14 @@ fn round_cost(block_drafter: bool) -> RoundCost {
         (3, 19, 72.3),
         (3, 20, 73.7),
         (3, 21, 75.3),
-        (3, 24, 83.0), // the slope of its last segment
+        (3, 24, 80.5), // a slope of 1.75 ms a row past its last measurement
         (4, 4, 37.7),
         (4, 24, 84.7),
         (4, 25, 85.7),
         (4, 26, 87.3),
         (4, 27, 88.0),
         (4, 28, 89.2),
-        (4, 32, 97.0), // the slope of its last segment
+        (4, 32, 90.0), // C4Plan's model of real routes: 89 to 90 ms
     ];
     // past 4 streams the planner extends the line by its slope (`StepCost`)
     let grid: Vec<(usize, usize, f64)> = WINDOW_MS.to_vec();
@@ -678,8 +694,9 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     super::bootmem::stage("engine_ready");
     let policy = spec_policy()?;
     let learn = spec_learn()?;
+    let relax = spec_relax_from(&|n| std::env::var(n).ok())?;
     let engine = match policy {
-        Some(p) if drafting => engine.with_budget(p, round_cost(sp.drafter)).with_learning(learn),
+        Some(p) if drafting => engine.with_budget(p, round_cost(sp.drafter)).with_learning(learn).with_idle_relax(relax),
         _ => engine,
     };
     boot::fact(

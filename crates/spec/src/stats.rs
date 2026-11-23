@@ -160,6 +160,15 @@ impl AcceptCurve {
         }
     }
 
+    /// [`AcceptCurve::relax`] with its own factor per idle round, for a budget that wants a stream it stopped drafting to wait longer
+    /// than the curve's own memory (`decay`) before the fading evidence lets it try again.
+    pub fn relax_by(&mut self, factor: f64) {
+        for j in 0..MAX_POSITIONS {
+            self.reached[j] *= factor;
+            self.accepted[j] *= factor;
+        }
+    }
+
     /// Posterior mean of P(draft `j` accepted | drafts `1..j` accepted), `j` counted from 1: this stream's evidence plus `weight`
     /// pseudo-trials at `prior`. With no evidence it is the prior.
     pub fn conditional(&self, j: usize, prior: f64, weight: f64) -> f64 {
