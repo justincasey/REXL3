@@ -59,6 +59,11 @@ fn spec_tokens() -> Result<usize, ModelError> {
     }
 }
 
+/// With a budget policy, `REXL3_INKLING2_LOOP_SPEC_LEARN=1` lets the budget read its class priors and margin table from the traffic the
+/// engine sees instead of the frozen tables measured on other models (`gb_spec::measured`): the number of drafts a request is offered
+/// then depends on what the server ran before it, never what text it gets, and never a byte of a reply.
+pub const ENV_SPEC_LEARN: &str = "REXL3_INKLING2_LOOP_SPEC_LEARN";
+
 /// The env knob that picks how many of the offered drafts ride in the verify window: `fixed` (every offered draft rides, the engine's legacy
 /// budget over a flat cost), or one of the engine's budget policies by name (`curve`, `plan`, ...), which weigh the measured round cost
 /// ([`round_cost`]) against each stream's own acceptance. Replies are the same bytes under every policy.
@@ -566,8 +571,9 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     let engine = Engine::new(backend, admission, EngineConfig { max_rows: window, max_drafts, cost, drafting }, make);
     let engine = if cache.enabled() { engine.with_prefix_cache(interactive_prefix_config_from_env()?) } else { engine };
     let policy = spec_policy()?;
+    let learn = std::env::var(ENV_SPEC_LEARN).is_ok_and(|v| !v.is_empty() && v != "0");
     let engine = match policy {
-        Some(p) if drafting => engine.with_budget(p, round_cost(sp.drafter)),
+        Some(p) if drafting => engine.with_budget(p, round_cost(sp.drafter)).with_learning(learn),
         _ => engine,
     };
     boot::fact(
