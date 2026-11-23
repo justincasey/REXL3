@@ -55,10 +55,21 @@ pub fn prefill_rows(o: &ServeOptions) -> usize {
     o.prefill_chunk.clamp(1, PREFILL_ROWS_MAX)
 }
 
-/// The resident bytes the rank loads: everything but the vision tower and the drafter.
+/// The EXL3 groups of the text model the loader reads: every routed expert tensor, the six attention linears of each layer and the
+/// unembed.
+fn text_groups(cfg: &Inkling2LoopConfig, bits: &PackBits) -> u64 {
+    bits.routed.values().sum::<u64>() + cfg.layers as u64 * 6 + 1
+}
+
+/// The device bytes `device::load` holds, to the byte: the pack's own weight bytes ([`weights::weight_bytes`], the on-disk figure of
+/// the memory-fit notes) less the vision tower and the drafter (not loaded here), less the 4-byte codebook marker each EXL3 group carries on
+/// disk (the device keeps the trellis and the two fp16 scale vectors), plus the f32 copies the loader makes of the embedding norm and of
+/// layer 0's attention norm (the embedding's rmsnorm and the first AttnRes mix read f32 gammas; the bf16 layer-0 norm stays too).
 pub fn loaded_weight_bytes(cfg: &Inkling2LoopConfig, bits: &PackBits) -> u64 {
     let w = weights::weight_bytes(cfg, bits);
-    w.total() - w.vision - w.drafter
+    let h = cfg.hidden as u64;
+    let on_disk = w.total() - w.vision - w.drafter;
+    on_disk - 4 * text_groups(cfg, bits) + (h * 4 - h * 2) + h * 4
 }
 
 /// The vision options the plan prices: the tower is loaded when the server asks for images.
@@ -277,7 +288,13 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
         crate::serve::allocation_error("the weights", e, sp.weight_bytes, o.floor_bytes, MemInfo::read().as_ref())
     })?;
     if dw.bytes != sp.weight_bytes {
-        eprintln!("rexl3 level=warn event=inkling2_loop_weights_differ planned={} loaded={}", sp.weight_bytes, dw.bytes);
+        eprintln!(
+            "rexl3 level=warn event=inkling2_loop_weights_differ planned={} loaded={} delta={} \
+             (the plan's weight model and the loader disagree: fix engine::loaded_weight_bytes or device::load, the plan prices the loaded bytes)",
+            sp.weight_bytes,
+            dw.bytes,
+            sp.weight_bytes as i64 - dw.bytes as i64
+        );
     }
     boot::mark("weights_loaded", Some(gib(dw.bytes)));
     let rank = Inkling2LoopRank::new(cfg.clone(), dw, sp.model.clone())?;
@@ -325,6 +342,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
 #[cfg(test)]
 mod tests {
     use super::super::config::tests::cfg;
+    use super::Inkling2LoopConfig;
     use super::*;
     use std::collections::BTreeMap;
 
@@ -356,6 +374,35 @@ mod tests {
         // the memory-fit notes: 14.000 GiB less the tower's 0.226 and the drafter's 0.220
         let b = loaded_weight_bytes(&cfg(), &shipped_bits());
         assert_eq!(format!("{:.3}", b as f64 / (1u64 << 30) as f64), "13.553");
+    }
+
+    /// The loader's own total on node-4 and node-2 (`event=inkling2_loop_load ... gib` and the weights-differ warning of the boots before
+    /// this model was exact: planned 14,552,922,948, loaded 14,552,899,328). 23,620 bytes were: 9,361 groups x 4 B codebook marker the
+    /// device does not keep (37,444), less the f32 copies of the embedding norm (4,608 more than the bf16 the plan counted) and of layer
+    /// 0's attention norm (9,216).
+    #[test]
+    fn the_plan_prices_what_the_loader_holds_to_the_byte() {
+        let (c, bits) = (cfg(), shipped_bits());
+        assert_eq!(text_groups(&c, &bits), 9216 + 24 * 6 + 1);
+        assert_eq!(loaded_weight_bytes(&c, &bits), 14_552_899_328);
+        let w = weights::weight_bytes(&c, &bits);
+        assert_eq!(w.total() - w.vision - w.drafter, 14_552_922_948, "the on-disk figure the plan used to price");
+        assert_eq!(14_552_922_948u64 - loaded_weight_bytes(&c, &bits), 23_620);
+    }
+
+    /// The same figure from the real pack's headers: its widths counted by the bind, priced by the model. Skipped without
+    /// `REXL3_INKLING2_LOOP_DIR` (the lab runs it on a node: `the lab test script test`).
+    #[test]
+    fn the_real_packs_headers_price_to_the_loaders_total() {
+        let Some(dir) = std::env::var_os("REXL3_INKLING2_LOOP_DIR") else {
+            eprintln!("skipped: REXL3_INKLING2_LOOP_DIR is not set");
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let c = Inkling2LoopConfig::from_dir(&dir).unwrap();
+        let inv = inventory::from_pack(&dir).unwrap();
+        let bits = bind::bind(&c, &inv).unwrap().census().pack_bits().unwrap();
+        assert_eq!(loaded_weight_bytes(&c, &bits), 14_552_899_328);
     }
 
     /// the memory-fit notes, "KV per token": 16,512 B a token in int8 without the drafter's plane; four 262,144-token lanes are 16.125 GiB.
@@ -425,6 +472,21 @@ mod tests {
         // --no-vision on the same pack is untouched
         o.vision = None;
         assert!(refuse_images_without_tower(&o, &bare).is_ok());
+    }
+
+    /// What the engine owns of "a request past the window": its admission refuses a sequence of window + 1 tokens (prompt + generation)
+    /// and a prompt that fills the window, and holds the limit at the window, not at the 4-lane pool of 1,048,576 tokens. A `max_tokens`
+    /// past the room is *clamped* by the server for every family (`http.rs length_budget`, `crates/server/tests/abuse.rs`
+    /// `a_huge_max_tokens_is_clamped_to_the_window_and_the_reply_ends_at_length`): it is no admission error.
+    #[test]
+    fn the_admission_limit_is_the_window_not_the_pool() {
+        let o = options(4, 262_144);
+        let sp = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        assert_eq!(sp.plan.kv_tokens, 4 * 262_144);
+        let a = sp.plan.admission(ModelMemory::from_profile(&sp.profile, 0, 0), sp.model.slots, sp.model.max_context).unwrap();
+        assert_eq!(a.request_limit(), Some(262_144));
+        assert!(a.check(262_144).is_ok());
+        assert_eq!(a.check(262_145), Err(gb_sched::AdmitError::ContextTooLong { tokens: 262_145, max: 262_144 }));
     }
 
     #[test]

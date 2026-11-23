@@ -525,3 +525,51 @@ fn parse_an_author_name_before_a_block_is_not_content() {
     let (r, c, calls) = parse(&format(), &turn, &json!([]), usize::MAX);
     assert_eq!((r.as_str(), c.as_str(), calls.len()), ("", "ok", 0));
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the Mini's reasoning levels
+
+/// The Mini declares what the template turns each level into (read back from a render, not retyped) and that no level suppresses its
+/// reasoning; the Small's descriptor, from the same format entry, serialises without either field.
+#[test]
+fn the_minis_levels_carry_the_templates_numbers_and_say_that_none_still_reasons() {
+    let caps = Inkling2Format::mini(TEMPLATE).unwrap().reasoning_capabilities().unwrap();
+    assert_eq!(caps.level_names(), vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    let t = template();
+    for l in &caps.levels {
+        assert!(!l.thinks, "{}: no prompt opens a block", l.name);
+        assert_eq!(l.suppresses_reasoning, Some(false), "{}: the model reasons at every level", l.name);
+        let rendered = t
+            .render(&json!([{"role": "user", "content": "hi"}]), true, json!({"reasoning_effort": l.name}).as_object().unwrap())
+            .unwrap();
+        let line = rendered.split("Thinking effort level: ").nth(1).unwrap().split("<|end_message|>").next().unwrap();
+        assert_eq!(line.parse::<f64>().unwrap(), l.effort.unwrap(), "{}: the template renders {line}", l.name);
+    }
+    let none = &caps.levels[0];
+    assert_eq!((none.name.as_str(), none.effort), ("none", Some(0.0)));
+    // the descriptor's JSON says so; the Small's has neither field
+    let v = serde_json::to_value(&caps).unwrap();
+    assert_eq!(v["levels"][0]["suppresses_reasoning"], json!(false));
+    assert_eq!(v["levels"][4]["effort"], json!(0.9));
+    let small = Inkling2Format::new(TEMPLATE).unwrap().reasoning_capabilities().unwrap();
+    let small = serde_json::to_value(&small).unwrap();
+    for l in small["levels"].as_array().unwrap() {
+        assert!(l.get("suppresses_reasoning").is_none() && l.get("effort").is_none(), "{l}");
+    }
+}
+
+/// The format entry picks the descriptor from the pack's config: a folder with the Mini's config gets the Mini's levels, any other the Small's.
+#[test]
+fn the_format_entry_declares_the_levels_of_the_pack_it_opens() {
+    let dir = std::env::temp_dir().join(format!("rexl3-i2-levels-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("chat_template.jinja"), TEMPLATE).unwrap();
+    let reg = FormatRegistry::builtin();
+    std::fs::write(dir.join("config.json"), r#"{"architectures":["Inkling2LoopForConditionalGeneration"]}"#).unwrap();
+    let mini = reg.open(&dir, Some("inkling2")).unwrap().reasoning_capabilities().unwrap();
+    assert_eq!(mini.levels[0].suppresses_reasoning, Some(false));
+    std::fs::write(dir.join("config.json"), r#"{"architectures":["Inkling2ForConditionalGeneration"]}"#).unwrap();
+    let small = reg.open(&dir, Some("inkling2")).unwrap().reasoning_capabilities().unwrap();
+    assert_eq!(small.levels[0].suppresses_reasoning, None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

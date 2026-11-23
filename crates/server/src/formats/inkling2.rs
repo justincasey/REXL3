@@ -54,16 +54,34 @@ pub const TOOL_SYNTAX: ToolSyntax = ToolSyntax { open: MESSAGE_MODEL, close: END
 
 fn open(dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
     let src = std::fs::read_to_string(dir.join("chat_template.jinja")).map_err(|e| format!("chat_template.jinja: {e}"))?;
-    Ok(Box::new(Inkling2Format::new(&src).map_err(|e| e.to_string())?))
+    let looped = is_looped_pack(dir);
+    let f = if looped { Inkling2Format::mini(&src) } else { Inkling2Format::new(&src) };
+    Ok(Box::new(f.map_err(|e| e.to_string())?))
+}
+
+/// Whether the pack's `config.json` is the looped Mini's (`Inkling2LoopForConditionalGeneration`): the format then declares the Mini's
+/// own reasoning levels. A pack without a readable config is the Small's, as it always was.
+fn is_looped_pack(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else { return false };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return false };
+    v.get("architectures").and_then(Value::as_array).is_some_and(|a| a.iter().any(|x| x.as_str() == Some("Inkling2LoopForConditionalGeneration")))
+        || v.get("model_type").and_then(Value::as_str) == Some("inkling2_loop")
 }
 
 pub struct Inkling2Format {
     template: ChatTemplate,
+    looped: bool,
 }
 
 impl Inkling2Format {
+    /// The Small's format.
     pub fn new(template_source: &str) -> Result<Self, TemplateError> {
-        Ok(Self { template: ChatTemplate::new(template_source)? })
+        Ok(Self { template: ChatTemplate::new(template_source)?, looped: false })
+    }
+
+    /// The Mini's format: the same framing, its own reasoning levels ([`mini_reasoning_capabilities`]).
+    pub fn mini(template_source: &str) -> Result<Self, TemplateError> {
+        Ok(Self { template: ChatTemplate::new(template_source)?, looped: true })
     }
 }
 
@@ -81,6 +99,25 @@ pub fn reasoning_capabilities() -> ReasoningCapabilities {
         budget: false,
         aliases: vec![AliasTable::openai()],
     }
+}
+
+/// The template's `effort_map` (its own numbers, in its order): what each level name renders as in `Thinking effort level: X`.
+pub const MINI_EFFORT_NUMBERS: [(&str, f64); 7] =
+    [("none", 0.0), ("minimal", 0.1), ("low", 0.2), ("medium", 0.7), ("high", 0.9), ("xhigh", 0.99), ("max", 0.99)];
+
+/// The Mini's reasoning levels. The same names, the same `reasoning_effort` variable and the same `thinks: false` as the Small's (no
+/// level makes the *prompt* open a block: the model opens its own), now with what the template turns each level into and what the model
+/// does: no level suppresses reasoning. The model card warns that `none` "does not fully disable reasoning" and the engine measured it:
+/// at `none` the system line reads `Thinking effort level: 0` and the greedy reply still opens `<|content_thinking|>`, as the float64
+/// oracle's does on the same rendered prompt (the port spec section 7, a lab record). `none` is
+/// short reasoning, not none.
+pub fn mini_reasoning_capabilities() -> ReasoningCapabilities {
+    let mut c = reasoning_capabilities();
+    c.levels = MINI_EFFORT_NUMBERS
+        .iter()
+        .map(|&(l, n)| EffortLevel::new(l, false).sets("reasoning_effort", l).effort(n, false))
+        .collect();
+    c
 }
 
 /// Read one tool-call block (`NAME<|content_invoke_tool_json|>{"name":NAME,"args":{..}}`): `None` unless the JSON is an object whose
@@ -138,7 +175,7 @@ impl ChatFormat for Inkling2Format {
     }
 
     fn reasoning_capabilities(&self) -> Option<ReasoningCapabilities> {
-        Some(reasoning_capabilities())
+        Some(if self.looped { mini_reasoning_capabilities() } else { reasoning_capabilities() })
     }
 
     fn chat_template(&self) -> Option<&ChatTemplate> {

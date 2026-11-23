@@ -19,3 +19,8 @@
   chunks that meet it. A pack without the tower refuses images by name; `--no-vision` is unchanged.
 - The Inkling 2 Mini memory plan prices the image tower's encode buffers from the measured allocation of a loaded tower (568.5 MiB at the
   4,096-token cap) instead of an estimate that was 27 MiB short.
+- The Inkling 2 Mini plan now prices the weights the loader holds to the byte (the 4-byte codebook marker each EXL3 group carries on disk
+  is not kept on the device; the loader keeps f32 copies of two norm vectors), and the boot event that reports a plan that disagrees with
+  the loader says by how much.
+- The Inkling 2 Mini declares its own reasoning levels: each level carries the number the template renders, and no level suppresses
+  reasoning (`none` is short reasoning, as the model card says); the Small's declaration is unchanged.

@@ -114,11 +114,32 @@ pub struct EffortLevel {
     pub requires: Map<String, Value>,
     /// The reasoning budget (thinking tokens) of a request at this level that names none.
     pub default_budget: Option<usize>,
+    /// The number the template turns the level into (the `Thinking effort level: X` line), when the family states it (exposure and
+    /// documentation only; absent from the descriptor of a family that does not).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<f64>,
+    /// Whether the model stops reasoning at this level, as measured: `Some(false)` says it still reasons (shorter, not none), `None` that
+    /// the family does not say (exposure and documentation only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppresses_reasoning: Option<bool>,
 }
 
 impl EffortLevel {
     pub fn new(name: &str, thinks: bool) -> Self {
-        Self { name: name.into(), thinks, sets: Map::new(), requires: Map::new(), default_budget: None }
+        Self {
+            name: name.into(),
+            thinks,
+            sets: Map::new(),
+            requires: Map::new(),
+            default_budget: None,
+            effort: None,
+            suppresses_reasoning: None,
+        }
+    }
+    pub fn effort(mut self, number: f64, suppresses_reasoning: bool) -> Self {
+        self.effort = Some(number);
+        self.suppresses_reasoning = Some(suppresses_reasoning);
+        self
     }
     pub fn sets(mut self, var: &str, v: impl Into<Value>) -> Self {
         self.sets.insert(var.into(), v.into());

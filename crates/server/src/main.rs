@@ -1461,7 +1461,7 @@ mod tests {
         apply_family_defaults(&mut a);
         assert_eq!((a.slots, a.spec), (4, gb_model::serve::SpecMode::None));
         assert_eq!(std::env::var(gb_cuda::nemotron_attn::KV_DTYPE_ENV).as_deref(), Ok("int8"));
-        assert!(!a.vision, "the Mini's tower is not built: vision is turned off by name");
+        assert!(a.vision, "the Mini's tower is built: vision stays on unless --no-vision");
         for alias in ["inkling2-mini", "Inkling-2-Mini-SAGE-REXL3-4.23bpw", "default"] {
             assert!(a.name == alias || a.model_aliases.iter().any(|s| s == alias), "missing alias {alias}");
         }
