@@ -575,9 +575,9 @@ impl Inkling2VisionTower {
         let (proj_out, _) = lin_from(&mut get, src, &format!("{PREFIX}proj_out"), out_hidden, PROJ_HIDDEN, false)?;
         let inv_freq = DevBuf::from_slice(&inv_freq()).map_err(|e| format!("{e:?}"))?;
         let r = max_rows.max(MERGE * MERGE + 1);
-        // an EXL3 projection of width n over `acc_floats / n` rows: the widest (the MLP's 4,096) over every row of the batch
+        // one fp32 projection chunk of `r x 1024` as the Small's tower holds: a projection of width n runs over `acc_floats / n` rows
         let exl3 = matches!(src, Source::Exl3 { .. });
-        let acc_floats = r * if exl3 { MLP } else { w };
+        let acc_floats = r * w;
         let ws_bytes = if exl3 {
             let mut all: Vec<&Exl3Weights> = Vec::new();
             for l in &ls {
