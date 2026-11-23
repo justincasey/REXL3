@@ -343,8 +343,7 @@ __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x));
 // and valid rows. False: the item has no tile for this z. A row's sums depend on its own A row alone (mma keeps rows apart), so which block a row is in
 // moves no bit; only the decode of the expert's tiles is repeated by each block.
 template <int NT>
-__device__ __forceinline__ bool sub_item(const int4 item, int& tile0, int& nt, int& vrows) {
-    const int z = blockIdx.z;
+__device__ __forceinline__ bool sub_item(const int4 item, int z, int& tile0, int& nt, int& vrows) {
     tile0 = item.y + NT * z;
     nt = item.z - NT * z;
     vrows = item.w - 16 * NT * z;
@@ -360,7 +359,7 @@ __device__ __forceinline__ bool sub_item(const int4 item, int& tile0, int& nt, i
 // silu(gate) clamped from above and up clamped to +-limit (the oracle's act_gate: the activated gate is clamped, not the pre-activation), the
 // product, * suh_down, H again, fp16 into A-fragment order at the row's sorted position. ACT 1: Inkling 2's softcapped activation instead
 // (inkling2_act.cuh, the decode epilogue's expression).
-template <int K2, int CB, int NT, int H, int PD, int AP, int ACT, int MB = 1>
+template <int K2, int CB, int NT, int H, int PD, int AP, int ACT, int MB = 1, int SPL = 1>
 __global__ void __launch_bounds__(2 * kWK * 32, MB) gateup_kernel(const uint32_t* __restrict__ XS0, const uint32_t* __restrict__ XS1,
                                                                  const uint64_t* __restrict__ TP0, const uint64_t* __restrict__ TP1,
                                                                  const int4* __restrict__ items, const int* __restrict__ nitems,
@@ -378,9 +377,10 @@ __global__ void __launch_bounds__(2 * kWK * 32, MB) gateup_kernel(const uint32_t
     const int team = threadIdx.x >> 7, tt = threadIdx.x & 127;
     const int4 item = items[it];
     int tile0, nt, vrows;
-    if (!sub_item<NT>(item, tile0, nt, vrows)) return;
+    // SPL = 2: the two blocks of an item's halves are neighbours in the grid (x = 2 strip + half), so they read one strip's weights together
+    if (!sub_item<NT>(item, SPL == 2 ? (int)(blockIdx.x & 1) : (int)blockIdx.z, tile0, nt, vrows)) return;
     const int e = item.x;
-    const int nb = blockIdx.x;
+    const int nb = SPL == 2 ? (int)(blockIdx.x >> 1) : (int)blockIdx.x;
     const uint32_t* T = reinterpret_cast<const uint32_t*>(team ? TP1[e] : TP0[e]);
     const uint32_t* XS = team ? XS1 : XS0;
     const int lane = threadIdx.x & 31;
@@ -429,7 +429,7 @@ __global__ void __launch_bounds__(2 * kWK * 32, MB) gateup_kernel(const uint32_t
 
 // Block (128 columns n block, item): the item's tiles of xd rows times the expert's down matrix, the sums in shared memory, then per row (one
 // warp a row) H and * svh_down: y of the pair that sorted row belongs to, fp32.
-template <int K2, int CB, int NT, int H, int PD, int AP, int MB = 1>
+template <int K2, int CB, int NT, int H, int PD, int AP, int MB = 1, int SPL = 1>
 __global__ void __launch_bounds__(kWK * 32, MB) down_kernel(const uint32_t* __restrict__ XS, const uint64_t* __restrict__ TP,
                                                            const int4* __restrict__ items, const int* __restrict__ nitems,
                                                            const half* __restrict__ svh_d, const int* __restrict__ spair,
@@ -444,9 +444,10 @@ __global__ void __launch_bounds__(kWK * 32, MB) down_kernel(const uint32_t* __re
 
     const int4 item = items[it];
     int tile0, nt, vrows;
-    if (!sub_item<NT>(item, tile0, nt, vrows)) return;
+    // SPL = 2: the two blocks of an item's halves are neighbours in the grid (x = 2 strip + half), so they read one strip's weights together
+    if (!sub_item<NT>(item, SPL == 2 ? (int)(blockIdx.x & 1) : (int)blockIdx.z, tile0, nt, vrows)) return;
     const int e = item.x;
-    const int nb = blockIdx.x;
+    const int nb = SPL == 2 ? (int)(blockIdx.x >> 1) : (int)blockIdx.x;
     const uint32_t* T = reinterpret_cast<const uint32_t*>(TP[e]);
     const int lane = threadIdx.x & 31;
     const int KT = K >> 4;
@@ -646,7 +647,7 @@ template <int K2, int CB, int ACT>
 int launch_gateup_split(const GuArgs& a, cudaStream_t st) {
     constexpr int NT = 2, H = 2, RC = (8 / H) * 16;
     const size_t smem = 2 * ((size_t)kWK * 8 * RC + (size_t)NT * 16 * 128) * sizeof(float);
-    auto kernel = gateup_kernel<K2, CB, NT, H, 1, kAp<K2, CB>, ACT, 2>;
+    auto kernel = gateup_kernel<K2, CB, NT, H, 1, kAp<K2, CB>, ACT, 2, 2>;
     // 49,152 B is exactly the default dynamic limit: the attribute is set whatever the size, so a static `__shared__` added to the kernel
     // (which counts against the limit) cannot turn every launch into an invalid-value error
     static_assert(2 * ((size_t)kWK * 8 * ((8 / H) * 16) + (size_t)NT * 16 * 128) * sizeof(float) <= 99 * 1024, "the split gate/up smem fits");
@@ -654,7 +655,7 @@ int launch_gateup_split(const GuArgs& a, cudaStream_t st) {
         const cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
         if (e != cudaSuccess) return (int)e;
     }
-    const dim3 grid((unsigned)(a.N / 128), (unsigned)class_grid<4>(a.gy, a.cap), 4 / NT);
+    const dim3 grid((unsigned)(a.N / 128 * (4 / NT)), (unsigned)class_grid<4>(a.gy, a.cap));
     kernel<<<grid, 2 * kWK * 32, smem, st>>>(a.xs0, a.xs1, a.tp0, a.tp1, a.items, a.nitems, a.svh_g, a.svh_u, a.suh_d, a.xd, a.K, a.N, a.SK,
                                              a.limit, a.gate_cap, a.up_cap);
     return GB_CHECK_LAUNCH();
@@ -701,9 +702,9 @@ int launch_down_c(const DnArgs& a, cudaStream_t st) {
     if constexpr (kSplitItems<K2, CB>) {
         constexpr int NT = 2, H = 2, RC = (8 / H) * 16;
         const size_t smem = ((size_t)kWK * 8 * RC + (size_t)NT * 16 * 128) * sizeof(float);
-        auto kernel = down_kernel<K2, CB, NT, H, 1, kAp<K2, CB>, 4>;
+        auto kernel = down_kernel<K2, CB, NT, H, 1, kAp<K2, CB>, 4, 2>;
         set_smem(kernel, smem);
-        const dim3 grid((unsigned)(a.N / 128), (unsigned)class_grid<4>(a.gy, a.cap), 4 / NT);
+        const dim3 grid((unsigned)(a.N / 128 * (4 / NT)), (unsigned)class_grid<4>(a.gy, a.cap));
         kernel<<<grid, kWK * 32, smem, st>>>(a.xs, a.tp, a.items, a.nitems, a.svh_d, a.spair, a.y, a.K, a.N, a.SK);
         return GB_CHECK_LAUNCH();
     } else {
