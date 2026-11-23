@@ -794,3 +794,66 @@ fn bench_decode_cost_of_bands() {
     let samples = sampler.join().unwrap();
     println!("BENCH SM clock samples taken while measuring (clocks.sm, clocks.max.sm, clocks.applications.graphics, power.draw, utilization.gpu): {samples:?}");
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// the cost of a prefill chunk's MoE layer
+
+/// Milliseconds of one 4,096-row chunk's routed experts (`run_prefill_softcap_bands`, the engine's plan modes) on the real layers of the pack
+/// (`REXL3_PF_LAYERS`, default 0, 12, 17 and 22), CUDA events, L2 flushed before each call, the median of `REXL3_PF_ITERS` (default 9) calls of different
+/// random routing (every expert about equally often: the least skewed case; a real prompt skews it) and the rate in useful TFLOP/s (3 matrices of
+/// 2 x 2,304 x 1,152 flops a pick). Needs `REXL3_MOE_BENCH=1` and the pack. Lines start with `BENCH_PF`.
+#[test]
+fn bench_prefill_layers() {
+    gpu!();
+    if std::env::var_os("REXL3_MOE_BENCH").is_none() || pk::pack().is_none() {
+        eprintln!("REXL3_MOE_BENCH or the pack unset: not run");
+        return;
+    }
+    let st = Stream::new().unwrap();
+    let d = mini_dims();
+    let rows_list: Vec<usize> = std::env::var("REXL3_PF_ROWS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+        .unwrap_or_else(|| vec![4096]);
+    let max_rows = *rows_list.iter().max().unwrap();
+    let iters = std::env::var("REXL3_PF_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(9usize);
+    let layers: Vec<usize> = std::env::var("REXL3_PF_LAYERS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+        .unwrap_or_else(|| vec![0, 12, 17, 22]);
+    let flush = DevBuf::zeroed(256 << 20).unwrap();
+    let mut flush_out = DevBuf::zeroed(16).unwrap();
+    let t = EventTimer::new(2).unwrap();
+    let mut r = Rng(91);
+    let x = up_bf16(&rand_bf16(&mut r, max_rows * d.hidden, 1.5));
+    let mut s = Scratch::new(&d, max_rows);
+    set_mode(&mut s, (true, true));
+    let mut o = DevBuf::zeroed(max_rows * d.hidden * 4).unwrap();
+    for layer in layers {
+      let ex = real_bank(layer, None);
+      let bands: Vec<(usize, usize, usize)> = ex.bands_desc().iter().map(|b| (b.0, b.1, b.3.len())).collect();
+      for &rows in &rows_list {
+        let flops = rows as f64 * d.topk as f64 * 3.0 * 2.0 * d.hidden as f64 * d.inter as f64;
+        let (pick, wts) = picks(&mut r, rows, &d, None, false);
+        let (pb, wb) = (up(&pick), up(&wts));
+        let mut ms = Vec::new();
+        for it in 0..iters + 2 {
+            gb_cuda::moe::read_probe(&flush, 256 << 20, &mut flush_out, &st).unwrap();
+            t.record(0, &st).unwrap();
+            ex.run_prefill_softcap_bands(&x, rows, &pb, &wb, ACT, &mut s.pf, &mut s.os, &mut o, &st).unwrap();
+            t.record(1, &st).unwrap();
+            if it >= 2 {
+                ms.push(t.ms(0, 1).unwrap() as f64);
+            }
+        }
+        let med = median(&mut ms);
+        let out = dl::<f32>(&o, rows * d.hidden, &st);
+        let h = out.iter().fold(0xcbf29ce484222325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3));
+        println!(
+            "BENCH_PF layer {layer} bands {bands:?} rows {rows}: median {med:.3} ms (min {:.3}), {:.1} useful TFLOP/s, out fnv {h:016x}",
+            ms[0],
+            flops / med / 1e9
+        );
+      }
+    }
+}
