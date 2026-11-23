@@ -1,6 +1,8 @@
-//! The attention of one Inkling 2 Small tensor-parallel rank (`csrc/inkling2_attn.cu`; the port spec 3.4-3.11 and
-//! the numerics notes in the lab notes): 12 query heads of 128 over 2 KV heads (GQA 6), no RoPE, causal, with the learned relative-distance
-//! bias, the input-conditioned sink and the per-element sigmoid output gate. Two components of the family's `REQUIRED` list:
+//! The attention of one Inkling 2 rank (`csrc/inkling2_attn.cu`; the port spec 3.4-3.11 and the numerics notes in the lab notes): head
+//! dim 128, no RoPE, causal, with the learned relative-distance bias, the input-conditioned sink and the per-element sigmoid output
+//! gate, at two shapes ([`Shape`]): the Small's tensor-parallel rank (12 query heads over 2 KV heads, GQA 6, the defaults of every
+//! constructor below) and the Mini's one rank (24 over 8, GQA 3: the `*_for` / `with_shape` constructors). Two components of the
+//! family's `REQUIRED` list:
 //!
 //! * `inkling2_attn_prologue` ([`prologue`]): from the bf16 q/r/k/v projections (and on global layers the dynamic-conv tap
 //!   projections), the K/V short convolution over the slot's conv state, the k l2 clip, the value norm, the q and r l2 clips with
@@ -17,6 +19,14 @@
 //! Bits: a row's output is a function of its own inputs, its slot's state and its position, never of the call (other rows, their
 //! number, the row block size, decode vs prefill, [`Mode`], graph capture). The fixed order of every sum is written in the header of
 //! the `.cu` file; [`crate::inkling2_attn_ref`] is the CPU reference (the prologue bit for bit, the attention in f64).
+//!
+//! # The Mini (24 query heads, 8 KV heads)
+//!
+//! A [`Scratch`], [`ConvState`], [`Ring`] or [`PagedKv`] built `for` [`Shape::MINI`] makes every call take that shape (the calls assert
+//! that the pieces they are given agree). The row block is 16 or 32 ([`Shape::row_blocks`]), the prologue runs two CTAs a row, K/V rows
+//! are 2,048 elements, a conv-state slot 12,288 bytes, an int8 page 264,192 bytes for K and again for V (`csrc/inkling2_kv8_mini.cuh`),
+//! and the log scaling's floor comes from the shape (the config's `log_scaling_n_floor`, 8,192). [`VisitState`] is the loop's state
+//! sized by VISIT (48 conv states and records, 40 rings, 8 page pools), not by layer.
 //!
 //! # Buffers (one rank)
 //!
@@ -75,6 +85,93 @@ pub const MAX_ROWS: usize = 8192;
 /// The most local chunks a row block's rows span (a window of 1,024 plus 15 rows over 256-key chunks).
 pub const MAX_LOCAL_CHUNKS: usize = 6;
 
+/// The geometry of one attention instance: its query and KV heads and the log scaling of its global layers. [`Shape::SMALL`] is one
+/// rank of the Small, [`Shape::MINI`] the Mini; the kernels are built for exactly these two.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+    pub nq: usize,
+    pub nkv: usize,
+    /// `n_floor` of `tau = 1 + alpha ln(max((p + 1) / n_floor, 1))` (global layers): the config's `log_scaling_n_floor`.
+    pub log_floor: f64,
+    /// `alpha` of the same formula: the config's `log_scaling_alpha`.
+    pub log_alpha: f64,
+}
+
+impl Shape {
+    /// One tensor-parallel rank of the Small: 12 query heads over 2 KV heads, `n_floor` 128,000.
+    pub const SMALL: Shape = Shape { nq: N_Q_HEADS, nkv: N_KV_HEADS, log_floor: 128_000.0, log_alpha: 0.1 };
+    /// The Mini at TP1: 24 query heads over 8 KV heads, `n_floor` 8,192.
+    pub const MINI: Shape = Shape { nq: 24, nkv: 8, log_floor: 8_192.0, log_alpha: 0.1 };
+
+    /// Query heads a KV head serves.
+    pub const fn grp(&self) -> usize {
+        self.nq / self.nkv
+    }
+    /// bf16 elements of the q (and gate, and output) row.
+    pub const fn q_row(&self) -> usize {
+        self.nq * HEAD_DIM
+    }
+    /// Channels of K (or of V): the KV heads side by side.
+    pub const fn kv_dim(&self) -> usize {
+        self.nkv * HEAD_DIM
+    }
+    /// bf16 elements of one row of K and V (K heads, then V heads): a step's k/v row, a ring row, a raw record, a conv-state tap.
+    pub const fn kv_row(&self) -> usize {
+        2 * self.kv_dim()
+    }
+    /// Bytes of a conv-state slot: 3 taps of a K/V row (Small 3,072, Mini 12,288).
+    pub const fn slot_bytes(&self) -> usize {
+        CONV_TAPS * self.kv_row() * 2
+    }
+    /// Bytes of one row's bias table: every query head x 1,024 distances, bf16 (Small 24,576, Mini 49,152).
+    pub const fn bias_row_bytes(&self) -> usize {
+        self.nq * REL_EXTENT * 2
+    }
+    /// Bytes of one chunk partial: every query head's `(m, l)` and `o[128]` in fp32 (Small 6,240, Mini 12,480).
+    pub const fn partial_bytes(&self) -> usize {
+        self.nq * (8 + HEAD_DIM * 4)
+    }
+    /// Bytes of one int8 page of K (or of V): [`PAGE_TOKENS`] tokens of `nkv` heads x 128 values and one exponent byte a (token, head)
+    /// (Small 66,048, Mini 264,192).
+    pub const fn page_bytes(&self) -> usize {
+        PAGE_TOKENS * self.nkv * (HEAD_DIM + 1)
+    }
+    /// Offset of a page's exponent bytes (after the values).
+    pub const fn page_exp_offset(&self) -> usize {
+        PAGE_TOKENS * self.nkv * HEAD_DIM
+    }
+    /// Bytes of one layer's page: K and V (Mini 528,384).
+    pub const fn layer_page_bytes(&self) -> usize {
+        2 * self.page_bytes()
+    }
+    /// int8 KV bytes a token costs one layer (Small 516, Mini 2,064): 8 global visits cost the Mini 16,512 a token.
+    pub const fn kv8_token_bytes(&self) -> usize {
+        2 * self.nkv * (HEAD_DIM + 1)
+    }
+    /// The row block sizes the kernels are built for (whole m16 tiles of (row, query head) pairs within the shared-memory limit).
+    pub const fn row_blocks(&self) -> [usize; 2] {
+        if self.grp() == 6 {
+            [8, 16]
+        } else {
+            [16, 32]
+        }
+    }
+    /// The row block of a call of `rows` rows: the smaller for decode-sized calls (up to 128 rows), the larger for prefill.
+    pub const fn default_rb(&self, rows: usize) -> usize {
+        let b = self.row_blocks();
+        if rows > 128 {
+            b[1]
+        } else {
+            b[0]
+        }
+    }
+    /// Panics unless this is one of the two shapes the kernels are built for.
+    pub fn assert_supported(&self) {
+        let ok = (self.nq, self.nkv) == (N_Q_HEADS, N_KV_HEADS) || (self.nq, self.nkv) == (24, 8);
+        assert!(ok && self.log_floor > 0.0, "inkling2_attn: no kernel for {self:?} (12 / 2 or 24 / 8 heads)");
+    }
+}
+
 const PLAN_HDR: usize = 4;
 
 /// Which attention a layer has.
@@ -123,6 +220,8 @@ struct Args {
     global: i32,
     fold: i32,
     chunk_bound: i32,
+    nkv: i32,
+    grp: i32,
     slot: *const c_void,
     pos: *const c_void,
     plan: *mut c_void,
@@ -165,16 +264,21 @@ struct Args {
     out: *mut c_void,
     ld_out: i32,
     keep: *const c_void,
+    log_floor: f64,
+    log_alpha: f64,
 }
 
 impl Args {
-    fn new(rows: &Rows) -> Self {
+    fn new(rows: &Rows, shape: Shape) -> Self {
+        shape.assert_supported();
         let null = core::ptr::null_mut::<c_void>();
         Args {
             rows: rows.rows as i32,
             global: 0,
             fold: 0,
             chunk_bound: 0,
+            nkv: shape.nkv as i32,
+            grp: shape.grp() as i32,
             slot: rows.slot.ptr(),
             pos: rows.pos.ptr(),
             plan: rows.plan.ptr(),
@@ -217,6 +321,8 @@ impl Args {
             out: null,
             ld_out: 0,
             keep: null,
+            log_floor: shape.log_floor,
+            log_alpha: shape.log_alpha,
         }
     }
 }
@@ -367,12 +473,18 @@ impl Rows {
         self.upload_rb(slots, pos, Self::default_rb(pos.len()), st)
     }
 
-    /// [`Rows::upload_on`] with an explicit row block of 8 or 16 rows (the bits do not depend on it).
+    /// [`Rows::upload_on`] with the row block [`Shape::default_rb`] of `shape` (the Mini's is 16 or 32).
+    pub fn upload_for(&mut self, shape: Shape, slots: &[i32], pos: &[i32], st: &Stream) -> Result<(), CudaError> {
+        self.upload_rb(slots, pos, shape.default_rb(pos.len()), st)
+    }
+
+    /// [`Rows::upload_on`] with an explicit row block (the bits do not depend on it; [`attention`] checks it against the shape: 8 or
+    /// 16 at the Small's, 16 or 32 at the Mini's).
     pub fn upload_rb(&mut self, slots: &[i32], pos: &[i32], rb: usize, st: &Stream) -> Result<(), CudaError> {
         let n = pos.len();
         assert!(n > 0 && slots.len() == n, "inkling2_attn Rows needs one slot and one position per row");
         assert!(n <= self.capacity(), "inkling2_attn Rows of capacity {} given {n} rows", self.capacity());
-        assert!(rb == 8 || rb == 16, "inkling2_attn row block of {rb} (8 or 16)");
+        assert!(matches!(rb, 8 | 16 | 32), "inkling2_attn row block of {rb} (8, 16 or 32)");
         check_segments(slots, pos);
         // SAFETY: both buffers hold at least `n` i32 and the sources are `n` readable i32
         unsafe {
@@ -448,56 +560,87 @@ fn check_segments(slots: &[i32], pos: &[i32]) {
     }
 }
 
-/// One layer's conv state of the K and V streams: per slot the raw inputs at the 3 positions before the slot's next row, oldest
-/// first, `[slots][3][512]` bf16 (K 256 | V 256). Zero at a sequence's start.
+/// One layer's (one visit's) conv state of the K and V streams: per slot the raw inputs at the 3 positions before the slot's next row,
+/// oldest first, `[slots][3][kv_row]` bf16 (K | V; Small 512 elements a tap, Mini 2,048). Zero at a sequence's start.
 #[derive(Debug)]
 pub struct ConvState {
     pub buf: DevBuf,
     pub slots: usize,
+    pub shape: Shape,
 }
 
 impl ConvState {
-    /// Bytes a slot holds.
+    /// Bytes a Small slot holds (the Mini's is [`Shape::slot_bytes`], 12,288).
     pub const SLOT_BYTES: usize = CONV_TAPS * KV_ROW * 2;
 
+    /// A Small conv state.
     pub fn new(slots: usize) -> Result<Self, CudaError> {
-        Ok(ConvState { buf: DevBuf::zeroed(slots * Self::SLOT_BYTES)?, slots })
+        Self::with_shape(Shape::SMALL, slots)
+    }
+
+    pub fn with_shape(shape: Shape, slots: usize) -> Result<Self, CudaError> {
+        shape.assert_supported();
+        Ok(ConvState { buf: DevBuf::zeroed(slots * shape.slot_bytes())?, slots, shape })
+    }
+
+    /// Bytes a slot holds.
+    pub fn slot_bytes(&self) -> usize {
+        self.shape.slot_bytes()
     }
 
     /// Zeroes slot `s` (a new sequence), in stream order.
     pub fn reset_slot(&mut self, s: usize, st: &Stream) -> Result<(), CudaError> {
         assert!(s < self.slots);
-        self.buf.memset_range_async(s * Self::SLOT_BYTES, Self::SLOT_BYTES, 0, st)
+        let b = self.slot_bytes();
+        self.buf.memset_range_async(s * b, b, 0, st)
     }
 }
 
-/// One local layer's ring: per slot `rows` positions of k/v, `[slots][rows][512]` bf16, position `p` at row `p mod rows`.
+/// One local layer's (one sliding visit's) ring: per slot `rows` positions of k/v, `[slots][rows][kv_row]` bf16, position `p` at row
+/// `p mod rows`.
 #[derive(Debug)]
 pub struct Ring {
     pub buf: DevBuf,
     pub slots: usize,
     pub rows: usize,
+    pub shape: Shape,
 }
 
 impl Ring {
+    /// Bytes of a Small ring of `slots` slots of `rows` rows.
     pub const fn bytes_for(slots: usize, rows: usize) -> usize {
-        slots * rows * KV_ROW * 2
+        Self::bytes_for_shape(Shape::SMALL, slots, rows)
     }
 
-    /// A ring of [`RING_ROWS`] rows a slot.
+    pub const fn bytes_for_shape(shape: Shape, slots: usize, rows: usize) -> usize {
+        slots * rows * shape.kv_row() * 2
+    }
+
+    /// A Small ring of [`RING_ROWS`] rows a slot.
     pub fn new(slots: usize) -> Result<Self, CudaError> {
         Self::with_rows(slots, RING_ROWS)
     }
 
-    /// A ring of `rows` rows a slot: at least the window plus the widest verify window less one.
+    /// A Small ring of `rows` rows a slot: at least the window plus the widest verify window less one.
     pub fn with_rows(slots: usize, rows: usize) -> Result<Self, CudaError> {
+        Self::with_rows_for(Shape::SMALL, slots, rows)
+    }
+
+    /// A ring of [`RING_ROWS`] rows a slot at `shape` (the Mini's: 1,031 rows of 4,096 B = 4,222,976 B a slot; 40 sliding visits make
+    /// the spec's 168,919,040 B).
+    pub fn new_for(shape: Shape, slots: usize) -> Result<Self, CudaError> {
+        Self::with_rows_for(shape, slots, RING_ROWS)
+    }
+
+    pub fn with_rows_for(shape: Shape, slots: usize, rows: usize) -> Result<Self, CudaError> {
+        shape.assert_supported();
         assert!(rows >= WINDOW, "inkling2_attn ring of {rows} rows (the window is {WINDOW})");
-        Ok(Ring { buf: DevBuf::zeroed(Self::bytes_for(slots, rows))?, slots, rows })
+        Ok(Ring { buf: DevBuf::zeroed(Self::bytes_for_shape(shape, slots, rows))?, slots, rows, shape })
     }
 }
 
 /// The step's buffers: the q rows after the prologue, the relative-bias tables, the k/v rows, and the chunk partials of
-/// [`Mode::Partial`].
+/// [`Mode::Partial`]. It carries the [`Shape`] every call of the step uses.
 #[derive(Debug)]
 pub struct Scratch {
     q_hat: DevBuf,
@@ -507,36 +650,53 @@ pub struct Scratch {
     part_o: DevBuf,
     rows: usize,
     part_cap: usize,
+    shape: Shape,
 }
 
 impl Scratch {
-    /// bf16 bias table of one row: 12 heads x 1,024 distances (24 KiB).
+    /// bf16 bias table of one Small row: 12 heads x 1,024 distances (24 KiB; [`Shape::bias_row_bytes`]).
     pub const BIAS_ROW_BYTES: usize = N_Q_HEADS * REL_EXTENT * 2;
-    /// One chunk partial: 12 query heads of `(m, l)` and `o[128]`, fp32.
+    /// One Small chunk partial: 12 query heads of `(m, l)` and `o[128]`, fp32 ([`Shape::partial_bytes`]).
     pub const PARTIAL_BYTES: usize = N_Q_HEADS * (8 + HEAD_DIM * 4);
 
+    /// A Small scratch.
     pub fn new(rows: usize, part_cap: usize) -> Result<Self, CudaError> {
+        Self::with_shape(Shape::SMALL, rows, part_cap)
+    }
+
+    pub fn with_shape(shape: Shape, rows: usize, part_cap: usize) -> Result<Self, CudaError> {
+        shape.assert_supported();
         assert!(rows > 0, "inkling2_attn scratch of no rows");
         Ok(Scratch {
-            q_hat: DevBuf::alloc(rows * Q_ROW * 2)?,
-            bias: DevBuf::alloc(rows * Self::BIAS_ROW_BYTES)?,
-            kv_hat: DevBuf::alloc(rows * KV_ROW * 2)?,
-            part_ml: DevBuf::alloc(part_cap.max(1) * N_Q_HEADS * 8)?,
-            part_o: DevBuf::alloc(part_cap.max(1) * N_Q_HEADS * HEAD_DIM * 4)?,
+            q_hat: DevBuf::alloc(rows * shape.q_row() * 2)?,
+            bias: DevBuf::alloc(rows * shape.bias_row_bytes())?,
+            kv_hat: DevBuf::alloc(rows * shape.kv_row() * 2)?,
+            part_ml: DevBuf::alloc(part_cap.max(1) * shape.nq * 8)?,
+            part_o: DevBuf::alloc(part_cap.max(1) * shape.nq * HEAD_DIM * 4)?,
             rows,
             part_cap,
+            shape,
         })
     }
 
     /// Bytes [`Scratch::new`] allocates.
     pub const fn bytes_for(rows: usize, part_cap: usize) -> usize {
+        Self::bytes_for_shape(Shape::SMALL, rows, part_cap)
+    }
+
+    /// Bytes [`Scratch::with_shape`] allocates.
+    pub const fn bytes_for_shape(shape: Shape, rows: usize, part_cap: usize) -> usize {
         let p = if part_cap == 0 { 1 } else { part_cap };
-        rows * (Q_ROW * 2 + Self::BIAS_ROW_BYTES + KV_ROW * 2) + p * Self::PARTIAL_BYTES
+        rows * (shape.q_row() * 2 + shape.bias_row_bytes() + shape.kv_row() * 2) + p * shape.partial_bytes()
     }
 
     /// Partials a decode-sized call of `rows` rows at positions below `max_context` needs on a global layer (the larger kind).
     pub const fn partials_for(rows: usize, max_context: usize) -> usize {
         rows * max_context.div_ceil(CHUNK_GLOBAL)
+    }
+
+    pub fn shape(&self) -> Shape {
+        self.shape
     }
 
     pub fn rows(&self) -> usize {
@@ -547,17 +707,17 @@ impl Scratch {
         self.part_cap
     }
 
-    /// The step's k/v rows after the prologue, `[rows][512]` bf16.
+    /// The step's k/v rows after the prologue, `[rows][kv_row]` bf16.
     pub fn kv_hat(&self) -> &DevBuf {
         &self.kv_hat
     }
 
-    /// The q rows after the prologue, `[rows][12][128]` bf16.
+    /// The q rows after the prologue, `[rows][nq][128]` bf16.
     pub fn q_hat(&self) -> &DevBuf {
         &self.q_hat
     }
 
-    /// The relative-bias tables, `[rows][12][1024]` bf16, by key: entry `j` of a row at position `p` is the bias of the key in
+    /// The relative-bias tables, `[rows][nq][1024]` bf16, by key: entry `j` of a row at position `p` is the bias of the key in
     /// `[p - 1023, p]` congruent to `j` mod 1024 (`inkling2_attn_ref::bias_table_by_key`).
     pub fn bias(&self) -> &DevBuf {
         &self.bias
@@ -570,22 +730,59 @@ impl Scratch {
     }
 }
 
-/// The int8 KV of a global layer (`--kv-dtype int8` pages of [`kv8`]: the Nemotron format at the same 2 KV heads x 128).
+/// The int8 KV of a Small global layer (`--kv-dtype int8` pages of [`kv8`]: the Nemotron format at the same 2 KV heads x 128).
 pub fn new_global_kv(n_blocks: usize) -> Result<NemoKv, CudaError> {
     NemoKv::new_typed(n_blocks, KvDtype::Int8)
+}
+
+/// The int8 pages of one global layer (one global visit) at any [`Shape`]: K and V pools of `n_blocks` pages of [`PAGE_TOKENS`]
+/// tokens, `[page][256 tokens][nkv][128]` int8 then `[256][nkv]` exponent bytes (`csrc/inkling2_kv8_mini.cuh`). At [`Shape::SMALL`]
+/// the bytes are those of [`new_global_kv`]; at [`Shape::MINI`] a page is 264,192 bytes.
+#[derive(Debug)]
+pub struct PagedKv {
+    pub k: DevBuf,
+    pub v: DevBuf,
+    pub n_blocks: usize,
+    pub shape: Shape,
+}
+
+impl PagedKv {
+    /// Zeroed pools (a never-written tail of a page hashes the same in every run).
+    pub fn new(shape: Shape, n_blocks: usize) -> Result<Self, CudaError> {
+        shape.assert_supported();
+        let bytes = n_blocks * shape.page_bytes();
+        Ok(PagedKv { k: DevBuf::zeroed(bytes)?, v: DevBuf::zeroed(bytes)?, n_blocks, shape })
+    }
+
+    /// Bytes of both pools.
+    pub fn bytes(&self) -> usize {
+        2 * self.n_blocks * self.shape.page_bytes()
+    }
 }
 
 /// Where a layer's K/V live.
 pub enum Kv<'a> {
     Local(&'a Ring),
+    /// The Small's int8 pages (the Nemotron pool type).
     Global(&'a NemoKv, &'a BlockTable),
+    /// int8 pages at any [`Shape`] ([`PagedKv`]).
+    Paged(&'a PagedKv, &'a BlockTable),
 }
 
 impl Kv<'_> {
     fn kind(&self) -> LayerKind {
         match self {
             Kv::Local(_) => LayerKind::Local,
-            Kv::Global(..) => LayerKind::Global,
+            Kv::Global(..) | Kv::Paged(..) => LayerKind::Global,
+        }
+    }
+
+    /// The shape of the layer's state.
+    pub fn shape(&self) -> Shape {
+        match self {
+            Kv::Local(ring) => ring.shape,
+            Kv::Global(..) => Shape::SMALL,
+            Kv::Paged(kv, _) => kv.shape,
         }
     }
 
@@ -602,14 +799,21 @@ impl Kv<'_> {
                 a.table = table.buf.ptr();
                 a.max_blocks = i(table.max_blocks);
             }
+            Kv::Paged(kv, table) => {
+                a.kc = kv.k.ptr();
+                a.vc = kv.v.ptr();
+                a.table = table.buf.ptr();
+                a.max_blocks = i(table.max_blocks);
+            }
         }
         a.global = (self.kind() == LayerKind::Global) as i32;
     }
 }
 
 /// The prologue of one layer's step: q and r rows, the relative-bias tables and the k/v rows into `scratch`, the raw K/V inputs of
-/// each row into `rec` (`[rows][512]` bf16: the window record [`conv_commit`] reads), and on a global layer the K/V into the int8 pages
-/// at each row's position (the pages must be in the table). Reads `conv` (not written). Launches on `st`.
+/// each row into `rec` (`[rows][kv_row]` bf16: the window record [`conv_commit`] reads), and on a global layer the K/V into the int8
+/// pages at each row's position (the pages must be in the table). Reads `conv` (not written). The shape is `scratch`'s; `conv` and
+/// `kv` must be of it. Launches on `st`.
 #[allow(clippy::too_many_arguments)]
 pub fn prologue(
     w: &LayerWeights,
@@ -622,35 +826,37 @@ pub fn prologue(
     st: &Stream,
 ) -> Result<(), CudaError> {
     let n = rows.rows;
+    let shape = scratch.shape;
     assert!(n > 0 && n <= scratch.rows, "inkling2_attn prologue of {n} rows on a scratch of {}", scratch.rows);
     assert_eq!(w.kind, kv.kind(), "inkling2_attn prologue: weights and KV of different layer kinds");
-    assert!(rec.bytes() >= n * KV_ROW * 2, "inkling2_attn prologue: record buffer too small");
+    assert!(conv.shape == shape && kv.shape() == shape, "inkling2_attn prologue: scratch, conv state and KV of different shapes");
+    assert!(rec.bytes() >= n * shape.kv_row() * 2, "inkling2_attn prologue: record buffer too small");
     if let Some(&m) = rows.host_slot.iter().max() {
         assert!((m as usize) < conv.slots, "inkling2_attn prologue: slot {m} past the conv state's {}", conv.slots);
     }
-    let mut a = Args::new(rows);
+    let mut a = Args::new(rows, shape);
     kv.fill(&mut a);
-    a.q = proj.q.check(n, Q_ROW, "q");
+    a.q = proj.q.check(n, shape.q_row(), "q");
     a.ld_q = i(proj.q.ld);
-    a.r = proj.r.check(n, N_Q_HEADS * D_REL, "r");
+    a.r = proj.r.check(n, shape.nq * D_REL, "r");
     a.ld_r = i(proj.r.ld);
-    a.k_raw = proj.k.check(n, KV_ROW / 2, "k");
+    a.k_raw = proj.k.check(n, shape.kv_dim(), "k");
     a.ld_k = i(proj.k.ld);
-    a.v_raw = proj.v.check(n, KV_ROW / 2, "v");
+    a.v_raw = proj.v.check(n, shape.kv_dim(), "v");
     a.ld_v = i(proj.v.ld);
     if w.kind == LayerKind::Global {
         let (dk, dv) = (proj.dyn_k.expect("global layers need dyn_k"), proj.dyn_v.expect("global layers need dyn_v"));
-        a.dyn_k = dk.check(n, 8, "dyn_k");
+        a.dyn_k = dk.check(n, shape.nkv * 4, "dyn_k");
         a.ld_dk = i(dk.ld);
-        a.dyn_v = dv.check(n, 8, "dyn_v");
+        a.dyn_v = dv.check(n, shape.nkv * 4, "dyn_v");
         a.ld_dv = i(dv.ld);
     }
     for (b, need, what) in [
-        (w.q_scale, Q_ROW, "q_scale"),
-        (w.r_scale, N_Q_HEADS * D_REL, "r_scale"),
+        (w.q_scale, shape.q_row(), "q_scale"),
+        (w.r_scale, shape.nq * D_REL, "r_scale"),
         (w.rel_proj, D_REL * REL_EXTENT, "rel_proj"),
-        (w.k_conv, 4 * 256, "k_conv"),
-        (w.v_conv, 4 * 256, "v_conv"),
+        (w.k_conv, 4 * shape.kv_dim(), "k_conv"),
+        (w.v_conv, 4 * shape.kv_dim(), "v_conv"),
     ] {
         assert!(b.bytes() >= need * 2, "inkling2_attn {what}: {} bytes, need {}", b.bytes(), need * 2);
     }
@@ -660,7 +866,7 @@ pub fn prologue(
     a.k_w = w.k_conv.ptr();
     a.v_w = w.v_conv.ptr();
     a.conv = conv.buf.ptr();
-    a.conv_ld = i(CONV_TAPS * KV_ROW);
+    a.conv_ld = i(CONV_TAPS * shape.kv_row());
     a.q_hat = scratch.q_hat.ptr();
     a.bias = scratch.bias.ptr();
     a.kv_hat = scratch.kv_hat.ptr();
@@ -678,9 +884,10 @@ pub fn auto_mode(rows: &Rows, kind: LayerKind, scratch: &Scratch) -> Mode {
     }
 }
 
-/// Attention of one layer's step after its [`prologue`]: `out` `[rows][ld_out]` bf16 (columns `0..1536` written, the 12 heads'
+/// Attention of one layer's step after its [`prologue`]: `out` `[rows][ld_out]` bf16 (columns `0..q_row` written, the query heads'
 /// gated outputs ready for the `wo` GEMM). `proj` supplies the gate and the sink; local layers read the ring (positions before each
-/// slot's first row) and the step's k/v rows, global layers the pages. Launches on `st`.
+/// slot's first row) and the step's k/v rows, global layers the pages. The plan's row block ([`Rows::upload_for`]) must be one of
+/// [`Shape::row_blocks`]. Launches on `st`.
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
     proj: &Proj,
@@ -693,9 +900,19 @@ pub fn attention(
     st: &Stream,
 ) -> Result<(), CudaError> {
     let n = rows.rows;
+    let shape = scratch.shape;
     let kind = kv.kind();
     assert!(n > 0 && n <= scratch.rows, "inkling2_attn attention of {n} rows on a scratch of {}", scratch.rows);
-    assert!(ld_out >= Q_ROW && out.bytes() >= ((n - 1) * ld_out + Q_ROW) * 2, "inkling2_attn attention: output too small");
+    assert!(kv.shape() == shape, "inkling2_attn attention: scratch and KV of different shapes");
+    assert!(
+        shape.row_blocks().contains(&rows.rb),
+        "inkling2_attn attention: row block {} at {} query / {} KV heads (one of {:?})",
+        rows.rb,
+        shape.nq,
+        shape.nkv,
+        shape.row_blocks()
+    );
+    assert!(ld_out >= shape.q_row() && out.bytes() >= ((n - 1) * ld_out + shape.q_row()) * 2, "inkling2_attn attention: output too small");
     let mode = mode.unwrap_or_else(|| auto_mode(rows, kind, scratch));
     if mode == Mode::Partial {
         assert!(
@@ -705,13 +922,13 @@ pub fn attention(
             scratch.part_cap
         );
     }
-    let mut a = Args::new(rows);
+    let mut a = Args::new(rows, shape);
     kv.fill(&mut a);
     a.fold = (mode == Mode::Fold) as i32;
     a.chunk_bound = i(rows.chunk_bound[Rows::kind_idx(kind)]);
-    a.gate = proj.gate.check(n, Q_ROW, "gate");
+    a.gate = proj.gate.check(n, shape.q_row(), "gate");
     a.ld_gate = i(proj.gate.ld);
-    a.sink = proj.sink.check(n, N_Q_HEADS, "sink");
+    a.sink = proj.sink.check(n, shape.nq, "sink");
     a.ld_sink = i(proj.sink.ld);
     a.q_hat = scratch.q_hat.ptr();
     a.bias = scratch.bias.ptr();
@@ -727,7 +944,8 @@ pub fn attention(
 /// After a local layer's [`attention`]: the step's k/v rows into the ring at `position mod ring rows` (a segment longer than the
 /// ring writes its last ring-full). Rejected rows of a verify window are written too and are overwritten before anything reads them.
 pub fn ring_write(rows: &Rows, scratch: &Scratch, ring: &mut Ring, st: &Stream) -> Result<(), CudaError> {
-    let mut a = Args::new(rows);
+    assert!(ring.shape == scratch.shape, "inkling2_attn ring_write: scratch and ring of different shapes");
+    let mut a = Args::new(rows, ring.shape);
     a.ring = ring.buf.ptr();
     a.ring_rows = i(ring.rows);
     a.kv_hat = scratch.kv_hat.ptr();
@@ -741,11 +959,12 @@ pub fn ring_write(rows: &Rows, scratch: &Scratch, ring: &mut Ring, st: &Stream) 
 /// `first position + kept`, from `rec` (the [`prologue`]'s records of these same rows) and, for fewer than 3 kept rows, the old state.
 /// `keep`: per row, i32, read at each segment's first row (the rows of the segment kept, 0..=its length); `None` keeps every row.
 pub fn conv_commit(rows: &Rows, rec: &DevBuf, keep: Option<&DevBuf>, conv: &mut ConvState, st: &Stream) -> Result<(), CudaError> {
-    assert!(rec.bytes() >= rows.rows * KV_ROW * 2, "inkling2_attn conv_commit: record buffer too small");
-    let mut a = Args::new(rows);
+    let shape = conv.shape;
+    assert!(rec.bytes() >= rows.rows * shape.kv_row() * 2, "inkling2_attn conv_commit: record buffer too small");
+    let mut a = Args::new(rows, shape);
     a.rec = rec.ptr();
     a.conv = conv.buf.ptr();
-    a.conv_ld = i(CONV_TAPS * KV_ROW);
+    a.conv_ld = i(CONV_TAPS * shape.kv_row());
     if let Some(k) = keep {
         assert!(k.bytes() >= rows.rows * 4, "inkling2_attn conv_commit: keep holds fewer than one i32 a row");
         a.keep = k.ptr();
@@ -753,16 +972,19 @@ pub fn conv_commit(rows: &Rows, rec: &DevBuf, keep: Option<&DevBuf>, conv: &mut 
     CudaError::check(unsafe { ffi::gb_i2_conv_commit(&a as *const Args as *const c_void, st.raw()) })
 }
 
-/// The (window record, conv state) device addresses of every layer, for [`conv_commit_layers`]: 16 bytes a layer. The buffers must outlive it
-/// (device allocations never move).
+/// The (window record, conv state) device addresses of every layer (every visit), for [`conv_commit_layers`]: 16 bytes a layer. The
+/// buffers must outlive it (device allocations never move).
 pub struct KvCommitTable {
     tab: DevBuf,
     layers: usize,
     min_rec_bytes: usize,
+    shape: Shape,
 }
 
 impl KvCommitTable {
     pub fn new(layers: &[(&DevBuf, &ConvState)]) -> Result<Self, CudaError> {
+        let shape = layers.first().map_or(Shape::SMALL, |(_, c)| c.shape);
+        assert!(layers.iter().all(|(_, c)| c.shape == shape), "inkling2_attn KvCommitTable: conv states of different shapes");
         let mut b = Vec::with_capacity(layers.len() * 16);
         for (rec, conv) in layers {
             b.extend((rec.ptr() as usize as u64).to_le_bytes());
@@ -772,16 +994,22 @@ impl KvCommitTable {
             tab: DevBuf::from_slice(&b)?,
             layers: layers.len(),
             min_rec_bytes: layers.iter().map(|(r, _)| r.bytes()).min().unwrap_or(0),
+            shape,
         })
+    }
+
+    pub fn layers(&self) -> usize {
+        self.layers
     }
 }
 
 /// [`conv_commit`] for every layer of `table` in one launch (one row plan and one `keep` for all of them): each layer's conv state becomes what its
 /// own [`conv_commit`] gives.
 pub fn conv_commit_layers(rows: &Rows, table: &KvCommitTable, keep: Option<&DevBuf>, st: &Stream) -> Result<(), CudaError> {
-    assert!(table.min_rec_bytes >= rows.rows * KV_ROW * 2, "inkling2_attn conv_commit_layers: a record buffer is too small");
-    let mut a = Args::new(rows);
-    a.conv_ld = i(CONV_TAPS * KV_ROW);
+    let shape = table.shape;
+    assert!(table.min_rec_bytes >= rows.rows * shape.kv_row() * 2, "inkling2_attn conv_commit_layers: a record buffer is too small");
+    let mut a = Args::new(rows, shape);
+    a.conv_ld = i(CONV_TAPS * shape.kv_row());
     if let Some(k) = keep {
         assert!(k.bytes() >= rows.rows * 4, "inkling2_attn conv_commit_layers: keep holds fewer than one i32 a row");
         a.keep = k.ptr();
@@ -791,18 +1019,212 @@ pub fn conv_commit_layers(rows: &Rows, table: &KvCommitTable, keep: Option<&DevB
     })
 }
 
+/// The attention state of a looped model, sized by VISIT: a layer that runs in several passes has a separate state in each (spec
+/// section 6: pages and rings are owned by `(slot, visit)`, the weights are shared). `kinds[v]` is visit `v`'s layer kind; every visit
+/// has a [`ConvState`] and a window record, a sliding visit a [`Ring`], a global visit a [`PagedKv`] pool. Nothing here is indexed by
+/// layer; the Mini's 48 visits are 8 global and 40 sliding.
+pub struct VisitState {
+    shape: Shape,
+    kinds: Vec<LayerKind>,
+    conv: Vec<ConvState>,
+    rec: Vec<DevBuf>,
+    rings: Vec<Ring>,
+    pages: Vec<PagedKv>,
+    /// Index of visit `v` in `rings` (sliding visits) or `pages` (global visits).
+    slot_of: Vec<usize>,
+    commit: KvCommitTable,
+}
+
+impl VisitState {
+    /// State for `kinds.len()` visits and `slots` slots: rings of `ring_rows` rows, `kv_blocks` int8 pages a global visit, a window
+    /// record of `record_rows` rows a visit (the widest call whose conv state is committed after acceptance: 8 for a verify window).
+    pub fn new(
+        shape: Shape,
+        kinds: &[LayerKind],
+        slots: usize,
+        ring_rows: usize,
+        kv_blocks: usize,
+        record_rows: usize,
+    ) -> Result<Self, CudaError> {
+        let (mut conv, mut rec, mut rings, mut pages, mut slot_of) = (vec![], vec![], vec![], vec![], vec![]);
+        for &k in kinds {
+            conv.push(ConvState::with_shape(shape, slots)?);
+            rec.push(DevBuf::zeroed(record_rows * shape.kv_row() * 2)?);
+            match k {
+                LayerKind::Local => {
+                    slot_of.push(rings.len());
+                    rings.push(Ring::with_rows_for(shape, slots, ring_rows)?);
+                }
+                LayerKind::Global => {
+                    slot_of.push(pages.len());
+                    pages.push(PagedKv::new(shape, kv_blocks)?);
+                }
+            }
+        }
+        let pairs: Vec<(&DevBuf, &ConvState)> = rec.iter().zip(&conv).collect();
+        let commit = KvCommitTable::new(&pairs)?;
+        Ok(VisitState { shape, kinds: kinds.to_vec(), conv, rec, rings, pages, slot_of, commit })
+    }
+
+    /// Bytes [`VisitState::new`] allocates (the commit table's 16 bytes a visit excluded).
+    pub fn bytes_for(shape: Shape, kinds: &[LayerKind], slots: usize, ring_rows: usize, kv_blocks: usize, record_rows: usize) -> usize {
+        kinds
+            .iter()
+            .map(|k| {
+                slots * shape.slot_bytes()
+                    + record_rows * shape.kv_row() * 2
+                    + match k {
+                        LayerKind::Local => Ring::bytes_for_shape(shape, slots, ring_rows),
+                        LayerKind::Global => kv_blocks * shape.layer_page_bytes(),
+                    }
+            })
+            .sum()
+    }
+
+    pub fn shape(&self) -> Shape {
+        self.shape
+    }
+
+    /// Visits.
+    pub fn len(&self) -> usize {
+        self.kinds.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kinds.is_empty()
+    }
+
+    pub fn kind(&self, v: usize) -> LayerKind {
+        self.kinds[v]
+    }
+
+    /// Sliding visits (rings) and global visits (page pools).
+    pub fn counts(&self) -> (usize, usize) {
+        (self.rings.len(), self.pages.len())
+    }
+
+    pub fn conv(&self, v: usize) -> &ConvState {
+        &self.conv[v]
+    }
+
+    pub fn conv_mut(&mut self, v: usize) -> &mut ConvState {
+        &mut self.conv[v]
+    }
+
+    /// Visit `v`'s window record `[record_rows][kv_row]` (written by its prologue, read by the conv commit).
+    pub fn rec(&self, v: usize) -> &DevBuf {
+        &self.rec[v]
+    }
+
+    /// The ring of sliding visit `v`.
+    pub fn ring(&self, v: usize) -> Option<&Ring> {
+        (self.kinds[v] == LayerKind::Local).then(|| &self.rings[self.slot_of[v]])
+    }
+
+    /// The page pool of global visit `v`.
+    pub fn pages(&self, v: usize) -> Option<&PagedKv> {
+        (self.kinds[v] == LayerKind::Global).then(|| &self.pages[self.slot_of[v]])
+    }
+
+    /// Visit `v`'s KV as the kernels take it (`table` is the block table every global visit shares).
+    pub fn kv<'a>(&'a self, v: usize, table: &'a BlockTable) -> Kv<'a> {
+        match self.kinds[v] {
+            LayerKind::Local => Kv::Local(&self.rings[self.slot_of[v]]),
+            LayerKind::Global => Kv::Paged(&self.pages[self.slot_of[v]], table),
+        }
+    }
+
+    /// The [`prologue`] of visit `v` with its conv state, KV and record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prologue(
+        &mut self,
+        v: usize,
+        w: &LayerWeights,
+        proj: &Proj,
+        rows: &Rows,
+        table: &BlockTable,
+        scratch: &mut Scratch,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        let kv = match self.kinds[v] {
+            LayerKind::Local => Kv::Local(&self.rings[self.slot_of[v]]),
+            LayerKind::Global => Kv::Paged(&self.pages[self.slot_of[v]], table),
+        };
+        prologue(w, proj, rows, &self.conv[v], &kv, scratch, &mut self.rec[v], st)
+    }
+
+    /// The [`attention`] of visit `v` after its prologue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention(
+        &self,
+        v: usize,
+        proj: &Proj,
+        rows: &Rows,
+        table: &BlockTable,
+        scratch: &mut Scratch,
+        mode: Option<Mode>,
+        out: &mut DevBuf,
+        ld_out: usize,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        attention(proj, rows, &self.kv(v, table), scratch, mode, out, ld_out, st)
+    }
+
+    /// The [`ring_write`] of sliding visit `v` after its attention (a global visit writes its pages in the prologue: nothing to do).
+    pub fn ring_write(&mut self, v: usize, rows: &Rows, scratch: &Scratch, st: &Stream) -> Result<(), CudaError> {
+        match self.kinds[v] {
+            LayerKind::Local => ring_write(rows, scratch, &mut self.rings[self.slot_of[v]], st),
+            LayerKind::Global => Ok(()),
+        }
+    }
+
+    /// [`conv_commit`] of visit `v` alone.
+    pub fn commit_visit(&mut self, v: usize, rows: &Rows, keep: Option<&DevBuf>, st: &Stream) -> Result<(), CudaError> {
+        conv_commit(rows, &self.rec[v], keep, &mut self.conv[v], st)
+    }
+
+    /// [`conv_commit_layers`]: every visit's conv state advances in one launch.
+    pub fn commit(&self, rows: &Rows, keep: Option<&DevBuf>, st: &Stream) -> Result<(), CudaError> {
+        conv_commit_layers(rows, &self.commit, keep, st)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn args_layout_matches_the_kernel_struct() {
-        // 4 ints, then pointers and ints in the order of csrc/inkling2_attn.cu's `struct Args` (C layout: 8-byte pointers, padding
-        // after an odd int count before a pointer)
-        assert_eq!(core::mem::offset_of!(Args, slot), 16);
-        assert_eq!(core::mem::offset_of!(Args, ld_q), 16 + 11 * 8);
-        assert_eq!(core::mem::offset_of!(Args, q_scale), 16 + 11 * 8 + 32);
+        // 6 ints, then pointers and ints in the order of csrc/inkling2_attn.cu's `struct Args` (C layout: 8-byte pointers; 6 ints
+        // end on an 8-byte boundary, the 8 ld_* ints likewise), the two doubles last
+        assert_eq!(core::mem::offset_of!(Args, slot), 24);
+        assert_eq!(core::mem::offset_of!(Args, ld_q), 24 + 11 * 8);
+        assert_eq!(core::mem::offset_of!(Args, q_scale), 24 + 11 * 8 + 32);
+        assert_eq!(core::mem::offset_of!(Args, log_floor) % 8, 0);
         assert_eq!(core::mem::size_of::<Args>() % 8, 0);
+    }
+
+    #[test]
+    fn shapes_give_the_spec_sizes() {
+        let (s, m) = (Shape::SMALL, Shape::MINI);
+        assert_eq!((s.q_row(), s.kv_row(), s.slot_bytes(), s.bias_row_bytes(), s.partial_bytes()), (Q_ROW, KV_ROW, 3_072, 24_576, 6_240));
+        assert_eq!((m.q_row(), m.kv_row(), m.slot_bytes(), m.bias_row_bytes(), m.partial_bytes()), (3_072, 2_048, 12_288, 49_152, 12_480));
+        assert_eq!(ConvState::SLOT_BYTES, s.slot_bytes());
+        assert_eq!(Scratch::BIAS_ROW_BYTES, s.bias_row_bytes());
+        assert_eq!(Scratch::PARTIAL_BYTES, s.partial_bytes());
+        // the Small's page is the Nemotron page; the Mini's is 264,192 bytes (the memory-fit notes: 528,384 a layer page, 16,512 a token over 8 visits)
+        assert_eq!((s.page_bytes(), s.page_exp_offset()), (kv8::PAGE_BYTES, kv8::EXP_OFF));
+        assert_eq!((m.page_bytes(), m.page_exp_offset(), m.layer_page_bytes()), (264_192, 262_144, 528_384));
+        assert_eq!((s.kv8_token_bytes(), m.kv8_token_bytes(), 8 * m.kv8_token_bytes()), (516, 2_064, 16_512));
+        assert_eq!(40 * Ring::bytes_for_shape(m, 1, RING_ROWS), 168_919_040);
+        // a 4,096-row chunk's bias tables: 192 MiB at the Mini
+        assert_eq!(4096 * m.bias_row_bytes(), 192 << 20);
+        assert_eq!((s.row_blocks(), m.row_blocks()), ([8, 16], [16, 32]));
+        assert_eq!((m.default_rb(8), m.default_rb(129), s.default_rb(8), s.default_rb(129)), (16, 32, 8, 16));
+        for sh in [s, m] {
+            // whole m16 tiles of (row, query head) pairs at both row blocks
+            assert!(sh.row_blocks().iter().all(|rb| rb * sh.grp() % 16 == 0));
+        }
     }
 
     #[test]

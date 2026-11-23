@@ -1,8 +1,10 @@
 // gb-nvcc: --fmad=false
-// The attention of one Inkling 2 Small tensor-parallel rank (the port spec 3.4-3.11 in the lab notes): 12 query heads of 128 over
-// 2 kv heads (GQA 6), no RoPE, a learned relative-distance bias, an input-conditioned sink and a per-element sigmoid output gate.
-// Local (sliding) layers keep a bf16 ring per slot; the 8 global layers keep the int8 page of nemotron_kv8.cuh (a power-of-two scale
-// per (token, kv head)). The Rust side is crates/cuda/src/inkling2_attn.rs, the CPU reference inkling2_attn_ref.rs.
+// The attention of one Inkling 2 rank, at the Small's shape (one tensor-parallel rank: 12 query heads over 2 KV heads, GQA 6,
+// the port spec 3.4-3.11 in the lab notes) and at the Mini's (24 over 8, GQA 3; the same equations at TP1): head dim 128, no RoPE, a
+// learned relative-distance bias, an input-conditioned sink and a per-element sigmoid output gate. Every kernel is a template on the
+// shape <KV, GR> (KV kv heads, GR query heads each); the shapes launched are <2, 6> and <8, 3> (Args::nkv and Args::grp choose).
+// Local (sliding) layers keep a bf16 ring per slot; the global layers keep int8 pages (inkling2_kv8_mini.cuh: a power-of-two scale per
+// (token, kv head)). The Rust side is crates/cuda/src/inkling2_attn.rs, the CPU reference inkling2_attn_ref.rs.
 //
 //   gb_i2_plan       one CTA: the rows' segments (a segment is the rows of one slot, contiguous in the call at consecutive positions),
 //                    the row blocks (up to RB consecutive rows of one segment) and each row's offset into the chunk partials.
@@ -42,16 +44,32 @@
 //   Local rows read keys before their segment's first position from the ring and the segment's own keys from the step's k/v rows (the
 //   same bf16 values); global rows read every key from the int8 pages (dequantised exactly into bf16 tiles), the call's own rows
 //   included, so a key is the same bytes whichever step wrote it.
+//
+// THE LAUNCH GEOMETRY and why no arithmetic depends on it. A launch shape is a choice of which thread computes which output element; the
+// arithmetic of an element is the contract above (and the prologue's order below) and is a function of that element's operands only.
+//   * prologue: one CTA serves 12 query heads and KV / (NQ / 12) kv heads: the Small's CTA unchanged (512 threads), the Mini's two a row
+//     (blockIdx.y; 640 threads each). The Small's single-CTA map at 24 + 16 warps would be 1,280 threads, over the 1,024 limit. A
+//     query head's norm is one warp's butterfly, r's norm one lane's sequential sum, a kv head's conv and norm one warp, a bias entry 16
+//     fused multiply-adds: the same operations on the same values wherever they run.
+//   * attention core: a CTA is (a block of RB rows of one segment, one kv head[, one chunk]); its m16 tiles hold (row, query head) pairs
+//     row-major: NW = RB * GR / 16 warps (RB 8 / 16 at GR 6, RB 16 / 32 at GR 3: whole m16 tiles). One mma output element depends on
+//     its own A row and B column and the k-order of the 16-wide steps, never on its neighbours in the tile, so a row's three (GR = 3)
+//     query heads may sit in two warps and the result is the same as at GR = 6.
+//   * log scaling: tau = 1 + alpha ln(max((p + 1) / n_floor, 1)) in f64 rounded to fp32; n_floor and alpha come from the config through
+//     Args (Small 128,000, Mini 8,192; the port spec 3.7, tau is exactly 1 below n_floor).
+// The oracle's engine emulation (the Python reference oracle `Emulation.attn_bf16_p` / `attention_core_tiled`) models the chunks (512 keys
+// global, 256 local) of 64-key tiles, the online softmax per chunk with bf16 P, the left fold of the chunk states and the epilogue:
+// exactly the structure fixed above and nothing of the launch geometry, so the Mini keeps the Small's tile and chunk sizes and the
+// emulation's knobs (tile 64, chunks 512 / 256) are the Mini's too.
 #include <stdint.h>
 
 #include "common.cuh"
 #include "pdl.cuh"
-#include "nemotron_kv8.cuh"
+#include "inkling2_kv8_mini.cuh"
 
 namespace {
 
-constexpr int NQ = 12, NKV = 2, GRP = 6, D = 128, DR = 16, REL = 1024, WIN = 1024, PAGE = 256, TILE = 64;
-constexpr int KVROW = 2 * NKV * D;  // one row of the step's k/v (and of the ring and the raw record): K h0, K h1, V h0, V h1
+constexpr int D = 128, DR = 16, REL = 1024, WIN = 1024, PAGE = 256, TILE = 64;
 constexpr int CK_GLOBAL = 512, CK_LOCAL = 256;
 constexpr float SCALE = 0.08838834764831845f;  // 128^-1/2
 constexpr float LOG2E = 1.4426950408889634f;
@@ -64,11 +82,14 @@ constexpr float CONV9 = 0.3333333333333333f;  // fp32(9^-1/2)
 constexpr int PLAN_HDR = 4;
 
 // Every pointer and size of one layer's step, mirrored by `Args` in crates/cuda/src/inkling2_attn.rs (#[repr(C)], same order).
+// Sizes in the comments below are the Small's; at the Mini NQ = 24 and NKV = 8 scale them (Args::nkv, Args::grp, the shape).
 struct Args {
     int rows;
     int global;
     int fold;
     int chunk_bound;  // partial mode: the grid's chunk dimension (global: absolute chunks; local: chunks from the block's first)
+    int nkv;          // kv heads of the shape (2 or 8)
+    int grp;          // query heads per kv head (6 or 3)
     const int* slot;
     const int* pos;
     int* plan;
@@ -104,6 +125,8 @@ struct Args {
     __nv_bfloat16* out;     // [rows][ld_out], 12 x 128 used
     int ld_out;
     const int* keep;  // conv commit: rows kept, at each segment's first row (null: the whole segment)
+    double log_floor;  // log scaling: n_floor (Small 128000, Mini 8192)
+    double log_alpha;  // log scaling: alpha (0.1)
 };
 
 __device__ __forceinline__ float neg_inf() { return __int_as_float(0xff800000); }
@@ -275,81 +298,99 @@ __global__ void __launch_bounds__(PLAN_THREADS) plan_kernel(const int* __restric
 
 // ------------------------------------------------------------------------------------------------------------------------- prologue
 
-constexpr int PRO_THREADS = (NQ + 4) * 32;  // a warp a query head, a warp a K or V head; two bias entries a thread
-static_assert(2 * PRO_THREADS == REL, "the bias table is two entries a thread");
+constexpr int PRO_Q = 12;  // query heads a prologue CTA serves (and the bias tables of its heads)
 
-// The raw conv input at position `q` of row r's slot (channel ch of 512: K then V): an earlier row of the segment, the slot's conv
+template <int KV, int GR>
+struct Pro {
+    static constexpr int NQ = KV * GR;
+    static constexpr int PARTS = NQ / PRO_Q;             // CTAs a row (blockIdx.y)
+    static constexpr int KVC = KV / PARTS;               // kv heads a CTA
+    static constexpr int WARPS = PRO_Q + 2 * KVC;        // a warp a query head, a warp a K or V head
+    static constexpr int THREADS = WARPS * 32;           // Small 512, Mini 640
+    static constexpr int BU = (REL + THREADS - 1) / THREADS;  // bias entries a thread: Small 2 (exactly), Mini up to 2
+    static_assert(NQ % PRO_Q == 0 && KV % PARTS == 0 && THREADS <= 1024, "a prologue CTA is at most 1,024 threads");
+};
+
+// The raw conv input at position `q` of row r's slot (channel ch of 2 KV D: K then V): an earlier row of the segment, the slot's conv
 // state for the 3 positions before the segment, or 0 before the sequence.
+template <int KV>
 __device__ __forceinline__ float conv_in(const Args& a, int q, int p0, int s0row, int s, int ch) {
     if (q < 0) return 0.f;
     if (q >= p0) {
         const int rr = s0row + (q - p0);
-        return ch < 256 ? bf(a.k_raw[(size_t)rr * a.ld_k + ch]) : bf(a.v_raw[(size_t)rr * a.ld_v + ch - 256]);
+        return ch < KV * D ? bf(a.k_raw[(size_t)rr * a.ld_k + ch]) : bf(a.v_raw[(size_t)rr * a.ld_v + ch - KV * D]);
     }
     const int tap = q - p0 + 3;  // 0..2, oldest first
-    return bf(a.conv[(size_t)s * a.conv_ld + tap * KVROW + ch]);
+    return bf(a.conv[(size_t)s * a.conv_ld + tap * 2 * KV * D + ch]);
 }
 
-// One CTA a row, 16 warps: warps 0..11 the query heads (and warp 11's first lanes r), warps 12..15 K h0, K h1, V h0, V h1; then all
-// threads two entries each of the bias table. Every input is loaded before anything is stored (no store can alias a later load), so the
-// loads of a decode row overlap.
-template <bool GLB>
-__global__ void __launch_bounds__(PRO_THREADS) prologue_kernel(Args a) {
+// One CTA a (row, part), Pro<KV, GR>::WARPS warps: warps 0..11 the part's 12 query heads (and warp 11's first lanes r), the next 2 KVC
+// warps K head 0..KVC-1 then V head 0..KVC-1 of the part; then all threads the bias table entries of the part's 12 heads. Every input is
+// loaded before anything is stored (no store can alias a later load), so the loads of a decode row overlap.
+template <int KV, int GR, bool GLB>
+__global__ void __launch_bounds__(Pro<KV, GR>::THREADS) prologue_kernel(Args a) {
     gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
     gbp_pdl::pdl_trigger();
-    __shared__ float rhat[NQ][DR];
-    const int r = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    using P = Pro<KV, GR>;
+    constexpr int NQ = P::NQ, KVC = P::KVC, THREADS = P::THREADS, BU = P::BU, KD = KV * D, KVROW = 2 * KV * D;
+    __shared__ float rhat[PRO_Q][DR];
+    const int r = blockIdx.x, part = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     const int p = a.pos[r], s = a.slot[r];
     const int s0row = seg0_of(a, r), p0 = a.pos[s0row];
     float tau = 1.f;
     // tau in f64 (fp64 is slow on this part: one lane a warp, broadcast)
-    if (GLB && w < NQ) {
-        if (lane == 0) tau = (float)(1.0 + 0.1 * log(fmax(((double)p + 1.0) / 128000.0, 1.0)));
+    if (GLB && w < PRO_Q) {
+        if (lane == 0) tau = (float)(1.0 + a.log_alpha * log(fmax(((double)p + 1.0) / a.log_floor, 1.0)));
         tau = __shfl_sync(0xffffffffu, tau, 0);
     }
 
     // ---- loads
-    float rp[2][DR];  // rel_proj columns of this thread's two bias entries
+    float rp[BU][DR];  // rel_proj columns of this thread's bias entries
 #pragma unroll
-    for (int u = 0; u < 2; ++u) {
-        const int dl = (p - (tid + u * PRO_THREADS)) & (REL - 1);
+    for (int u = 0; u < BU; ++u) {
+        const int j = tid + u * THREADS;
+        const int dl = (p - j) & (REL - 1);
+        if (j < REL) {
 #pragma unroll
-        for (int jj = 0; jj < DR; ++jj) rp[u][jj] = bf(a.rel_proj[jj * REL + dl]);
+            for (int jj = 0; jj < DR; ++jj) rp[u][jj] = bf(a.rel_proj[jj * REL + dl]);
+        }
     }
     const int d0 = 4 * lane;
     float x[4], sc[4];  // q head w (warps 0..11)
     float rx[DR], rs[DR];  // r head lane (warp 11, lanes 0..11)
-    float hx[4][4], wt[4][4], dyn[4];  // k/v (warps 12..15): raw inputs `back` positions before this row, taps, dynamic taps
-    const bool qw = w < NQ, rw = w == NQ - 1 && lane < NQ, kvw = w >= NQ;
+    float hx[4][4], wt[4][4], dyn[4];  // k/v (warps 12..): raw inputs `back` positions before this row, taps, dynamic taps
+    const bool qw = w < PRO_Q, rw = w == PRO_Q - 1 && lane < PRO_Q, kvw = w >= PRO_Q;
+    const int qh = part * PRO_Q + w;  // the query head of a query warp
     if (qw) {
-        const uint2 qv = *reinterpret_cast<const uint2*>(a.q + (size_t)r * a.ld_q + w * D + d0);
-        const uint2 sv = *reinterpret_cast<const uint2*>(a.q_scale + w * D + d0);
-        const __nv_bfloat16* qh = reinterpret_cast<const __nv_bfloat16*>(&qv);
+        const uint2 qv = *reinterpret_cast<const uint2*>(a.q + (size_t)r * a.ld_q + qh * D + d0);
+        const uint2 sv = *reinterpret_cast<const uint2*>(a.q_scale + qh * D + d0);
+        const __nv_bfloat16* qh_ = reinterpret_cast<const __nv_bfloat16*>(&qv);
         const __nv_bfloat16* sh = reinterpret_cast<const __nv_bfloat16*>(&sv);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            x[i] = bf(qh[i]);
+            x[i] = bf(qh_[i]);
             sc[i] = bf(sh[i]);
         }
     }
+    const int rhd = part * PRO_Q + lane;  // the query head of a lane of the r warp
     if (rw) {
 #pragma unroll
         for (int j = 0; j < DR; ++j) {
-            rx[j] = bf(a.r[(size_t)r * a.ld_r + lane * DR + j]);
-            rs[j] = bf(a.r_scale[lane * DR + j]);
+            rx[j] = bf(a.r[(size_t)r * a.ld_r + rhd * DR + j]);
+            rs[j] = bf(a.r_scale[rhd * DR + j]);
         }
     }
-    const int kvi = w - NQ;
-    const bool is_v = kvi >= 2;
-    const int head = kvi & 1, ch0 = (is_v ? 256 : 0) + head * D + d0, c0 = head * D + d0;
+    const int kvi = w - PRO_Q;
+    const bool is_v = kvi >= KVC;
+    const int head = part * KVC + (kvi % KVC), ch0 = (is_v ? KD : 0) + head * D + d0, c0 = head * D + d0;
     if (kvw) {
         const __nv_bfloat16* wsrc = is_v ? a.v_w : a.k_w;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
 #pragma unroll
-            for (int b = 0; b < 4; ++b) hx[b][i] = conv_in(a, p - b, p0, s0row, s, ch0 + i);
+            for (int b = 0; b < 4; ++b) hx[b][i] = conv_in<KV>(a, p - b, p0, s0row, s, ch0 + i);
 #pragma unroll
-            for (int k = 0; k < 4; ++k) wt[k][i] = GLB ? bf(wsrc[k * 256 + c0 + i]) : bf(wsrc[(c0 + i) * 4 + k]);
+            for (int k = 0; k < 4; ++k) wt[k][i] = GLB ? bf(wsrc[k * KD + c0 + i]) : bf(wsrc[(c0 + i) * 4 + k]);
         }
         if (GLB) {
             const __nv_bfloat16* dr = is_v ? a.dyn_v + (size_t)r * a.ld_dv : a.dyn_k + (size_t)r * a.ld_dk;
@@ -358,7 +399,7 @@ __global__ void __launch_bounds__(PRO_THREADS) prologue_kernel(Args a) {
         }
     }
 
-    // ---- q: lane holds dimensions 4 lane .. 4 lane + 3 of head w
+    // ---- q: lane holds dimensions 4 lane .. 4 lane + 3 of head qh
     if (qw) {
         float ss = 0.f;
 #pragma unroll
@@ -375,7 +416,7 @@ __global__ void __launch_bounds__(PRO_THREADS) prologue_kernel(Args a) {
             if (GLB) v = rbf(__fmul_rn(v, tau));
             o[i] = tobf(v);
         }
-        *reinterpret_cast<uint2*>(a.q_hat + ((size_t)r * NQ + w) * D + d0) = *reinterpret_cast<const uint2*>(o);
+        *reinterpret_cast<uint2*>(a.q_hat + ((size_t)r * NQ + qh) * D + d0) = *reinterpret_cast<const uint2*>(o);
     }
     // ---- r: one head a lane, 16 dimensions in order
     if (rw) {
@@ -433,31 +474,34 @@ __global__ void __launch_bounds__(PRO_THREADS) prologue_kernel(Args a) {
         *reinterpret_cast<uint2*>(a.kv_hat + (size_t)r * KVROW + ch0) = *reinterpret_cast<const uint2*>(ob);
         *reinterpret_cast<uint2*>(a.rec + (size_t)r * KVROW + ch0) = *reinterpret_cast<const uint2*>(rb);
         if (GLB) {
-            // int8 at the (token, kv head)'s power-of-two scale (nemotron_kv8.cuh)
+            // int8 at the (token, kv head)'s power-of-two scale (inkling2_kv8_mini.cuh)
+            using Pg = kv8m::Page<KV>;
             const float amax = warp_max(fmaxf(fmaxf(fabsf(o[0]), fabsf(o[1])), fmaxf(fabsf(o[2]), fabsf(o[3]))));
-            const int e = kv8::exponent_i8(amax);
-            uint8_t* pg = (is_v ? a.vc : a.kc) + (size_t)a.table[s * a.max_blocks + p / PAGE] * kv8::PAGE_BYTES;
+            const int e = kv8m::exponent_i8(amax);
+            uint8_t* pg = (is_v ? a.vc : a.kc) + (size_t)a.table[s * a.max_blocks + p / PAGE] * Pg::PAGE_BYTES;
             const int t = p % PAGE;
             uint32_t packed = 0;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) packed |= (uint32_t)kv8::quant_i8(o[i], e) << (8 * i);
-            *reinterpret_cast<uint32_t*>(pg + (size_t)t * NKV * D + head * D + d0) = packed;
-            if (lane == 0) pg[kv8::EXP_OFF + t * NKV + head] = (uint8_t)(int8_t)e;
+            for (int i = 0; i < 4; ++i) packed |= (uint32_t)kv8m::quant_i8(o[i], e) << (8 * i);
+            *reinterpret_cast<uint32_t*>(pg + (size_t)t * KV * D + head * D + d0) = packed;
+            if (lane == 0) pg[Pg::EXP_OFF + t * KV + head] = (uint8_t)(int8_t)e;
         }
     }
     __syncthreads();
     // ---- the relative-bias table by key: entry j holds the bias at distance (p - j) mod 1024, the sum over j' in order of
-    // r_hat[h][j'] rel_proj[j'][distance] by fused multiply-adds; two entries a thread, all 12 heads
-    __nv_bfloat16* bt = a.bias + (size_t)r * NQ * REL;
+    // r_hat[h][j'] rel_proj[j'][distance] by fused multiply-adds; BU entries a thread, the part's 12 heads
+    __nv_bfloat16* bt = a.bias + ((size_t)r * NQ + (size_t)part * PRO_Q) * REL;
 #pragma unroll
-    for (int u = 0; u < 2; ++u) {
-        const int j = tid + u * PRO_THREADS;
+    for (int u = 0; u < BU; ++u) {
+        const int j = tid + u * THREADS;
+        if (j < REL) {
 #pragma unroll
-        for (int h = 0; h < NQ; ++h) {
-            float acc = 0.f;
+            for (int h = 0; h < PRO_Q; ++h) {
+                float acc = 0.f;
 #pragma unroll
-            for (int jj = 0; jj < DR; ++jj) acc = __fmaf_rn(rhat[h][jj], rp[u][jj], acc);
-            bt[h * REL + j] = tobf(acc);
+                for (int jj = 0; jj < DR; ++jj) acc = __fmaf_rn(rhat[h][jj], rp[u][jj], acc);
+                bt[h * REL + j] = tobf(acc);
+            }
         }
     }
 }
@@ -505,16 +549,19 @@ constexpr int TILE_BYTES = TILE * ROW_BYTES;  // 16 KiB
 constexpr int Q_WARP_BYTES = 16 * ROW_BYTES;  // one warp's 16 query rows, 4 KiB
 constexpr int ROW8 = D;                       // one key's 128 int8 of one kv head
 constexpr int TILE8 = TILE * ROW8;            // 8 KiB
-constexpr int EXP_TILE = TILE * NKV;          // 128 bytes: a tile's exponents, both kv heads
-constexpr int STAGE8 = 2 * TILE8 + 2 * EXP_TILE;
 // shared 16-byte chunk c of row k at chunk c ^ (k & 7): the 8 rows one ldmatrix reads fall in 8 different bank groups
 __device__ __forceinline__ uint32_t swz(int key, int chunk) { return (uint32_t)(key * ROW_BYTES + ((chunk ^ (key & 7)) << 4)); }
 
-template <bool GLB, int RB>
+template <int KV, int GR, bool GLB, int RB>
 struct Geo {
-    static constexpr int NW = RB * GRP / 16;
+    static_assert((RB * GR) % 16 == 0, "a row block is whole m16 tiles of (row, query head) pairs");
+    static constexpr int NW = RB * GR / 16;
     static constexpr int THREADS = NW * 32;
     static constexpr int CK = GLB ? CK_GLOBAL : CK_LOCAL;
+    static constexpr int EXP_TILE = TILE * KV;  // a tile's exponent bytes of K (or of V): one a (key, kv head)
+    static constexpr int EXP_CH = EXP_TILE / 16;  // as 16-byte copies
+    static constexpr int STAGE8 = 2 * TILE8 + 2 * EXP_TILE;
+    static_assert(!GLB || THREADS >= 2 * EXP_CH, "the exponent copies of a tile are one a thread");
     static constexpr int Q_OFF = 0;
     static constexpr int ST_OFF = NW * Q_WARP_BYTES;
     // local: 2 stages of (K tile, V tile) bf16; global: 2 int8 stages then one bf16 K tile and V tile
@@ -525,12 +572,13 @@ struct Geo {
 
 // grid (row block bound, kv head, chunk bound or 1). See the header for the arithmetic. FOLD: the CTA folds all its chunks and applies
 // the epilogue; else it serves one chunk and writes its partials.
-template <bool GLB, int RB, bool FOLD>
-__global__ void __launch_bounds__(Geo<GLB, RB>::THREADS) attn_kernel(Args a) {
+template <int KV, int GR, bool GLB, int RB, bool FOLD>
+__global__ void __launch_bounds__(Geo<KV, GR, GLB, RB>::THREADS) attn_kernel(Args a) {
     gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
     gbp_pdl::pdl_trigger();
-    using G = Geo<GLB, RB>;
-    constexpr int CK = G::CK, THREADS = G::THREADS;
+    using G = Geo<KV, GR, GLB, RB>;
+    constexpr int NKV = KV, GRP = GR, NQ = KV * GR, KVROW = 2 * KV * D;
+    constexpr int CK = G::CK, THREADS = G::THREADS, EXP_TILE = G::EXP_TILE, EXP_CH = G::EXP_CH, STAGE8 = G::STAGE8;
     extern __shared__ __align__(128) uint8_t smem[];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, t4 = lane & 3;
     if ((int)blockIdx.x >= a.plan[0]) return;  // CTA-uniform: fewer row blocks than the launch was made for
@@ -588,7 +636,7 @@ __global__ void __launch_bounds__(Geo<GLB, RB>::THREADS) attn_kernel(Args a) {
     auto load_tile = [&](int tt, int stage) {
         const int ts = tt * TILE;
         if constexpr (GLB) {
-            const size_t pg = (size_t)tab[ts / PAGE] * kv8::PAGE_BYTES;  // a tile never straddles a page
+            const size_t pg = (size_t)tab[ts / PAGE] * kv8m::Page<NKV>::PAGE_BYTES;  // a tile never straddles a page
             const int kt0 = ts % PAGE;
             const uint32_t sb = smem_u32(smem + G::ST_OFF + stage * STAGE8);
             for (int c = tid; c < TILE * 8; c += THREADS) {
@@ -599,8 +647,8 @@ __global__ void __launch_bounds__(Geo<GLB, RB>::THREADS) attn_kernel(Args a) {
                 cp_async16(sb + key * ROW8 + ch * 16, a.kc + src, ok);
                 cp_async16(sb + TILE8 + key * ROW8 + ch * 16, a.vc + src, ok);
             }
-            if (tid < 8) cp_async16(sb + 2 * TILE8 + tid * 16, a.kc + pg + kv8::EXP_OFF + kt0 * NKV + tid * 16, true);
-            else if (tid < 16) cp_async16(sb + 2 * TILE8 + EXP_TILE + (tid - 8) * 16, a.vc + pg + kv8::EXP_OFF + kt0 * NKV + (tid - 8) * 16, true);
+            if (tid < EXP_CH) cp_async16(sb + 2 * TILE8 + tid * 16, a.kc + pg + kv8m::Page<NKV>::EXP_OFF + kt0 * NKV + tid * 16, true);
+            else if (tid < 2 * EXP_CH) cp_async16(sb + 2 * TILE8 + EXP_TILE + (tid - EXP_CH) * 16, a.vc + pg + kv8m::Page<NKV>::EXP_OFF + kt0 * NKV + (tid - EXP_CH) * 16, true);
         } else {
             const uint32_t kb = smem_u32(smem + G::ST_OFF + stage * 2 * TILE_BYTES), vb = kb + TILE_BYTES;
             for (int c = tid; c < TILE * 16; c += THREADS) {
@@ -612,7 +660,7 @@ __global__ void __launch_bounds__(Geo<GLB, RB>::THREADS) attn_kernel(Args a) {
                 else if (k >= p0) src = a.kv_hat + (size_t)(s0row + (k - p0)) * KVROW;
                 else src = a.ring + ((size_t)s * a.ring_rows + (k % a.ring_rows)) * KVROW;
                 cp_async16(kb + swz(key, ch), src + g * D + ch * 8, ok);
-                cp_async16(vb + swz(key, ch), src + 2 * D + g * D + ch * 8, ok);
+                cp_async16(vb + swz(key, ch), src + NKV * D + g * D + ch * 8, ok);
             }
         }
     };
@@ -714,8 +762,8 @@ __global__ void __launch_bounds__(Geo<GLB, RB>::THREADS) attn_kernel(Args a) {
                 if (ok) {
                     const uint4 rk = *reinterpret_cast<const uint4*>(sb + key * ROW8 + ch * 16);
                     const uint4 rv = *reinterpret_cast<const uint4*>(sb + TILE8 + key * ROW8 + ch * 16);
-                    const float ek = kv8::pow2((int)(int8_t)sb[2 * TILE8 + key * NKV + g]);
-                    const float ev = kv8::pow2((int)(int8_t)sb[2 * TILE8 + EXP_TILE + key * NKV + g]);
+                    const float ek = kv8m::pow2((int)(int8_t)sb[2 * TILE8 + key * NKV + g]);
+                    const float ev = kv8m::pow2((int)(int8_t)sb[2 * TILE8 + EXP_TILE + key * NKV + g]);
                     uint2 x;
                     x = dq4(rk.x, ek); k0.x = x.x; k0.y = x.y;
                     x = dq4(rk.y, ek); k0.z = x.x; k0.w = x.y;
@@ -856,10 +904,11 @@ __global__ void __launch_bounds__(Geo<GLB, RB>::THREADS) attn_kernel(Args a) {
 // running max is the prefix max of the chunks' m, so the coefficients of every chunk (sa, sb, or take / skip for the empty cases) are
 // computed in parallel, 256 chunks a pass, and each thread then runs the sequential (l, o) recurrence of its dimension with them: the
 // same operations on the same values as fold(), in the same order.
-template <bool GLB>
+template <int KV, int GR, bool GLB>
 __global__ void __launch_bounds__(D) merge_kernel(Args a) {
     gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
     gbp_pdl::pdl_trigger();
+    constexpr int NQ = KV * GR;
     constexpr int CK = GLB ? CK_GLOBAL : CK_LOCAL, BLK = 2 * D, NW = D / 32, G = 16;
     __shared__ float4 s_co[BLK];  // (sa, sb, l, mode): mode 0: L sa + l sb, 1: take (the running state is empty), 2: skip (empty chunk)
     __shared__ float s_wmax[NW];
@@ -953,10 +1002,13 @@ __global__ void __launch_bounds__(D) merge_kernel(Args a) {
 
 // ------------------------------------------------------------------------------------------------------------------------- commits
 
-// One CTA a row, 64 threads of 16 bytes: the row's k/v into its ring row, unless a later row of its segment owns the same ring row.
-__global__ void __launch_bounds__(64) ring_write_kernel(Args a) {
+// One CTA a row, KVROW / 8 threads of 16 bytes (Small 64, Mini 256): the row's k/v into its ring row, unless a later row of its segment
+// owns the same ring row.
+template <int KV>
+__global__ void __launch_bounds__(2 * KV * D / 8) ring_write_kernel(Args a) {
     gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
     gbp_pdl::pdl_trigger();
+    constexpr int KVROW = 2 * KV * D;
     const int r = blockIdx.x;
     const int s0 = seg0_of(a, r);
     if (r + a.ring_rows < s0 + seglen_at(a, s0)) return;  // CTA-uniform
@@ -972,45 +1024,84 @@ struct KvLayer {
     __nv_bfloat16* conv;
 };
 
-// One CTA a segment (at its first row)[, blockIdx.y a layer of `tab`: that entry's rec and conv instead of the arguments'], one thread a
-// channel: the conv state becomes the 3 raw inputs before position p0 + n (n = rows kept): the last of the kept rows' records and, for a
-// short segment, the older state.
-__global__ void __launch_bounds__(KVROW) conv_commit_kernel(Args a, const KvLayer* __restrict__ tab) {
+// Threads a conv commit CTA: one a channel (Small 512), at most 1,024: the Mini's 2,048 channels take two each.
+template <int KV>
+struct Cc {
+    static constexpr int KVROW = 2 * KV * D;
+    static constexpr int THREADS = KVROW < 1024 ? KVROW : 1024;
+};
+
+// One CTA a segment (at its first row)[, blockIdx.y a layer of `tab`: that entry's rec and conv instead of the arguments'], threads
+// striding the channels: the conv state becomes the 3 raw inputs before position p0 + n (n = rows kept): the last of the kept rows'
+// records and, for a short segment, the older state. A channel is read and written by one thread only.
+template <int KV>
+__global__ void __launch_bounds__(Cc<KV>::THREADS) conv_commit_kernel(Args a, const KvLayer* __restrict__ tab) {
     gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
     gbp_pdl::pdl_trigger();
+    constexpr int KVROW = Cc<KV>::KVROW, THREADS = Cc<KV>::THREADS;
     const int r = blockIdx.x;
     if (seg0_of(a, r) != r) return;  // CTA-uniform
     const int len = seglen_at(a, r);
     const int n = a.keep ? min(max(a.keep[r], 0), len) : len;
-    const int s = a.slot[r], ch = threadIdx.x;
+    const int s = a.slot[r];
     const __nv_bfloat16* rec = tab ? tab[blockIdx.y].rec : a.rec;
     __nv_bfloat16* conv = tab ? tab[blockIdx.y].conv : a.conv;
-    __nv_bfloat16* st = conv + (size_t)s * a.conv_ld + ch;
-    __nv_bfloat16 v[3];
+    for (int ch = threadIdx.x; ch < KVROW; ch += THREADS) {
+        __nv_bfloat16* st = conv + (size_t)s * a.conv_ld + ch;
+        __nv_bfloat16 v[3];
 #pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        const int j = n - 3 + i;  // the kept sequence's index: < 0 is the old state's tap 3 + j
-        v[i] = j >= 0 ? rec[(size_t)(r + j) * KVROW + ch] : st[(3 + j) * KVROW];
+        for (int i = 0; i < 3; ++i) {
+            const int j = n - 3 + i;  // the kept sequence's index: < 0 is the old state's tap 3 + j
+            v[i] = j >= 0 ? rec[(size_t)(r + j) * KVROW + ch] : st[(3 + j) * KVROW];
+        }
+#pragma unroll
+        for (int i = 0; i < 3; ++i) st[i * KVROW] = v[i];
     }
-#pragma unroll
-    for (int i = 0; i < 3; ++i) st[i * KVROW] = v[i];
 }
 
-template <bool GLB, int RB, bool FOLD>
+template <int KV, int GR, bool GLB, int RB, bool FOLD>
 int launch_attn(const Args& a, int block_bound, cudaStream_t st) {
-    using G = Geo<GLB, RB>;
+    using G = Geo<KV, GR, GLB, RB>;
     static const int configured =
-        (int)cudaFuncSetAttribute(attn_kernel<GLB, RB, FOLD>, cudaFuncAttributeMaxDynamicSharedMemorySize, G::SMEM);
+        (int)cudaFuncSetAttribute(attn_kernel<KV, GR, GLB, RB, FOLD>, cudaFuncAttributeMaxDynamicSharedMemorySize, G::SMEM);
     if (configured != 0) return configured;
-    dim3 grid(block_bound, NKV, FOLD ? 1 : a.chunk_bound);
-    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), attn_kernel<GLB, RB, FOLD>, grid, dim3(G::THREADS), (size_t)G::SMEM, st, a);
+    dim3 grid(block_bound, KV, FOLD ? 1 : a.chunk_bound);
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), attn_kernel<KV, GR, GLB, RB, FOLD>, grid, dim3(G::THREADS), (size_t)G::SMEM, st, a);
     return GB_CHECK_LAUNCH();
 }
 
-template <bool GLB, int RB>
+template <int KV, int GR, bool GLB, int RB>
 int launch_attn_mode(const Args& a, int block_bound, cudaStream_t st) {
-    return a.fold ? launch_attn<GLB, RB, true>(a, block_bound, st) : launch_attn<GLB, RB, false>(a, block_bound, st);
+    return a.fold ? launch_attn<KV, GR, GLB, RB, true>(a, block_bound, st) : launch_attn<KV, GR, GLB, RB, false>(a, block_bound, st);
 }
+
+// The row block sizes a shape supports: whole m16 tiles of (row, query head) pairs within the 99 KiB of shared memory.
+template <int KV, int GR, int RB0, int RB1>
+int launch_attn_rb(const Args& a, int rb, int block_bound, cudaStream_t st) {
+    if (rb == RB0) return a.global ? launch_attn_mode<KV, GR, true, RB0>(a, block_bound, st) : launch_attn_mode<KV, GR, false, RB0>(a, block_bound, st);
+    if (rb == RB1) return a.global ? launch_attn_mode<KV, GR, true, RB1>(a, block_bound, st) : launch_attn_mode<KV, GR, false, RB1>(a, block_bound, st);
+    return (int)cudaErrorInvalidValue;
+}
+
+template <int KV, int GR>
+int launch_merge(const Args& a, cudaStream_t st) {
+    dim3 grid(a.rows, KV * GR);
+    if (a.global) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), merge_kernel<KV, GR, true>, grid, dim3(D), 0, st, a);
+    else gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), merge_kernel<KV, GR, false>, grid, dim3(D), 0, st, a);
+    return GB_CHECK_LAUNCH();
+}
+
+template <int KV, int GR>
+int launch_prologue(const Args& a, cudaStream_t st) {
+    using P = Pro<KV, GR>;
+    const dim3 grid(a.rows, P::PARTS), block(P::THREADS);
+    if (a.global) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), prologue_kernel<KV, GR, true>, grid, block, 0, st, a);
+    else gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), prologue_kernel<KV, GR, false>, grid, block, 0, st, a);
+    return GB_CHECK_LAUNCH();
+}
+
+// The two shapes: the Small's rank (2 kv heads, GQA 6) and the Mini (8 kv heads, GQA 3).
+bool shape_is(const Args& a, int kv, int gr) { return a.nkv == kv && a.grp == gr; }
 
 }  // namespace
 
@@ -1023,37 +1114,39 @@ GB_EXPORT int gb_i2_plan(const int* slot, const int* pos, int rows, int rb, int*
 
 GB_EXPORT int gb_i2_prologue(const Args* a, void* stream) {
     if (a->rows <= 0) return 0;
-    if (a->global) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), prologue_kernel<true>, dim3(a->rows), dim3(PRO_THREADS), 0, gb_stream(stream), *a);
-    else gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), prologue_kernel<false>, dim3(a->rows), dim3(PRO_THREADS), 0, gb_stream(stream), *a);
-    return GB_CHECK_LAUNCH();
+    if (a->global && !(a->log_floor > 0.0)) return (int)cudaErrorInvalidValue;
+    if (shape_is(*a, 2, 6)) return launch_prologue<2, 6>(*a, gb_stream(stream));
+    if (shape_is(*a, 8, 3)) return launch_prologue<8, 3>(*a, gb_stream(stream));
+    return (int)cudaErrorInvalidValue;
 }
 
-// `rb` is the plan's row block size (8 or 16); `block_bound` an upper bound of the plan's row blocks.
+// `rb` is the plan's row block size (Small 8 or 16, Mini 16 or 32); `block_bound` an upper bound of the plan's row blocks.
 GB_EXPORT int gb_i2_attn(const Args* a, int rb, int block_bound, void* stream) {
     if (a->rows <= 0 || block_bound <= 0) return 0;
     if (!a->fold && a->chunk_bound <= 0) return (int)cudaErrorInvalidValue;
     const cudaStream_t st = gb_stream(stream);
     int rc;
-    if (rb == 8) rc = a->global ? launch_attn_mode<true, 8>(*a, block_bound, st) : launch_attn_mode<false, 8>(*a, block_bound, st);
-    else if (rb == 16) rc = a->global ? launch_attn_mode<true, 16>(*a, block_bound, st) : launch_attn_mode<false, 16>(*a, block_bound, st);
+    if (shape_is(*a, 2, 6)) rc = launch_attn_rb<2, 6, 8, 16>(*a, rb, block_bound, st);
+    else if (shape_is(*a, 8, 3)) rc = launch_attn_rb<8, 3, 16, 32>(*a, rb, block_bound, st);
     else return (int)cudaErrorInvalidValue;
     if (rc != 0 || a->fold) return rc;
-    dim3 grid(a->rows, NQ);
-    if (a->global) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), merge_kernel<true>, grid, dim3(D), 0, st, *a);
-    else gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), merge_kernel<false>, grid, dim3(D), 0, st, *a);
-    return GB_CHECK_LAUNCH();
+    return shape_is(*a, 2, 6) ? launch_merge<2, 6>(*a, st) : launch_merge<8, 3>(*a, st);
 }
 
 GB_EXPORT int gb_i2_ring_write(const Args* a, void* stream) {
     if (a->rows <= 0) return 0;
-    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), ring_write_kernel, dim3(a->rows), dim3(64), 0, gb_stream(stream), *a);
+    if (shape_is(*a, 2, 6)) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), ring_write_kernel<2>, dim3(a->rows), dim3(2 * 2 * D / 8), 0, gb_stream(stream), *a);
+    else if (shape_is(*a, 8, 3)) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), ring_write_kernel<8>, dim3(a->rows), dim3(2 * 8 * D / 8), 0, gb_stream(stream), *a);
+    else return (int)cudaErrorInvalidValue;
     return GB_CHECK_LAUNCH();
 }
 
 GB_EXPORT int gb_i2_conv_commit(const Args* a, void* stream) {
     if (a->rows <= 0) return 0;
-    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), conv_commit_kernel, dim3(a->rows), dim3(KVROW), 0, gb_stream(stream), *a,
-                        static_cast<const KvLayer*>(nullptr));
+    const KvLayer* none = nullptr;
+    if (shape_is(*a, 2, 6)) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), conv_commit_kernel<2>, dim3(a->rows), dim3(Cc<2>::THREADS), 0, gb_stream(stream), *a, none);
+    else if (shape_is(*a, 8, 3)) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), conv_commit_kernel<8>, dim3(a->rows), dim3(Cc<8>::THREADS), 0, gb_stream(stream), *a, none);
+    else return (int)cudaErrorInvalidValue;
     return GB_CHECK_LAUNCH();
 }
 
@@ -1061,7 +1154,9 @@ GB_EXPORT int gb_i2_conv_commit(const Args* a, void* stream) {
 // conv are not used). Each layer's result is what its own gb_i2_conv_commit launch gives (the same kernel).
 GB_EXPORT int gb_i2_conv_commit_layers(const Args* a, const void* tab, int layers, void* stream) {
     if (a->rows <= 0 || layers <= 0 || !tab) return a->rows <= 0 || layers == 0 ? 0 : (int)cudaErrorInvalidValue;
-    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), conv_commit_kernel, dim3(a->rows, (unsigned)layers), dim3(KVROW), 0, gb_stream(stream),
-                        *a, static_cast<const KvLayer*>(tab));
+    const KvLayer* t = static_cast<const KvLayer*>(tab);
+    if (shape_is(*a, 2, 6)) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), conv_commit_kernel<2>, dim3(a->rows, (unsigned)layers), dim3(Cc<2>::THREADS), 0, gb_stream(stream), *a, t);
+    else if (shape_is(*a, 8, 3)) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), conv_commit_kernel<8>, dim3(a->rows, (unsigned)layers), dim3(Cc<8>::THREADS), 0, gb_stream(stream), *a, t);
+    else return (int)cudaErrorInvalidValue;
     return GB_CHECK_LAUNCH();
 }

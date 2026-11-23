@@ -33,6 +33,7 @@ fn bfv(g: &mut Rng, n: usize, lo: f32, hi: f32) -> Vec<u16> {
 fn weights(kind: LayerKind) -> RefWeights {
     let mut g = Rng(seeds(kind).0);
     RefWeights {
+        shape: Shape::SMALL,
         kind,
         q_scale: bfv(&mut g, Q_ROW, 0.5, 1.5),
         r_scale: bfv(&mut g, N_Q_HEADS * D_REL, 0.5, 1.5),

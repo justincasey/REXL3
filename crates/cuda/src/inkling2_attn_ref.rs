@@ -1,8 +1,10 @@
-//! CPU reference of [`crate::inkling2_attn`] (one tensor-parallel rank of an Inkling 2 Small attention layer).
+//! CPU reference of [`crate::inkling2_attn`] (one attention layer of the Small's tensor-parallel rank, or of the Mini: the [`Shape`] of
+//! [`RefWeights`] says which).
 //!
 //! * The prologue in fp32 with the kernel's exact operation order ([`prologue_row`], [`bias_table`]): the short convolution (fused
 //!   multiply-adds in tap order), the l2 clips and the value norm over a warp's butterfly sum, the log scaling, the relative-bias table
-//!   and the int8 page bytes. The device's prologue equals it bit for bit (`tests/inkling2_attn.rs`).
+//!   and the int8 page bytes. The device's prologue equals it bit for bit (`tests/inkling2_attn.rs`). The order of every sum is a
+//!   function of the element alone, so it is the same at 12 / 2 and at 24 / 8 heads.
 //! * The attention in f64 ([`attend_f64`]): the exact softmax over the visible keys with the stored bf16 bias, the value sum, the
 //!   sink and the gate, unrounded: the limit the kernel's fixed-split online softmax (bf16 P, fp32 sums) approximates, as the lab's
 //!   oracle does (the numerics notes U5). The kernel is checked against it by tolerance.
@@ -10,7 +12,7 @@
 //!
 //! `int8 = false` keeps global layers' K/V as bf16 (the oracle's cache) instead of the int8 pages, for comparing with the oracle.
 
-use crate::inkling2_attn::{LayerKind, D_REL, HEAD_DIM, KV_ROW, N_KV_HEADS, N_Q_HEADS, Q_ROW, REL_EXTENT, WINDOW};
+use crate::inkling2_attn::{LayerKind, Shape, D_REL, HEAD_DIM, N_KV_HEADS, N_Q_HEADS, REL_EXTENT, WINDOW};
 use crate::nemotron_attn::kv8;
 use crate::num::{bf16_to_f32, f32_to_bf16};
 
@@ -19,9 +21,9 @@ pub const REL_CLIP: f32 = 8.0;
 pub const EPS: f32 = 1e-6;
 pub const CONV5: f32 = 0.447_213_6; // fp32(5^-1/2)
 pub const CONV9: f32 = 1.0 / 3.0; // fp32(9^-1/2)
+/// The Small's log-scaling floor and `alpha` (the Mini's are in [`Shape::MINI`]; the config's `log_scaling_n_floor` 8,192).
 pub const LOG_FLOOR: f64 = 128_000.0;
 pub const LOG_ALPHA: f64 = 0.1;
-const GRP: usize = N_Q_HEADS / N_KV_HEADS;
 
 fn bf(b: u16) -> f32 {
     bf16_to_f32(b)
@@ -31,9 +33,11 @@ fn rbf(x: f32) -> f32 {
     bf16_to_f32(f32_to_bf16(x))
 }
 
-/// One layer's weights (bf16 bits), the rank's slices, laid out as on the device ([`crate::inkling2_attn::LayerWeights`]).
+/// One layer's weights (bf16 bits), laid out as on the device ([`crate::inkling2_attn::LayerWeights`]): `q_scale` `[nq][128]`,
+/// `r_scale` `[nq][16]`, `rel_proj` `[16][1024]`, the conv weights local `[kv_dim][4]`, global `[4][kv_dim]`.
 #[derive(Clone, Debug)]
 pub struct RefWeights {
+    pub shape: Shape,
     pub kind: LayerKind,
     pub q_scale: Vec<u16>,
     pub r_scale: Vec<u16>,
@@ -42,8 +46,8 @@ pub struct RefWeights {
     pub v_conv: Vec<u16>,
 }
 
-/// One row's projection outputs (bf16 bits): q `[1536]`, r `[192]`, gate `[1536]`, sink `[12]`, k and v raw `[256]`, and on global
-/// layers the dynamic taps `[8]` of K and of V.
+/// One row's projection outputs (bf16 bits): q `[nq x 128]`, r `[nq x 16]`, gate `[nq x 128]`, sink `[nq]`, k and v raw `[nkv x 128]`,
+/// and on global layers the dynamic taps `[nkv x 4]` of K and of V.
 #[derive(Clone, Debug, Default)]
 pub struct RowIn {
     pub q: Vec<u16>,
@@ -59,16 +63,16 @@ pub struct RowIn {
 /// The prologue's results for one row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowOut {
-    /// q after the clip (and the log scaling on global layers), `[12][128]`.
+    /// q after the clip (and the log scaling on global layers), `[nq][128]`.
     pub q_hat: Vec<u16>,
-    /// r likewise, `[12][16]`, as fp32 values of bf16.
+    /// r likewise, `[nq][16]`, as fp32 values of bf16.
     pub r_hat: Vec<f32>,
-    /// k and v after the conv, clip and norm: `[K h0, K h1, V h0, V h1]` x 128.
+    /// k and v after the conv, clip and norm: `[K heads, V heads]` x 128.
     pub kv_hat: Vec<u16>,
-    /// The raw conv inputs: `[K 256 | V 256]`.
+    /// The raw conv inputs: `[K | V]`.
     pub rec: Vec<u16>,
-    /// Global layers: the int8 bytes `[K h0, K h1]` and `[V h0, V h1]` (128 each) and the exponents `[K h0, K h1, V h0, V h1]`.
-    pub page: Option<(Vec<u8>, Vec<u8>, [i8; 4])>,
+    /// Global layers: the int8 bytes `[K heads]` and `[V heads]` (128 each) and the exponents `[K heads, V heads]` (`2 nkv`).
+    pub page: Option<(Vec<u8>, Vec<u8>, Vec<i8>)>,
 }
 
 /// The sum over 32 lanes in the kernel's butterfly order (each lane's partial, then xor 16, 8, 4, 2, 1).
@@ -100,18 +104,25 @@ fn clip_factor(ss: f32, c: f32) -> f32 {
     (c / (ss.sqrt() + EPS)).min(1.0)
 }
 
-/// The log scaling of global layers, an fp32 value: `1 + 0.1 ln(max((p + 1) / 128000, 1))` evaluated in f64.
+/// The log scaling of the Small's global layers, an fp32 value: `1 + 0.1 ln(max((p + 1) / 128000, 1))` evaluated in f64.
 pub fn tau(pos: usize) -> f32 {
-    (1.0 + LOG_ALPHA * ((pos as f64 + 1.0) / LOG_FLOOR).max(1.0).ln()) as f32
+    tau_for(&Shape::SMALL, pos)
 }
 
-/// The prologue of one row at position `pos`. `hist[i]` is the raw conv input row (`[K 256 | V 256]`) at position `pos - 3 + i`
-/// (zeros before the sequence).
+/// The log scaling at `shape`'s floor and alpha (the port spec 3.7): `1 + alpha ln(max((p + 1) / n_floor, 1))` in f64, rounded to fp32.
+pub fn tau_for(shape: &Shape, pos: usize) -> f32 {
+    (1.0 + shape.log_alpha * ((pos as f64 + 1.0) / shape.log_floor).max(1.0).ln()) as f32
+}
+
+/// The prologue of one row at position `pos`. `hist[i]` is the raw conv input row (`[K | V]`) at position `pos - 3 + i` (zeros before
+/// the sequence).
 pub fn prologue_row(w: &RefWeights, row: &RowIn, hist: [&[u16]; 3], pos: usize) -> RowOut {
+    let sh = w.shape;
+    let (nq, nkv, kd) = (sh.nq, sh.nkv, sh.kv_dim());
     let glb = w.kind == LayerKind::Global;
-    let t = if glb { tau(pos) } else { 1.0 };
-    let mut q_hat = vec![0u16; Q_ROW];
-    for h in 0..N_Q_HEADS {
+    let t = if glb { tau_for(&sh, pos) } else { 1.0 };
+    let mut q_hat = vec![0u16; sh.q_row()];
+    for h in 0..nq {
         let x: Vec<f32> = (0..HEAD_DIM).map(|d| bf(row.q[h * HEAD_DIM + d]) * bf(w.q_scale[h * HEAD_DIM + d])).collect();
         let f = clip_factor(sumsq128(&x), QK_CLIP);
         for d in 0..HEAD_DIM {
@@ -122,8 +133,8 @@ pub fn prologue_row(w: &RefWeights, row: &RowIn, hist: [&[u16]; 3], pos: usize) 
             q_hat[h * HEAD_DIM + d] = f32_to_bf16(v);
         }
     }
-    let mut r_hat = vec![0f32; N_Q_HEADS * D_REL];
-    for h in 0..N_Q_HEADS {
+    let mut r_hat = vec![0f32; nq * D_REL];
+    for h in 0..nq {
         let x: Vec<f32> = (0..D_REL).map(|j| bf(row.r[h * D_REL + j]) * bf(w.r_scale[h * D_REL + j])).collect();
         let mut ss = 0f32;
         for &v in &x {
@@ -138,16 +149,16 @@ pub fn prologue_row(w: &RefWeights, row: &RowIn, hist: [&[u16]; 3], pos: usize) 
             r_hat[h * D_REL + j] = v;
         }
     }
-    let mut rec = vec![0u16; KV_ROW];
-    rec[..256].copy_from_slice(&row.k);
-    rec[256..].copy_from_slice(&row.v);
-    let mut kv_hat = vec![0u16; KV_ROW];
-    let mut bytes = [vec![0u8; 256], vec![0u8; 256]];
-    let mut exps = [0i8; 4];
+    let mut rec = vec![0u16; sh.kv_row()];
+    rec[..kd].copy_from_slice(&row.k);
+    rec[kd..].copy_from_slice(&row.v);
+    let mut kv_hat = vec![0u16; sh.kv_row()];
+    let mut bytes = [vec![0u8; kd], vec![0u8; kd]];
+    let mut exps = vec![0i8; 2 * nkv];
     for (w4, exp) in exps.iter_mut().enumerate() {
-        let is_v = w4 >= 2;
-        let head = w4 & 1;
-        let base = if is_v { 256 } else { 0 };
+        let is_v = w4 >= nkv;
+        let head = w4 % nkv;
+        let base = if is_v { kd } else { 0 };
         let wt = if is_v { &w.v_conv } else { &w.k_conv };
         let hx = |back: usize, ch: usize| -> f32 {
             // the raw input `back` positions before this row
@@ -166,7 +177,7 @@ pub fn prologue_row(w: &RefWeights, row: &RowIn, hist: [&[u16]; 3], pos: usize) 
                 if glb {
                     let dy = if is_v { &row.dyn_v } else { &row.dyn_k };
                     for l in 0..4 {
-                        let tap = bf(wt[l * 256 + c]) + bf(dy[head * 4 + l]);
+                        let tap = bf(wt[l * kd + c]) + bf(dy[head * 4 + l]);
                         acc = tap.mul_add(hx(l, ch), acc);
                     }
                     rbf((acc + xt) * CONV9)
@@ -194,11 +205,12 @@ pub fn prologue_row(w: &RefWeights, row: &RowIn, hist: [&[u16]; 3], pos: usize) 
     RowOut { q_hat, r_hat, kv_hat, rec, page: glb.then_some((kb, vb, exps)) }
 }
 
-/// The row's relative-bias table by distance, `[12][1024]` bf16: entry `d` is `bf16(sum over j in order of r_hat[h][j] rel_proj[j][d])`
-/// by fused multiply-adds.
+/// The row's relative-bias table by distance, `[nq][1024]` bf16 (`nq` = `r_hat.len() / 16`): entry `d` is
+/// `bf16(sum over j in order of r_hat[h][j] rel_proj[j][d])` by fused multiply-adds.
 pub fn bias_table(r_hat: &[f32], rel_proj: &[u16]) -> Vec<u16> {
-    let mut t = vec![0u16; N_Q_HEADS * REL_EXTENT];
-    for h in 0..N_Q_HEADS {
+    let nq = r_hat.len() / D_REL;
+    let mut t = vec![0u16; nq * REL_EXTENT];
+    for h in 0..nq {
         for d in 0..REL_EXTENT {
             let mut acc = 0f32;
             for j in 0..D_REL {
@@ -213,8 +225,9 @@ pub fn bias_table(r_hat: &[f32], rel_proj: &[u16]) -> Vec<u16> {
 /// The table as the device stores it for a row at position `pos`, by key: entry `j` is the entry of distance `(pos - j) mod 1024`
 /// (the bias of the one key in `[pos - 1023, pos]` congruent to `j`).
 pub fn bias_table_by_key(by_distance: &[u16], pos: usize) -> Vec<u16> {
-    let mut t = vec![0u16; N_Q_HEADS * REL_EXTENT];
-    for h in 0..N_Q_HEADS {
+    let nq = by_distance.len() / REL_EXTENT;
+    let mut t = vec![0u16; nq * REL_EXTENT];
+    for h in 0..nq {
         for j in 0..REL_EXTENT {
             let d = (pos + REL_EXTENT - j % REL_EXTENT) % REL_EXTENT;
             t[h * REL_EXTENT + j] = by_distance[h * REL_EXTENT + d];
@@ -227,9 +240,10 @@ fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// The attention of one row at position `pos` in f64: query heads `[12][128]` (bf16 bits), its bias table, gate and sink, and the
-/// slot's keys and values by position (`key(s)` gives `(k [256], v [256])` as fp32 values, KV heads concatenated) for the visible
-/// positions `lo..=pos`. Returns `o . sigmoid(gate) . sigmoid(lse - sink)` `[12][128]`, unrounded.
+/// The attention of one row at position `pos` in f64: query heads `[nq][128]` (bf16 bits), its bias table, gate and sink, and the
+/// slot's keys and values by position (`key(s)` gives `(k [kv_dim], v [kv_dim])` as fp32 values, KV heads concatenated) for the visible
+/// positions `lo..=pos`. `nq` is `sink.len()`, the KV heads `key(pos).0.len() / 128`. Returns `o . sigmoid(gate) . sigmoid(lse - sink)`
+/// `[nq][128]`, unrounded.
 pub fn attend_f64<'k>(
     kind: LayerKind,
     q_hat: &[u16],
@@ -243,12 +257,15 @@ pub fn attend_f64<'k>(
         LayerKind::Local => pos.saturating_sub(WINDOW - 1),
         LayerKind::Global => 0,
     };
+    let nq = sink.len();
+    let nkv = key(pos).0.len() / HEAD_DIM;
+    let grp = nq / nkv;
     let scale = (HEAD_DIM as f64).powf(-0.5);
-    let mut out = vec![0f64; Q_ROW];
+    let mut out = vec![0f64; nq * HEAD_DIM];
     let n = pos + 1 - lo;
     let mut s = vec![0f64; n];
-    for h in 0..N_Q_HEADS {
-        let g = h / GRP;
+    for h in 0..nq {
+        let g = h / grp;
         let q: Vec<f64> = (0..HEAD_DIM).map(|d| bf(q_hat[h * HEAD_DIM + d]) as f64).collect();
         for (i, si) in s.iter_mut().enumerate() {
             let sp = lo + i;
@@ -281,6 +298,7 @@ pub fn attend_f64<'k>(
 /// One sequence of one layer through the reference: the raw conv inputs and the stored K/V by absolute position.
 #[derive(Clone, Debug)]
 pub struct RefSlot {
+    pub shape: Shape,
     pub kind: LayerKind,
     /// Global layers: store K/V as the int8 pages hold them (dequantised), else as bf16.
     pub int8: bool,
@@ -290,8 +308,13 @@ pub struct RefSlot {
 }
 
 impl RefSlot {
+    /// A Small slot.
     pub fn new(kind: LayerKind, int8: bool) -> Self {
-        RefSlot { kind, int8, raw: Vec::new(), k: Vec::new(), v: Vec::new() }
+        Self::for_shape(Shape::SMALL, kind, int8)
+    }
+
+    pub fn for_shape(shape: Shape, kind: LayerKind, int8: bool) -> Self {
+        RefSlot { shape, kind, int8, raw: Vec::new(), k: Vec::new(), v: Vec::new() }
     }
 
     /// Positions held.
@@ -315,7 +338,7 @@ impl RefSlot {
         std::array::from_fn(|i| {
             let b = pos as isize - 3 + i as isize;
             if b < 0 {
-                vec![0u16; KV_ROW]
+                vec![0u16; self.shape.kv_row()]
             } else {
                 self.raw[b as usize].clone()
             }
@@ -325,15 +348,17 @@ impl RefSlot {
     /// Runs the prologue of the row at position `pos` (which must be the next one: `pos == len()`) and stores its raw inputs and K/V.
     pub fn push(&mut self, w: &RefWeights, row: &RowIn, pos: usize) -> RowOut {
         assert_eq!(pos, self.raw.len(), "RefSlot rows go in position order");
+        assert_eq!(w.shape, self.shape, "RefSlot and weights of different shapes");
+        let (kd, nkv) = (self.shape.kv_dim(), self.shape.nkv);
         let h = self.hist(pos);
         let out = prologue_row(w, row, [&h[0], &h[1], &h[2]], pos);
         self.raw.push(out.rec.clone());
         let (k, v) = match (&out.page, self.int8) {
             (Some((kb, vb, e)), true) => (
-                (0..256).map(|c| kv8::value(kb[c], e[c / HEAD_DIM])).collect(),
-                (0..256).map(|c| kv8::value(vb[c], e[2 + c / HEAD_DIM])).collect(),
+                (0..kd).map(|c| kv8::value(kb[c], e[c / HEAD_DIM])).collect(),
+                (0..kd).map(|c| kv8::value(vb[c], e[nkv + c / HEAD_DIM])).collect(),
             ),
-            _ => (out.kv_hat[..256].iter().map(|&b| bf(b)).collect(), out.kv_hat[256..].iter().map(|&b| bf(b)).collect()),
+            _ => (out.kv_hat[..kd].iter().map(|&b| bf(b)).collect(), out.kv_hat[kd..].iter().map(|&b| bf(b)).collect()),
         };
         self.k.push(k);
         self.v.push(v);
@@ -361,6 +386,20 @@ mod tests {
     }
 
     #[test]
+    fn the_minis_log_scaling_uses_the_configs_floor() {
+        // the port spec 3.7 / A.14: exactly 1 up to position 8,191, 1.0693 at 16,383, 1.2773 at 131,071, 1.4852 at 1,048,575
+        let m = Shape::MINI;
+        assert_eq!(tau_for(&m, 8_190), 1.0);
+        assert_eq!(tau_for(&m, 8_191), 1.0);
+        assert!(tau_for(&m, 8_192) > 1.0);
+        for (p, want) in [(16_383usize, 1.0693f32), (131_071, 1.2773), (1_048_575, 1.4852)] {
+            let got = tau_for(&m, p);
+            assert!((got - want).abs() < 5e-5, "tau({p}) = {got}, spec {want}");
+        }
+        assert_eq!(tau_for(&Shape::SMALL, 127_999), tau(127_999));
+    }
+
+    #[test]
     fn warp_sum_is_the_butterfly() {
         let parts: [f32; 32] = std::array::from_fn(|i| (i as f32 + 1.0) * 0.1);
         let s = warp_sum(&parts);
@@ -369,17 +408,21 @@ mod tests {
 
     #[test]
     fn attention_of_one_key_is_its_value_times_the_gates() {
-        // position 0 sees only itself: softmax weight 1, lse = the score
-        let kind = LayerKind::Local;
-        let q = vec![f32_to_bf16(0.5); Q_ROW];
-        let bias = vec![f32_to_bf16(0.25); N_Q_HEADS * REL_EXTENT];
-        let gate = vec![0u16; Q_ROW];
-        let sink = vec![0u16; N_Q_HEADS];
-        let k = vec![1f32; 256];
-        let v: Vec<f32> = (0..256).map(|i| i as f32 * 0.01).collect();
-        let o = attend_f64(kind, &q, &bias, &gate, &sink, 0, |_| (&k[..], &v[..]));
-        let s = 64.0 / 128f64.sqrt() + 0.25;
-        let want = v[5] as f64 * 0.5 * sigmoid(s);
-        assert!((o[5] - want).abs() < 1e-12);
+        // position 0 sees only itself: softmax weight 1, lse = the score; at both shapes (the heads of a group share the key)
+        for sh in [Shape::SMALL, Shape::MINI] {
+            let kind = LayerKind::Local;
+            let q = vec![f32_to_bf16(0.5); sh.q_row()];
+            let bias = vec![f32_to_bf16(0.25); sh.nq * REL_EXTENT];
+            let gate = vec![0u16; sh.q_row()];
+            let sink = vec![0u16; sh.nq];
+            let k = vec![1f32; sh.kv_dim()];
+            let v: Vec<f32> = (0..sh.kv_dim()).map(|i| i as f32 * 0.01).collect();
+            let o = attend_f64(kind, &q, &bias, &gate, &sink, 0, |_| (&k[..], &v[..]));
+            let s = 64.0 / 128f64.sqrt() + 0.25;
+            // head 5 reads kv head 5 / grp
+            let want = v[(5 / sh.grp()) * HEAD_DIM + 5] as f64 * 0.5 * sigmoid(s);
+            assert!((o[5 * HEAD_DIM + 5] - want).abs() < 1e-12, "{sh:?}");
+        }
+        assert_eq!((N_Q_HEADS, N_KV_HEADS), (12, 2));
     }
 }
