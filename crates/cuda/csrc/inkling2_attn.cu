@@ -309,6 +309,10 @@ struct Pro {
     static constexpr int THREADS = WARPS * 32;           // Small 512, Mini 640
     static constexpr int BU = (REL + THREADS - 1) / THREADS;  // bias entries a thread: Small 2 (exactly), Mini up to 2
     static_assert(NQ % PRO_Q == 0 && KV % PARTS == 0 && THREADS <= 1024, "a prologue CTA is at most 1,024 threads");
+    // The Mini's relative-bias tables take most of the prologue's time (2 CTAs a row make 24 x 1,024 entries): its own kernel (`bias_kernel`,
+    // many CTAs) makes them, the entry's arithmetic unchanged. The Small's prologue keeps making them itself.
+    static constexpr bool SPLIT = KV == 8;
+    static constexpr int NB = SPLIT ? 0 : BU;
 };
 
 // The raw conv input at position `q` of row r's slot (channel ch of 2 KV D: K then V): an earlier row of the segment, the slot's conv
@@ -345,9 +349,9 @@ __global__ void __launch_bounds__(Pro<KV, GR>::THREADS) prologue_kernel(Args a) 
     }
 
     // ---- loads
-    float rp[BU][DR];  // rel_proj columns of this thread's bias entries
+    float rp[P::NB > 0 ? P::NB : 1][DR];  // rel_proj columns of this thread's bias entries
 #pragma unroll
-    for (int u = 0; u < BU; ++u) {
+    for (int u = 0; u < P::NB; ++u) {
         const int j = tid + u * THREADS;
         const int dl = (p - j) & (REL - 1);
         if (j < REL) {
@@ -359,7 +363,7 @@ __global__ void __launch_bounds__(Pro<KV, GR>::THREADS) prologue_kernel(Args a) 
     float x[4], sc[4];  // q head w (warps 0..11)
     float rx[DR], rs[DR];  // r head lane (warp 11, lanes 0..11)
     float hx[4][4], wt[4][4], dyn[4];  // k/v (warps 12..): raw inputs `back` positions before this row, taps, dynamic taps
-    const bool qw = w < PRO_Q, rw = w == PRO_Q - 1 && lane < PRO_Q, kvw = w >= PRO_Q;
+    const bool qw = w < PRO_Q, rw = !P::SPLIT && w == PRO_Q - 1 && lane < PRO_Q, kvw = w >= PRO_Q;
     const int qh = part * PRO_Q + w;  // the query head of a query warp
     if (qw) {
         const uint2 qv = *reinterpret_cast<const uint2*>(a.q + (size_t)r * a.ld_q + qh * D + d0);
@@ -492,7 +496,7 @@ __global__ void __launch_bounds__(Pro<KV, GR>::THREADS) prologue_kernel(Args a) 
     // r_hat[h][j'] rel_proj[j'][distance] by fused multiply-adds; BU entries a thread, the part's 12 heads
     __nv_bfloat16* bt = a.bias + ((size_t)r * NQ + (size_t)part * PRO_Q) * REL;
 #pragma unroll
-    for (int u = 0; u < BU; ++u) {
+    for (int u = 0; u < P::NB; ++u) {
         const int j = tid + u * THREADS;
         if (j < REL) {
 #pragma unroll
@@ -503,6 +507,60 @@ __global__ void __launch_bounds__(Pro<KV, GR>::THREADS) prologue_kernel(Args a) 
                 bt[h * REL + j] = tobf(acc);
             }
         }
+    }
+}
+
+// The Mini's relative-bias tables of a row (the second half of the prologue, split out): entry (h, j) of the row's table holds the bias at
+// distance (p - j) mod 1024, the fused-multiply-add chain over j' = 0..15 of r_hat[h][j'] rel_proj[j'][distance], rounded to bf16, where
+// r_hat is the head's r (times its scale) clipped to norm 8 (times tau on a global layer) and rounded to bf16 at each step, exactly as the
+// prologue's r warp makes it. Grid (rows, NQ / BIAS_HEADS, REL / BIAS_THREADS): a CTA makes BIAS_HEADS heads of 256 keys.
+constexpr int BIAS_HEADS = 6, BIAS_THREADS = 256;
+
+template <int KV, int GR, bool GLB>
+__global__ void __launch_bounds__(BIAS_THREADS) bias_kernel(Args a) {
+    gbp_pdl::pdl_wait();     // PDL: nothing is read or written before the predecessor has completed
+    gbp_pdl::pdl_trigger();
+    constexpr int NQ = KV * GR;
+    __shared__ float rhat[BIAS_HEADS][DR];
+    const int r = blockIdx.x, h0 = blockIdx.y * BIAS_HEADS, tid = threadIdx.x;
+    const int p = a.pos[r];
+    if (tid < BIAS_HEADS) {
+        float tau = 1.f;
+        if (GLB) tau = (float)(1.0 + a.log_alpha * log(fmax(((double)p + 1.0) / a.log_floor, 1.0)));
+        const int hd = h0 + tid;
+        float rx[DR], rs[DR];
+#pragma unroll
+        for (int j = 0; j < DR; ++j) {
+            rx[j] = bf(a.r[(size_t)r * a.ld_r + hd * DR + j]);
+            rs[j] = bf(a.r_scale[hd * DR + j]);
+        }
+        float ss = 0.f;
+#pragma unroll
+        for (int j = 0; j < DR; ++j) {
+            rx[j] = __fmul_rn(rx[j], rs[j]);
+            ss = __fadd_rn(ss, __fmul_rn(rx[j], rx[j]));
+        }
+        const float f = fminf(__fdiv_rn(REL_CLIP, __fadd_rn(__fsqrt_rn(ss), EPS)), 1.f);
+#pragma unroll
+        for (int j = 0; j < DR; ++j) {
+            float v = rbf(__fmul_rn(rx[j], f));
+            if (GLB) v = rbf(__fmul_rn(v, tau));
+            rhat[tid][j] = v;
+        }
+    }
+    __syncthreads();
+    const int j = blockIdx.z * BIAS_THREADS + tid;
+    const int dl = (p - j) & (REL - 1);
+    float rp[DR];
+#pragma unroll
+    for (int jj = 0; jj < DR; ++jj) rp[jj] = bf(a.rel_proj[jj * REL + dl]);
+    __nv_bfloat16* bt = a.bias + ((size_t)r * NQ + h0) * REL;
+#pragma unroll
+    for (int h = 0; h < BIAS_HEADS; ++h) {
+        float acc = 0.f;
+#pragma unroll
+        for (int jj = 0; jj < DR; ++jj) acc = __fmaf_rn(rhat[h][jj], rp[jj], acc);
+        bt[h * REL + j] = tobf(acc);
     }
 }
 
@@ -1097,6 +1155,13 @@ int launch_prologue(const Args& a, cudaStream_t st) {
     const dim3 grid(a.rows, P::PARTS), block(P::THREADS);
     if (a.global) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), prologue_kernel<KV, GR, true>, grid, block, 0, st, a);
     else gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), prologue_kernel<KV, GR, false>, grid, block, 0, st, a);
+    if (P::SPLIT) {
+        if (cudaGetLastError() != cudaSuccess) return (int)cudaErrorLaunchFailure;
+        static_assert(P::NQ % BIAS_HEADS == 0 && REL % BIAS_THREADS == 0, "the bias kernel's grid covers whole tables");
+        const dim3 bgrid(a.rows, P::NQ / BIAS_HEADS, REL / BIAS_THREADS);
+        if (a.global) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), bias_kernel<KV, GR, true>, bgrid, dim3(BIAS_THREADS), 0, st, a);
+        else gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), bias_kernel<KV, GR, false>, bgrid, dim3(BIAS_THREADS), 0, st, a);
+    }
     return GB_CHECK_LAUNCH();
 }
 
