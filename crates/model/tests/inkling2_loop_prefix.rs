@@ -20,12 +20,14 @@
 
 use gb_cuda::device_available;
 use gb_engine::RowRequest;
-use gb_model::families::inkling2_loop::config::Inkling2LoopConfig;
+use gb_model::families::inkling2_loop::config::{Inkling2LoopConfig, IMAGE_PAD_ID};
 use gb_model::families::inkling2_loop::model::{load_pack, Inkling2LoopRank, ModelOptions, SlotState};
+use gb_model::families::inkling2_loop::vision::{LoopImageFeatures, LoopSplice};
 use gb_model::forward::Candidates;
 use gb_model::rows::RowBatch;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 const KV_PAGES: usize = 400;
@@ -76,11 +78,57 @@ fn batch(slot: usize, toks: &[u32], first: usize) -> RowBatch {
     RowBatch::from_requests(&[RowRequest { slot, tokens: toks.to_vec(), first_position: first as u64 }])
 }
 
+/// An image in a prompt: its first placeholder row and its feature rows (synthetic, seeded).
+#[derive(Clone)]
+struct Img {
+    start: usize,
+    f: Arc<LoopImageFeatures>,
+}
+
+/// Seeded bf16 feature rows of `merged.0 x merged.1` tokens, 2,304 wide, values in [-2, 2] (the scale of normed embeddings).
+fn feats(seed: u64, merged: (usize, usize)) -> Arc<LoopImageFeatures> {
+    let tokens = merged.0 * merged.1;
+    let rows: Vec<u16> = (0..tokens * 2304)
+        .map(|i| {
+            let x = (mix(seed, i as u64) % 40_001) as f32 / 10_000.0 - 2.0;
+            (x.to_bits() >> 16) as u16
+        })
+        .collect();
+    Arc::new(LoopImageFeatures::from_rows(rows, merged, 2304, mix(seed, 7) | 1).unwrap())
+}
+
+/// `toks` with the placeholder id over each image's rows.
+fn with_placeholders(toks: &[u32], imgs: &[Img]) -> Vec<u32> {
+    let mut t = toks.to_vec();
+    for im in imgs {
+        for x in &mut t[im.start..im.start + im.f.tokens] {
+            *x = IMAGE_PAD_ID;
+        }
+    }
+    t
+}
+
 /// `toks[from..to]` on `slot` in chunks of `width` rows (a prefill from 0 begins the slot); the candidates of the last row when asked.
 fn prefill(
     rank: &mut Inkling2LoopRank,
     slot: usize,
     toks: &[u32],
+    from: usize,
+    to: usize,
+    width: usize,
+    want: bool,
+) -> Option<Candidates> {
+    prefill_img(rank, slot, toks, &[], from, to, width, want)
+}
+
+/// [`prefill`] of a prompt with images: every chunk takes the part of each image that lies inside it (from the prompt's own rows, so a
+/// prefill that starts at a restored length skips the images before it and clips the later ones to its own chunk grid).
+#[allow(clippy::too_many_arguments)]
+fn prefill_img(
+    rank: &mut Inkling2LoopRank,
+    slot: usize,
+    toks: &[u32],
+    imgs: &[Img],
     from: usize,
     to: usize,
     width: usize,
@@ -92,7 +140,14 @@ fn prefill(
     let (mut at, mut cand) = (from, None);
     while at < to {
         let end = (at + width).min(to);
-        cand = rank.prefill_chunk(&batch(slot, &toks[at..end], at), (end == to && want).then_some(end - at - 1)).unwrap();
+        let splices: Vec<LoopSplice> =
+            imgs.iter().filter_map(|im| LoopSplice::whole(im.f.clone(), im.start).clip(at, end)).collect();
+        let w = (end == to && want).then_some(end - at - 1);
+        cand = if splices.is_empty() {
+            rank.prefill_chunk(&batch(slot, &toks[at..end], at), w).unwrap()
+        } else {
+            rank.prefill_chunk_mm(&batch(slot, &toks[at..end], at), w, &splices).unwrap()
+        };
         at = end;
     }
     rank.flush().unwrap();
@@ -182,13 +237,26 @@ fn scenario(
     cold: usize,
     resumed: usize,
 ) -> (String, String, String) {
+    scenario_img(rank, toks, &[], cut, total, cold, resumed)
+}
+
+/// [`scenario`] of a prompt with images (`toks` already holds the placeholders).
+fn scenario_img(
+    rank: &mut Inkling2LoopRank,
+    toks: &[u32],
+    imgs: &[Img],
+    cut: usize,
+    total: usize,
+    cold: usize,
+    resumed: usize,
+) -> (String, String, String) {
     let baseline = rank.free_pages();
     // the cold run: slot 0
-    prefill(rank, 0, toks, 0, cut, cold, false);
+    prefill_img(rank, 0, toks, imgs, 0, cut, cold, false);
     let at_cut = rank.read_slot_state(0).unwrap();
     let (snap, pages) = rank.take_snapshot(0, cut).unwrap().expect("a free snapshot slot");
     assert_eq!(pages.len(), cut.div_ceil(256));
-    let cold_cand = prefill(rank, 0, toks, cut, total, cold, true).unwrap();
+    let cold_cand = prefill_img(rank, 0, toks, imgs, cut, total, cold, true).unwrap();
     let cold_end = rank.read_slot_state(0).unwrap();
     // the first decode step as the full logits plane, the rest as candidates
     let t0 = cold_cand.ids[0] as u32;
@@ -218,7 +286,7 @@ fn scenario(
     rank.restore_prefix(1, snap, &pages, cut).unwrap();
     let restored = rank.read_slot_state(1).unwrap();
     assert_state(&format!("cut {cut}: the restored state"), &restored, &at_cut);
-    let cand = prefill(rank, 1, toks, cut, total, resumed, true).unwrap();
+    let cand = prefill_img(rank, 1, toks, imgs, cut, total, resumed, true).unwrap();
     assert_cands(&format!("cut {cut} (cold {cold}, resumed {resumed}): last row after the restore"), &cand, &cold_cand);
     assert_state(&format!("cut {cut}: the state after the rest of the prefill"), &rank.read_slot_state(1).unwrap(), &cold_end);
     let logits = rank.window_logits(&batch(1, &[t0], total)).unwrap();
@@ -276,6 +344,13 @@ fn prefix_exact_at_cuts() {
         let (cand, state, trace) = scenario(&mut rank, &toks, cut, cut + 200, cold, resumed);
         println!("LOOP_PFX_cut {cut} cold_chunk {cold} resumed_chunk {resumed} last_row_sha {cand} state_sha {state} decode_sha {trace} identical");
     }
+    // the decode windows of 20 cold and 20 restored runs went through the graph cache (on by default): a window shape is captured on its
+    // second sighting and replayed after, so the restored runs' decode steps are replays compared with the cold runs' eager and captured ones
+    let g = rank.graph_stats();
+    println!(
+        "LOOP_PFX_graphs captures {} replays {} eager_windows {} capture_failures {}",
+        g.captures, g.replays, g.eager_windows, g.capture_failures
+    );
 }
 
 #[test]
@@ -527,4 +602,58 @@ fn prefix_snapshot_costs() {
         );
         rank.end_slot(0);
     }
+}
+
+/// A 1,800-token prompt with two images (rows 300..364 and 1,200..1,300) and the placeholders in its ids.
+fn image_prompt(seed: u64, a: u64, b: u64) -> (Vec<u32>, Vec<Img>) {
+    let imgs = vec![Img { start: 300, f: feats(a, (8, 8)) }, Img { start: 1200, f: feats(b, (10, 10)) }];
+    (with_placeholders(&tokens(seed, 1800), &imgs), imgs)
+}
+
+#[test]
+fn prefix_images_exact() {
+    let Some(mut rank) = open(2) else { return };
+    let (toks, imgs) = image_prompt(70, 1, 2);
+    // cuts before the first image (250), right after it (364), between the two (700), at the second image's start (1,200: the planner's
+    // cut for a cut inside it) and after it (1,300); the grids differ between the runs, and the resumed grid starts at the cut, so the
+    // second image meets the resumed chunks at other rows (cut 700, chunks of 129: rows 1,158..1,287 hold 42 of its rows, then 58)
+    for (cut, cold, resumed) in
+        [(250usize, 700usize, 129usize), (364, 129, 300), (700, 2048, 129), (1200, 300, 700), (1300, 700, 7)]
+    {
+        let (cand, state, trace) = scenario_img(&mut rank, &toks, &imgs, cut, 1800, cold, resumed);
+        println!("LOOP_PFX_image_cut {cut} images 2 cold_chunk {cold} resumed_chunk {resumed} last_row_sha {cand} state_sha {state} decode_sha {trace} identical");
+    }
+    let g = rank.graph_stats();
+    println!(
+        "LOOP_PFX_graphs captures {} replays {} eager_windows {} capture_failures {}",
+        g.captures, g.replays, g.eager_windows, g.capture_failures
+    );
+}
+
+#[test]
+fn prefix_images_another_image_changes_the_reply() {
+    let Some(mut rank) = open(2) else { return };
+    // the same text under image A and under image B: different replies (the features are not ignored), and a restore from the snapshot
+    // taken after image A, continued with image B in the image list (the span is before the restored length: not spliced), gives A's reply
+    let (toks, ia) = image_prompt(71, 1, 2);
+    let ib = vec![Img { start: 300, f: feats(5, (8, 8)) }, ia[1].clone()];
+    let cut = 700;
+    prefill_img(&mut rank, 0, &toks, &ia, 0, cut, 700, false);
+    let (snap, pages) = rank.take_snapshot(0, cut).unwrap().unwrap();
+    let cand_a = prefill_img(&mut rank, 0, &toks, &ia, cut, 1800, 700, true).unwrap();
+    rank.end_slot(0);
+    let cand_b = prefill_img(&mut rank, 0, &toks, &ib, 0, 1800, 700, true).unwrap();
+    rank.end_slot(0);
+    assert!(cand_a != cand_b, "another image under the same text left the reply unchanged: the image tests prove nothing");
+    rank.restore_prefix(1, snap, &pages, cut).unwrap();
+    let restored = prefill_img(&mut rank, 1, &toks, &ib, cut, 1800, 129, true).unwrap();
+    assert_cands("restored from A's snapshot, B in the list", &restored, &cand_a);
+    assert!(restored != cand_b);
+    rank.end_slot(1);
+    rank.release_prefix(snap, &pages);
+    println!(
+        "LOOP_PFX_image_negative cut {cut} a_sha {} b_sha {} restored_equals_a identical_not_b",
+        cands_sha(&[cand_a]),
+        cands_sha(&[cand_b])
+    );
 }

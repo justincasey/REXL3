@@ -220,7 +220,12 @@ impl LoopRank for SimRank {
     fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
         self.chunk(b, want, &[])
     }
-    fn prefill_chunk_mm(&mut self, b: &RowBatch, want: Option<usize>, splices: &[LoopSplice]) -> Result<Option<Candidates>, ModelError> {
+    fn prefill_chunk_mm(
+        &mut self,
+        b: &RowBatch,
+        want: Option<usize>,
+        splices: &[LoopSplice],
+    ) -> Result<Option<Candidates>, ModelError> {
         let ids: Vec<u32> = b.ids.iter().map(|&t| t as u32).collect();
         for s in splices {
             s.check_ids(&ids)?;
