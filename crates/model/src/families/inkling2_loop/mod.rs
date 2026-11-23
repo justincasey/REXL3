@@ -117,6 +117,15 @@ impl ModelFamily for Inkling2LoopFamily {
         Ok(self.plan(dir, cfg))
     }
 
+    /// `gb_vision::inkling2`: no resize, an image of more than `o.max_image_tokens` 40-pixel cells refused ([`vision`]).
+    fn image_preprocessor(
+        &self,
+        _dir: &Path,
+        o: &crate::serve::ServeOptions,
+    ) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, ModelError> {
+        Ok(Some(vision::image_preprocessor(o)))
+    }
+
     fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
         // `REXL3_ALLOW_UNGATED_COMPONENTS=1` is the one way past the gate (`serve::start_in` names every ungated component and records
         // it in the boot facts); the engine is the whole point of the bring-up, so it is built when the operator asks for it
@@ -186,6 +195,9 @@ mod tests {
         // the kernels are built, the short convolution's oracle comparison and the forward are not: the engine refuses by name
         assert_eq!(plan.missing_components(), vec!["inkling2_loop_short_conv", "inkling2_loop_forward"]);
         assert_eq!(plan.unbuilt_vision(), None, "the tower is built");
+        // the server's image preprocessing is the family's own: 40-pixel cells, an image over the cap refused
+        let pp = fam.image_preprocessor(&dir, &crate::serve::ServeOptions::new(dir.clone())).unwrap().unwrap();
+        assert!(pp.plan(40 * 65, 40 * 64).is_err() && pp.plan(40 * 64, 40 * 64).is_ok());
         let o = crate::serve::ServeOptions::new(dir.clone());
         let e = match fam.build(plan, &BuildCtx { options: &o }) {
             Err(e) => e.to_string(),
