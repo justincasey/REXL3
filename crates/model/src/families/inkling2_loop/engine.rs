@@ -18,8 +18,9 @@
 //! **Drafting.** `--spec dspark` runs the pack's block drafter (`mtp.safetensors`: weights folded into the target's unembed, per-slot rings, a
 //! plane of the pool's pages, the taps the forward writes at visits 5, 23, 41 and the final norm), `--spec auto` the same with the copy
 //! drafter for the streams it cannot serve, `--spec copy` the copy drafter alone, `--spec none` nothing. Drafts change speed, never a byte
-//! of a reply (`gates.py spec`). **What is not served** is refused by name ([`refuse_unsupported`]): a pool-page cache, the drafter with
-//! images, a tensor-parallel group, a KV format other than int8.
+//! of a reply (`gates.py spec`); the drafter's context comes from the taps of every row, image rows included, and its state rides in the
+//! prefix cache's snapshots. **What is not served** is refused by name ([`refuse_unsupported`]): a pool-page cache, a tensor-parallel group,
+//! a KV format other than int8.
 
 use super::backend::{Inkling2LoopBackend, LoopRank};
 use super::config::Inkling2LoopConfig;
@@ -151,10 +152,10 @@ pub struct ServePlan {
     pub vision_reserve: u64,
 }
 
-/// Whether these options run the block drafter: `--spec dspark|auto` with drafting on, except `auto` beside images (which is the copy
-/// drafter alone, said at boot: [`refuse_unsupported`] refuses `dspark` with images).
+/// Whether these options run the block drafter: `--spec dspark|auto` with drafting on and a family that offers it. Images are served
+/// with it: their rows are ordinary rows of the forward, their taps feed the drafter's context like a text row's.
 pub fn dspark_wanted(o: &ServeOptions) -> bool {
-    o.drafting && o.spec.uses_dspark() && super::drafters().contains(&"dspark") && !(o.vision.is_some() && o.spec == SpecMode::Auto)
+    o.drafting && o.spec.uses_dspark() && super::drafters().contains(&"dspark")
 }
 
 /// The rows of a prefill chunk for these options.
@@ -205,13 +206,6 @@ pub fn refuse_images_without_tower(o: &ServeOptions, inv: &inventory::PackInvent
 pub fn refuse_unsupported(o: &ServeOptions) -> Result<(), ModelError> {
     if o.drafting && o.spec == SpecMode::Mtp {
         return Err(ModelError::Config("Inkling 2 Mini: --spec mtp: this pack has a block drafter, not an MTP head; pass --spec dspark".into()));
-    }
-    if o.drafting && o.spec == SpecMode::Dspark && o.vision.is_some() {
-        return Err(ModelError::Config(
-            "Inkling 2 Mini: --spec dspark with images is not built (the drafter's context from image rows is unproven); pass --no-vision \
-             or --spec none|copy"
-                .into(),
-        ));
     }
     if o.prefix_pool {
         return Err(ModelError::Config(
@@ -747,12 +741,14 @@ mod tests {
         o.drafting = true;
         o.spec = gb_spec::SpecMode::Mtp;
         assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("--spec mtp"));
+        // the block drafter serves images too: its context for an image's rows comes from their taps like any row's
         o.spec = gb_spec::SpecMode::Dspark;
         o.vision = Some(Default::default());
-        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("--spec dspark with images is not built"));
-        // `auto` beside images is the copy drafter alone: no drafter loaded, nothing refused
+        assert!(refuse_unsupported(&o).is_ok());
+        assert_eq!(dspark_wanted(&o), super::super::drafters().contains(&"dspark"));
         o.spec = gb_spec::SpecMode::Auto;
-        assert!(refuse_unsupported(&o).is_ok() && !dspark_wanted(&o));
+        assert!(refuse_unsupported(&o).is_ok());
+        assert_eq!(dspark_wanted(&o), super::super::drafters().contains(&"dspark"));
         // `--no-drafts` wins over any mode
         o.drafting = false;
         o.vision = None;
@@ -778,7 +774,7 @@ mod tests {
             o.spec = spec;
             assert!(refuse_unsupported(&o).is_ok(), "{spec:?}");
         }
-        // a pool-page cache and a cache with images are not built
+        // a pool-page cache is not built
         let mut o = ok.clone();
         o.prefix_cache = PrefixCacheOption::On;
         o.prefix_pool = true;
