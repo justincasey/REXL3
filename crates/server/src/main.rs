@@ -848,6 +848,31 @@ fn apply_family_defaults(a: &mut Args) {
             }
         }
     }
+    if family.id() == "inkling2_loop" {
+        // the family keeps its global visits' KV in int8 pages only: the default, and the engine refuses any other value by name
+        if std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none() {
+            std::env::set_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV, gb_cuda::nemotron_attn::KvDtype::Int8.name());
+        }
+        // the engine serves without drafts: `auto` (the default) is none, an explicit drafter is refused by the engine
+        if a.spec == gb_model::serve::SpecMode::Auto {
+            a.spec = gb_model::serve::SpecMode::None;
+        }
+        // four long-context lanes, each admitted at its whole window
+        if a.slots_auto {
+            a.slots = 4;
+        }
+        for alias in [
+            "inkling2-mini",
+            "inkling-2-mini",
+            "Inkling-2-Mini-SAGE-REXL3-4.23bpw",
+            "vcruz305/Inkling-2-Mini-SAGE-REXL3-4.23bpw",
+            "default",
+        ] {
+            if a.name != alias && !a.model_aliases.iter().any(|s| s == alias) {
+                a.model_aliases.push(alias.to_string());
+            }
+        }
+    }
     if a.vision && plan.unbuilt_vision().is_some() {
         eprintln!("rexl3 event=vision_disabled family={} reason=tower_not_built", family.id());
         a.vision = false;
@@ -1425,5 +1450,26 @@ mod tests {
         assert_eq!(a1m.decision_timeout_secs, 14_400);
         assert_eq!(a1m.queue_timeout_secs, 14_400);
         std::env::remove_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV);
+    }
+
+    #[test]
+    fn inkling2_loop_bare_model_flag_applies_int8_kv_four_lanes_no_drafts_and_aliases() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/inkling2_loop");
+        std::env::remove_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV);
+        let mut a = parse_from(["--model", dir.to_str().unwrap()].into_iter().map(String::from)).unwrap();
+        assert_eq!(a.spec, gb_model::serve::SpecMode::Auto);
+        apply_family_defaults(&mut a);
+        assert_eq!((a.slots, a.spec), (4, gb_model::serve::SpecMode::None));
+        assert_eq!(std::env::var(gb_cuda::nemotron_attn::KV_DTYPE_ENV).as_deref(), Ok("int8"));
+        assert!(!a.vision, "the Mini's tower is not built: vision is turned off by name");
+        for alias in ["inkling2-mini", "Inkling-2-Mini-SAGE-REXL3-4.23bpw", "default"] {
+            assert!(a.name == alias || a.model_aliases.iter().any(|s| s == alias), "missing alias {alias}");
+        }
+        // an explicit slot count and an explicit drafter are the operator's: the engine refuses the drafter by name
+        let mut b = parse_from(["--model", dir.to_str().unwrap(), "--slots", "2", "--spec", "copy"].into_iter().map(String::from))
+            .unwrap();
+        apply_family_defaults(&mut b);
+        assert_eq!((b.slots, b.spec), (2, gb_model::serve::SpecMode::Copy));
+        std::env::remove_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV);
     }
 }
