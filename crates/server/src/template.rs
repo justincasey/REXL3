@@ -6,6 +6,9 @@
 //! default `", "` and `": "` separators, insertion-ordered keys, non-ASCII left as is, floats as `repr(float)`. A different
 //! `tojson` renders tool definitions differently and so changes the prompt's tokens. `tests/template.rs` holds renders from
 //! the real Python environment and requires byte equality.
+//!
+//! The environment also carries the `generation` extension (`{% generation %}...{% endgeneration %}`, which renders its body as is); see
+//! [`lower_generation_tags`]. A tag the engine does not implement is an error naming it, never skipped.
 
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Kwargs, Serde, Value};
@@ -290,6 +293,99 @@ impl LimitedText {
     }
 }
 
+/// The end of the tag whose body starts at `from` in `src`: the offset of its closing delimiter `close`. In `{{ }}` and `{% %}` a
+/// quoted string (either quote, backslash escapes) may hold the delimiter's text and is skipped; a `{# #}` comment ends at its first
+/// `#}`, and a raw block's tags are found with `quoted == false` too.
+fn tag_close(src: &str, from: usize, close: &str, quoted: bool) -> Option<usize> {
+    let b = src.as_bytes();
+    let mut j = from;
+    while j < b.len() {
+        match b[j] {
+            q @ (b'"' | b'\'') if quoted => {
+                j += 1;
+                while j < b.len() && b[j] != q {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                j += 1;
+            }
+            _ if src[j..].starts_with(close) => return Some(j),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// The keyword of a `{% %}` tag whose body is `inner`, with its offset in `inner`, and whether the tag has nothing after it (but the
+/// whitespace-control marks `-` and `+` around it): `{%- generation -%}` is `("generation", 2, true)`.
+fn statement_keyword(inner: &str) -> (&str, usize, bool) {
+    let lead = inner.strip_prefix(['-', '+']).map_or(0, |_| 1);
+    let at = lead + inner[lead..].len() - inner[lead..].trim_start().len();
+    let word_len = inner[at..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(inner.len() - at);
+    let rest = inner[at + word_len..].trim_end_matches(['-', '+']).trim();
+    (&inner[at..at + word_len], at, rest.is_empty())
+}
+
+/// Hugging Face's chat-template environment adds the `generation` tag (`{% generation %}...{% endgeneration %}`, which marks the
+/// spans a model generated for the assistant-token mask): outside that bookkeeping the tag renders its body as is, in a scope of its own
+/// (the extension compiles to a call block). minijinja has no custom tags, so the two keywords are lowered to `with` and `endwith`, an
+/// empty `{% with %}` block, which renders its body in a scope of its own and takes the same whitespace-control marks; every other byte,
+/// and so every line number in an error, is unchanged. A tag inside a `{# #}` comment, a `{% raw %}` block or a string is left alone,
+/// and `generation` with anything after it is left alone as well, so that the engine's error still names it.
+fn lower_generation_tags(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains("generation") {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let b = src.as_bytes();
+    let (mut out, mut copied, mut i) = (String::new(), 0, 0);
+    while let Some(off) = src[i..].find('{') {
+        let start = i + off;
+        let close = match b.get(start + 1) {
+            Some(b'{') => "}}",
+            Some(b'%') => "%}",
+            Some(b'#') => "#}",
+            _ => {
+                i = start + 1;
+                continue;
+            }
+        };
+        let Some(end) = tag_close(src, start + 2, close, close != "#}") else { break };
+        i = end + 2;
+        if close != "%}" {
+            continue;
+        }
+        let (word, at, bare) = statement_keyword(&src[start + 2..end]);
+        match word {
+            "generation" | "endgeneration" if bare => {
+                let word_at = start + 2 + at;
+                out.push_str(&src[copied..word_at]);
+                out.push_str(if word == "generation" { "with" } else { "endwith" });
+                copied = word_at + word.len();
+            }
+            "raw" if bare => {
+                // a raw block's text is literal up to the `endraw` tag
+                let mut j = i;
+                i = src.len();
+                while let Some(off) = src[j..].find("{%") {
+                    let open = j + off;
+                    let Some(stop) = tag_close(src, open + 2, "%}", false) else { break };
+                    j = stop + 2;
+                    let (w, _, bare) = statement_keyword(&src[open + 2..stop]);
+                    if w == "endraw" && bare {
+                        i = j;
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    out.push_str(&src[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
 pub struct ChatTemplate {
     env: Environment<'static>,
     source: String,
@@ -351,7 +447,8 @@ impl ChatTemplate {
             }
             Ok(Value::from_safe_string(text))
         });
-        env.add_template_owned("chat", source.to_string()).map_err(|e| TemplateError::Render(e.to_string()))?;
+        env.add_template_owned("chat", lower_generation_tags(source).into_owned())
+            .map_err(|e| TemplateError::Render(e.to_string()))?;
         Ok(Self { env, source: source.to_string() })
     }
 
@@ -557,4 +654,62 @@ pub fn lexical_reads(src: &str) -> std::collections::BTreeSet<String> {
         }
     }
     reads.into_iter().filter(|(n, pos)| assigned.get(n).is_none_or(|a| pos < a)).map(|(n, _)| n).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lower_generation_tags as lower;
+
+    #[test]
+    fn only_a_bare_generation_statement_is_lowered_and_nothing_else_moves() {
+        assert_eq!(lower("{% generation %}a{% endgeneration %}"), "{% with %}a{% endwith %}");
+        assert_eq!(lower("{%- generation -%}a{%- endgeneration -%}"), "{%- with -%}a{%- endwith -%}");
+        assert_eq!(lower("{%+ generation +%}a{%generation%}"), "{%+ with +%}a{%with%}");
+        assert_eq!(lower("{%\n  generation\n%}"), "{%\n  with\n%}");
+        // a lowered template has the bytes of the original, so an error's line and column stay where the author wrote them
+        let src = "x\n{% generation %}\n{{ y }}\n{% endgeneration %}\n";
+        assert_eq!(lower(src), "x\n{% with %}\n{{ y }}\n{% endwith %}\n");
+        assert_eq!(lower(src).lines().count(), src.lines().count());
+        // not a generation statement: left as written (and borrowed, not copied)
+        for same in [
+            "no tag at all",
+            "{{ generation }}",
+            "{% set generation = 1 %}",
+            "{% generation x %}",
+            "{% generations %}",
+            "{# {% generation %} #}",
+            r#"{{ "{% generation %}" }}"#,
+            "{% raw %}{% generation %}{% endraw %}",
+            "{% raw -%} {% generation %} {%- endraw %}",
+            "generation {% if a %}endgeneration{% endif %}",
+        ] {
+            assert!(matches!(lower(same), std::borrow::Cow::Borrowed(s) if s == same), "{same}");
+        }
+    }
+
+    #[test]
+    fn a_tag_after_a_comment_a_raw_block_or_a_string_is_still_found() {
+        assert_eq!(lower("{# c #}{% generation %}{% endgeneration %}"), "{# c #}{% with %}{% endwith %}");
+        assert_eq!(
+            lower("{% raw %}{% generation %}{% endraw %}{% generation %}{% endgeneration %}"),
+            "{% raw %}{% generation %}{% endraw %}{% with %}{% endwith %}"
+        );
+        assert_eq!(
+            lower(r#"{{ "%}" ~ '}}' }}{% generation %}{% endgeneration %}"#),
+            r#"{{ "%}" ~ '}}' }}{% with %}{% endwith %}"#
+        );
+        // an unterminated tag ends the scan without a panic
+        assert_eq!(lower("{% generation %}{% endgeneration"), "{% with %}{% endgeneration");
+        assert_eq!(lower("{% generation %}{{ \"x"), "{% with %}{{ \"x");
+        assert_eq!(lower("{% raw %}{% generation %}"), "{% raw %}{% generation %}");
+    }
+
+    #[test]
+    fn the_lowered_block_renders_its_body_in_a_scope_of_its_own() {
+        let t =
+            super::ChatTemplate::new("{% set n = 1 %}{% generation %}{% set n = 2 %}{{ n }}{% endgeneration %}{{ n }}").unwrap();
+        assert_eq!(t.render(&serde_json::json!([]), false, &Default::default()).unwrap(), "21");
+        // the template's own source is kept as written, for the checks that scan it
+        assert!(t.source().contains("{% generation %}"));
+    }
 }
