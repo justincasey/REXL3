@@ -1006,7 +1006,7 @@ __global__ void __launch_bounds__(256) fold_pack_kernel(const float* __restrict_
 // or more and every row of proxy rank below SL_K passes), evaluates the rows at or above it EXACTLY as markov_logits_kernel does (the same fmaf
 // chain, shfl_xor tree and epilogue: a candidate's logit is the bits of the full kernel's) and keeps the best (value, then the lower index)
 // through a 64-bit atomic max; the last block writes the winner to dst[req * dst_ld + step]. The result differs from the full argmax only when
-// the true winner's proxy rank is beyond the threshold (docs/DECODE-SPEED.md, "Draft slim": none in 8,379 real steps); a draft is verified by
+// the true winner's proxy rank is beyond the threshold (1 of 8,379 real-feature steps in the lab test slim_picks_the_full_heads_winner); a draft is verified by
 // the target either way.
 constexpr int SL_RANK = 16;
 constexpr int SL_ROWS = 1024;                  // vocabulary rows a scan block

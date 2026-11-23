@@ -661,7 +661,7 @@ impl MarkovC {
 // The Markov head's winner of a step is the argmax over 200,058 rows of `bf16(30 tanh(bf16(base + bf16(latent . fold_w[v] + fold_b[v])) / 30))`: a
 // read of the whole 103 MB folded table every step, seven times a proposal. The slim path scores every row with a rank-16 PCA proxy of `fold_w`
 // (6.4 MB, read from the L2 after the first step), takes the rows near the top, and evaluates only those exactly (the full kernel's arithmetic, so a
-// candidate's logit is the same bits). `docs/DECODE-SPEED.md` ("Draft slim") has the design, the proof of what is exact and the measurements.
+// candidate's logit is the same bits). The lab tests `slim_picks_the_full_heads_winner` and `slim_proposal_timing` measure what is exact and what it saves.
 
 /// Columns of the proxy table (`SL_RANK` in `inkling2_dspark.cu`).
 pub const SLIM_RANK: usize = 16;
