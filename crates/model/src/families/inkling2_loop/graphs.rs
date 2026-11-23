@@ -36,6 +36,10 @@ pub const ENV: &str = "REXL3_INKLING2_LOOP_GRAPHS";
 /// `REXL3_INKLING2_LOOP_GRAPH_AT=0` captures a window shape on its first sighting instead of its second.
 pub const ENV_AT: &str = "REXL3_INKLING2_LOOP_GRAPH_AT";
 
+/// `REXL3_INKLING2_LOOP_OVERLAP=0` (also `off`, `false`, `no`) runs the independent chains of a window one after another on the rank's stream (the
+/// default runs them on side streams, forked and joined inside the window, captured into its graph): the same launches, the same bits.
+pub const ENV_OVERLAP: &str = "REXL3_INKLING2_LOOP_OVERLAP";
+
 /// `REXL3_INKLING2_LOOP_TIMING=1` logs, every [`TIMING_EVERY`] windows, where a window's wall time goes on the host: `prepare` (the uploads), the
 /// enqueue of its launches (the eager launches, or the one graph launch) and the wait for the device with the download of the candidates.
 pub const ENV_TIMING: &str = "REXL3_INKLING2_LOOP_TIMING";

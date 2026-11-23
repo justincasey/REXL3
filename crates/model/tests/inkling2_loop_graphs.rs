@@ -14,6 +14,9 @@
 //! * four slots of one row each, and a window of two slots with 3 and 2 rows (the plan's row blocks differ);
 //! * a slot's row in the four-slot window equals the same row alone.
 //!
+//! The reference of every window is the sequential eager one (`set_graphs(false)`, `set_overlap(false)`): the overlapped eager window (side
+//! streams for independent chains, `REXL3_INKLING2_LOOP_OVERLAP`) equals it too.
+//!
 //! `capture_refusal_runs_eager_and_counts` makes the capture fail on purpose (a host synchronisation inside it): the window still answers, the
 //! shape runs eagerly for good and `capture_failures` counts it. Lines starting `LOOP_GRAPH_` are the measured values.
 
@@ -74,9 +77,16 @@ impl Checked {
     /// The window `reqs` run eagerly, then three times through the graph cache: logits and candidates equal bit for bit. Returns the eager candidates.
     fn check(&mut self, rank: &mut Inkling2LoopRank, name: &str, reqs: &[RowRequest]) -> Candidates {
         let b = RowBatch::from_requests(reqs);
+        // the reference: no graph, no side streams (every chain one after another on the rank's stream)
         rank.set_graphs(false);
+        rank.set_overlap(false);
         let logits = rank.window_logits(&b).unwrap();
         let cand = rank.window_candidates(&b, COUNT).unwrap();
+        // eager with the side streams
+        rank.set_overlap(true);
+        let l = rank.window_logits(&b).unwrap();
+        assert!(bytes_of(&l) == bytes_of(&logits), "{name}: the overlapped eager window's logits differ from the sequential one's");
+        assert!(rank.window_candidates(&b, COUNT).unwrap() == cand, "{name}: the overlapped eager window's candidates differ");
         rank.set_graphs(true);
         for run in 0..3 {
             let l = rank.window_logits(&b).unwrap();

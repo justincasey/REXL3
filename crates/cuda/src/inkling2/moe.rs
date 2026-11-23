@@ -33,7 +33,8 @@ use crate::exl3_linear::Dtype;
 use crate::moe::{MoeBand, MoeDims, MoeExperts, MoeScratch};
 use crate::moe_owned::{ExpertOwnership, OwnScratch, OwnershipError};
 use crate::moe_prefill::{class_grid, class_grid_fused, PrefillScratch};
-use crate::rt::{CudaError, DevBuf, Stream};
+use crate::graph::{fork, join};
+use crate::rt::{CudaError, DevBuf, Event, Stream};
 use gb_exl3::Codebook;
 
 mod ffi {
@@ -519,6 +520,94 @@ impl MoeExperts {
         }
     }
 
+    /// Bands this layer's experts are split into (one when its widths are uniform).
+    pub fn band_count(&self) -> usize {
+        self.bands.len()
+    }
+
+    /// [`MoeExperts::run_softcap_bands`] with the bands' chains running side by side: band 0 on `st`, band `i` on lane `i - 1` (forked from
+    /// `st` and joined back before the combine), each on its own scratch (`scratch[i]`, `own[i]`; `outs[i - 1]` is band `i`'s throwaway
+    /// `out`), all writing the y of their picks into `scratch[0].y_pairs`. The chains read the same inputs and write disjoint pairs, and the
+    /// one combine over all picks in slot order is the sequential path's own last step, so the bits are the sequential path's. A one-band
+    /// layer runs as [`MoeExperts::run_softcap_bands`] does. Works eagerly and under a stream capture (the forks and joins are captured).
+    pub fn run_softcap_bands_par(
+        &self,
+        x: &DevBuf,
+        rows: usize,
+        pick: &DevBuf,
+        wts: &DevBuf,
+        act: SoftcapAct,
+        scratch: &[MoeScratch],
+        own: &[OwnScratch],
+        outs: &mut [DevBuf],
+        out: &mut DevBuf,
+        lanes: &BandLanes,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        let d = self.dims;
+        let nb = self.bands.len();
+        if scratch.len() < nb
+            || own.len() < nb
+            || outs.len() + 1 < nb
+            || lanes.streams.len() + 1 < nb
+            || !self.bands_args_ok(x, rows, pick, wts, &own[0], out)
+            || rows > scratch[0].max_rows
+            || scratch[0].y_pairs.bytes() < rows * d.topk * d.hidden * 4
+            || self.bands.iter().enumerate().any(|(i, b)| rows > scratch[i].max_rows || !scratch[i].fits_plans(&d, (b.plan_gu, b.plan_d)))
+            || outs.iter().take(nb - 1).any(|o| o.bytes() < rows * d.hidden * 4)
+        {
+            return Err(INVALID);
+        }
+        let y = scratch[0].y_pairs.ptr();
+        if nb == 1 {
+            return decode_chain(&d, &BandView::of_band(&self.bands[0]), x, rows, pick, wts, act, &scratch[0], &own[0].pick_local, y, out, st);
+        }
+        for i in 1..nb {
+            fork(st, &lanes.streams[i - 1], &lanes.fork[i - 1])?;
+        }
+        let mut first = Ok(());
+        for i in 1..nb {
+            let r = decode_chain(
+                &d,
+                &BandView::of_band(&self.bands[i]),
+                x,
+                rows,
+                pick,
+                wts,
+                act,
+                &scratch[i],
+                &own[i].pick_local,
+                y,
+                &mut outs[i - 1],
+                &lanes.streams[i - 1],
+            );
+            if first.is_ok() {
+                first = r;
+            }
+        }
+        let r0 = decode_chain(&d, &BandView::of_band(&self.bands[0]), x, rows, pick, wts, act, &scratch[0], &own[0].pick_local, y, out, st);
+        // every lane is joined whatever happened: a captured stream left unjoined fails the capture, an eager one is left ordered
+        for i in 1..nb {
+            join(st, &lanes.streams[i - 1], &lanes.join[i - 1])?;
+        }
+        first?;
+        r0?;
+        unsafe {
+            check(ffi::gb_moe_pf_combine_f32_bf16(
+                y,
+                pick.ptr(),
+                wts.ptr(),
+                core::ptr::null(),
+                out.ptr(),
+                rows as i32,
+                d.topk as i32,
+                d.hidden as i32,
+                d.experts as i32,
+                st.raw(),
+            ))
+        }
+    }
+
     /// The prefill path (1..=`s.max_rows` rows; mcg at any width, mul1 at 4 and 5 bits): [`MoeExperts::run_softcap_partial`]'s bits through
     /// the sorted-pair kernels. Clobbers `s` (its `y_pairs` holds each owned pair's `y`) and `os.pick_local`.
     pub fn run_prefill_softcap_partial(
@@ -600,5 +689,31 @@ impl MoeExperts {
                 st.raw(),
             ))
         }
+    }
+}
+
+/// Side streams and their events for [`MoeExperts::run_softcap_bands_par`]: one lane per band past the first.
+pub struct BandLanes {
+    pub streams: Vec<Stream>,
+    fork: Vec<Event>,
+    join: Vec<Event>,
+}
+
+impl BandLanes {
+    /// `n` lanes (non-blocking streams: a capture on the rank's stream must not drag the legacy default stream in).
+    pub fn new(n: usize) -> Result<Self, CudaError> {
+        Ok(Self {
+            streams: (0..n).map(|_| Stream::new_nonblocking()).collect::<Result<_, _>>()?,
+            fork: (0..n).map(|_| Event::new()).collect::<Result<_, _>>()?,
+            join: (0..n).map(|_| Event::new()).collect::<Result<_, _>>()?,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.streams.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.streams.is_empty()
     }
 }

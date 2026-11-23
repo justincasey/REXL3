@@ -46,7 +46,7 @@ use gb_cuda::inkling2::conv::{self, CommitDesc, ConvIn, Residual, RowDesc};
 use gb_cuda::inkling2::linear::{exl3_project, exl3_workspace_bytes, linear, Exl3Out, LinOut};
 use gb_cuda::inkling2::loop_ctl::Scratch as CtlScratch;
 use gb_cuda::inkling2::mix::{mix, mix_raw};
-use gb_cuda::inkling2::moe::SoftcapAct;
+use gb_cuda::inkling2::moe::{BandLanes, SoftcapAct};
 use gb_cuda::inkling2::vocab;
 use gb_cuda::inkling2_attn::{self as attn, LayerKind, LayerWeights, Mat, Proj, Rows, Scratch, Shape, VisitState};
 use gb_cuda::moe::MoeScratch;
@@ -236,7 +236,13 @@ pub struct Inkling2LoopRank {
     rows: Rows,
     ascr: Scratch,
     ctl: CtlScratch,
-    moe_dec: MoeScratch,
+    /// The decode MoE's scratch: one per band of the widest layer, so the bands' chains can run side by side ([`graphs::ENV_OVERLAP`]).
+    moe_dec: Vec<MoeScratch>,
+    own_dec: Vec<OwnScratch>,
+    band_out: Vec<DevBuf>,
+    lanes: BandLanes,
+    /// Whether independent chains run on side streams (on unless `REXL3_INKLING2_LOOP_OVERLAP=0`).
+    overlap: bool,
     moe_pf: PrefillScratch,
     own: OwnScratch,
     live: Vec<bool>,
@@ -363,8 +369,14 @@ impl Inkling2LoopRank {
         let ctl = CtlScratch::new(rows, h)?;
         total += CtlScratch::bytes(rows, h) as u64;
         let moe = d.moe_dims(cfg.route_scale);
-        let moe_dec = MoeScratch::new(&moe, opts.window_rows.min(128))?;
-        total += moe_dec.bytes() as u64;
+        let max_bands = w.layers.iter().map(|l| l.experts.band_count()).max().unwrap_or(1).max(1);
+        let dec_rows = opts.window_rows.min(128);
+        let moe_dec: Vec<MoeScratch> = (0..max_bands).map(|_| MoeScratch::new(&moe, dec_rows)).collect::<Result<_, _>>()?;
+        total += moe_dec.iter().map(|m| m.bytes() as u64).sum::<u64>();
+        let own_dec: Vec<OwnScratch> = (0..max_bands).map(|_| OwnScratch::new(&moe, dec_rows)).collect::<Result<_, _>>()?;
+        total += max_bands as u64 * OwnScratch::bytes_for(&moe, dec_rows) as u64;
+        let band_out: Vec<DevBuf> = (1..max_bands).map(|_| alloc((dec_rows * h * 4) as u64, &mut total)).collect::<Result<_, _>>()?;
+        let lanes = BandLanes::new(max_bands - 1)?;
         let mut moe_pf = PrefillScratch::new(&moe, opts.prefill_rows)?;
         moe_pf.use_parallel_plan(true);
         moe_pf.use_fused_groups(true);
@@ -400,6 +412,10 @@ impl Inkling2LoopRank {
             ascr,
             ctl,
             moe_dec,
+            own_dec,
+            band_out,
+            lanes,
+            overlap: !matches!(std::env::var(graphs::ENV_OVERLAP).as_deref(), Ok("0" | "off" | "false" | "no")),
             moe_pf,
             own,
             pending: None,
@@ -858,18 +874,34 @@ impl Inkling2LoopRank {
                 grab(st, &b.wts, n * self.d.topk * 4, &mut pl.router_w)?;
             }
             if window {
-                lw.experts.run_softcap_bands(
-                    &b.xm,
-                    n,
-                    &b.pick,
-                    &b.wts,
-                    SoftcapAct::INKLING2,
-                    false,
-                    &mut self.moe_dec,
-                    &mut self.own,
-                    &mut b.part,
-                    st,
-                )?;
+                if self.overlap && lw.experts.band_count() > 1 {
+                    lw.experts.run_softcap_bands_par(
+                        &b.xm,
+                        n,
+                        &b.pick,
+                        &b.wts,
+                        SoftcapAct::INKLING2,
+                        &self.moe_dec,
+                        &self.own_dec,
+                        &mut self.band_out,
+                        &mut b.part,
+                        &self.lanes,
+                        st,
+                    )?;
+                } else {
+                    lw.experts.run_softcap_bands(
+                        &b.xm,
+                        n,
+                        &b.pick,
+                        &b.wts,
+                        SoftcapAct::INKLING2,
+                        false,
+                        &mut self.moe_dec[0],
+                        &mut self.own_dec[0],
+                        &mut b.part,
+                        st,
+                    )?;
+                }
             } else {
                 lw.experts.run_prefill_softcap_bands(
                     &b.xm,
@@ -1135,6 +1167,11 @@ impl Inkling2LoopRank {
     /// Test only: makes every capture include a host synchronisation, which the runtime refuses (the shape then runs eagerly, counted).
     pub fn set_capture_sync_mutant(&mut self, on: bool) {
         self.capture_sync_mutant = on;
+    }
+
+    /// Switches the side-stream overlap of independent chains on or off for the windows that follow (the same bits either way).
+    pub fn set_overlap(&mut self, on: bool) {
+        self.overlap = on;
     }
 
     pub fn graphs_on(&self) -> bool {
