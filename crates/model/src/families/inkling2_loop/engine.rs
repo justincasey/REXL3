@@ -218,10 +218,15 @@ pub fn pack_has_tower(inv: &inventory::PackInventory) -> bool {
     inv.plain.contains_key(&format!("{p}backbone.embeddings.patch_embedding.weight")) && inv.groups.contains_key(&format!("{p}proj_out"))
 }
 
-/// Refuses images for a pack that has no tower, by name.
+/// Refuses a pack that has no tower, by name, when images are asked for (the bind claims the tower's tensors in any case: a pack without
+/// them is refused there with the first tensor missing).
 pub fn refuse_images_without_tower(o: &ServeOptions, inv: &inventory::PackInventory) -> Result<(), ModelError> {
     if o.vision.is_some() && !pack_has_tower(inv) {
-        return Err(ModelError::Config("Inkling 2 Mini: this pack has no vision tower; pass --no-vision".into()));
+        return Err(ModelError::Config(
+            "Inkling 2 Mini: this pack has no vision tower (model.visual.*): the loader binds the tower's tensors whether or not images are served, \
+             so a pack without them is not one this family can load"
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -810,7 +815,7 @@ mod tests {
         for (what, pack) in [("patch embedding", &no_patch), ("proj_out", &no_proj)] {
             assert!(!pack_has_tower(pack), "{what}");
             let e = refuse_images_without_tower(&o, pack).unwrap_err().to_string();
-            assert!(e.contains("this pack has no vision tower"), "{what}: {e}");
+            assert!(e.contains("this pack has no vision tower") && !e.contains("pass --no-vision"), "{what}: {e}");
             // with images off the check does not apply
             o.vision = None;
             assert!(refuse_images_without_tower(&o, pack).is_ok(), "{what}");

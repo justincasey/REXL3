@@ -12,3 +12,5 @@
   the tower's geometry are checked then too; the spec environment knobs are validated there (`REXL3_INKLING2_LOOP_SPEC_LEARN` no longer reads garbage as
   on) and `--draft DIR` is refused by name. A loader that holds more bytes than the plan priced is a boot error instead of a warning, and the plan prices the
   unembed's 201,088 columns and the top-k partials the rank allocates.
+- A pack without the tower's tensors is refused by name with the true reason: the loader binds `model.visual.*` whether or not images are served, so
+  the old advice to pass `--no-vision` led to a second refusal.
