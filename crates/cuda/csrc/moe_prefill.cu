@@ -339,14 +339,29 @@ __global__ void __launch_bounds__(128) rot_in_kernel(const void* __restrict__ x,
 
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 
+// The share of an item a block of NT tiles takes: block z (blockIdx.z, 0 when the launch is not split) of the item's tiles, as its first tile, tile count
+// and valid rows. False: the item has no tile for this z. A row's sums depend on its own A row alone (mma keeps rows apart), so which block a row is in
+// moves no bit; only the decode of the expert's tiles is repeated by each block.
+template <int NT>
+__device__ __forceinline__ bool sub_item(const int4 item, int& tile0, int& nt, int& vrows) {
+    const int z = blockIdx.z;
+    tile0 = item.y + NT * z;
+    nt = item.z - NT * z;
+    vrows = item.w - 16 * NT * z;
+    if (nt <= 0 || vrows <= 0) return false;
+    if (nt > NT) nt = NT;
+    if (vrows > 16 * NT) vrows = 16 * NT;
+    return true;
+}
+
 // Block (128 columns n block, item): two teams of WK = 4 warps, team 0 the gate matrix and team 1 the up matrix of the item's expert, each team a
 // group of NT 16-row tiles sharing every tile decode (exl3_grouped.cuh). Both teams run the same loops, barriers included. The sums of the
 // two end in shared memory; then the whole block turns them into the down GEMM's input rows (one warp a row): H over the 128 columns, * svh,
 // silu(gate) clamped from above and up clamped to +-limit (the oracle's act_gate: the activated gate is clamped, not the pre-activation), the
 // product, * suh_down, H again, fp16 into A-fragment order at the row's sorted position. ACT 1: Inkling 2's softcapped activation instead
 // (inkling2_act.cuh, the decode epilogue's expression).
-template <int K2, int CB, int NT, int H, int PD, int AP, int ACT>
-__global__ void __launch_bounds__(2 * kWK * 32, 1) gateup_kernel(const uint32_t* __restrict__ XS0, const uint32_t* __restrict__ XS1,
+template <int K2, int CB, int NT, int H, int PD, int AP, int ACT, int MB = 1>
+__global__ void __launch_bounds__(2 * kWK * 32, MB) gateup_kernel(const uint32_t* __restrict__ XS0, const uint32_t* __restrict__ XS1,
                                                                  const uint64_t* __restrict__ TP0, const uint64_t* __restrict__ TP1,
                                                                  const int4* __restrict__ items, const int* __restrict__ nitems,
                                                                  const half* __restrict__ svh_g, const half* __restrict__ svh_u,
@@ -362,7 +377,9 @@ __global__ void __launch_bounds__(2 * kWK * 32, 1) gateup_kernel(const uint32_t*
 
     const int team = threadIdx.x >> 7, tt = threadIdx.x & 127;
     const int4 item = items[it];
-    const int e = item.x, tile0 = item.y, nt = item.z, vrows = item.w;
+    int tile0, nt, vrows;
+    if (!sub_item<NT>(item, tile0, nt, vrows)) return;
+    const int e = item.x;
     const int nb = blockIdx.x;
     const uint32_t* T = reinterpret_cast<const uint32_t*>(team ? TP1[e] : TP0[e]);
     const uint32_t* XS = team ? XS1 : XS0;
@@ -412,8 +429,8 @@ __global__ void __launch_bounds__(2 * kWK * 32, 1) gateup_kernel(const uint32_t*
 
 // Block (128 columns n block, item): the item's tiles of xd rows times the expert's down matrix, the sums in shared memory, then per row (one
 // warp a row) H and * svh_down: y of the pair that sorted row belongs to, fp32.
-template <int K2, int CB, int NT, int H, int PD, int AP>
-__global__ void __launch_bounds__(kWK * 32, 1) down_kernel(const uint32_t* __restrict__ XS, const uint64_t* __restrict__ TP,
+template <int K2, int CB, int NT, int H, int PD, int AP, int MB = 1>
+__global__ void __launch_bounds__(kWK * 32, MB) down_kernel(const uint32_t* __restrict__ XS, const uint64_t* __restrict__ TP,
                                                            const int4* __restrict__ items, const int* __restrict__ nitems,
                                                            const half* __restrict__ svh_d, const int* __restrict__ spair,
                                                            float* __restrict__ y, int K, int N, int SK) {
@@ -426,7 +443,9 @@ __global__ void __launch_bounds__(kWK * 32, 1) down_kernel(const uint32_t* __res
     extern __shared__ __align__(16) float smem[];              // [red][stage]
 
     const int4 item = items[it];
-    const int e = item.x, tile0 = item.y, nt = item.z, vrows = item.w;
+    int tile0, nt, vrows;
+    if (!sub_item<NT>(item, tile0, nt, vrows)) return;
+    const int e = item.x;
     const int nb = blockIdx.x;
     const uint32_t* T = reinterpret_cast<const uint32_t*>(TP[e]);
     const int lane = threadIdx.x & 31;
@@ -616,6 +635,32 @@ int launch_gateup(const GuArgs& a, cudaStream_t st) {
     return launch_gateup_pa<K2, CB, NT, 1, kAp<K2, CB>, ACT>(a, st);
 }
 
+// The widths whose 3-4-tile list runs as 2-tile blocks, two to an item (grid z): the mul1 codebook at 4 bits, the Mini's widest class. A block then holds
+// half the accumulators (two blocks an SM fit the 128 registers they get, 16 warps for 8) at the price of decoding each tile twice as often; measured
+// on the GB10 (4,096-row chunks of the real pack): the MoE of a layer 16.5 -> 15.4 ms (4 bits), no gain at 5 bits (the same blocks 17.2 -> 17.3 ms, and
+// the width the Small's prefill runs is not touched: that codebook is mcg), one tile a block (four to an item) slower (a 32K prefill 2,202 against 2,387 tok/s).
+template <int K2, int CB>
+constexpr bool kSplitItems = K2 == 8 && CB == 2;
+
+template <int K2, int CB, int ACT>
+int launch_gateup_split(const GuArgs& a, cudaStream_t st) {
+    constexpr int NT = 2, H = 2, RC = (8 / H) * 16;
+    const size_t smem = 2 * ((size_t)kWK * 8 * RC + (size_t)NT * 16 * 128) * sizeof(float);
+    auto kernel = gateup_kernel<K2, CB, NT, H, 1, kAp<K2, CB>, ACT, 2>;
+    set_smem(kernel, smem);
+    const dim3 grid((unsigned)(a.N / 128), (unsigned)class_grid<4>(a.gy, a.cap), 4 / NT);
+    kernel<<<grid, 2 * kWK * 32, smem, st>>>(a.xs0, a.xs1, a.tp0, a.tp1, a.items, a.nitems, a.svh_g, a.svh_u, a.suh_d, a.xd, a.K, a.N, a.SK,
+                                             a.limit, a.gate_cap, a.up_cap);
+    return GB_CHECK_LAUNCH();
+}
+
+// The 3-4-tile launch of the gate/up GEMM of a width: whole 4-tile blocks, or the split ones.
+template <int K2, int CB, int ACT>
+int launch_gateup_c(const GuArgs& a, cudaStream_t st) {
+    if constexpr (kSplitItems<K2, CB>) return launch_gateup_split<K2, CB, ACT>(a, st);
+    else return launch_gateup<K2, CB, 4, ACT>(a, st);
+}
+
 struct DnArgs {
     const uint32_t* xs;
     const uint64_t* tp;
@@ -643,6 +688,21 @@ int launch_down_pa(const DnArgs& a, cudaStream_t st) {
 template <int K2, int CB, int NT>
 int launch_down(const DnArgs& a, cudaStream_t st) {
     return launch_down_pa<K2, CB, NT, 1, kAp<K2, CB>>(a, st);
+}
+
+template <int K2, int CB>
+int launch_down_c(const DnArgs& a, cudaStream_t st) {
+    if constexpr (kSplitItems<K2, CB>) {
+        constexpr int NT = 2, H = 2, RC = (8 / H) * 16;
+        const size_t smem = ((size_t)kWK * 8 * RC + (size_t)NT * 16 * 128) * sizeof(float);
+        auto kernel = down_kernel<K2, CB, NT, H, 1, kAp<K2, CB>, 4>;
+        set_smem(kernel, smem);
+        const dim3 grid((unsigned)(a.N / 128), (unsigned)class_grid<4>(a.gy, a.cap), 4 / NT);
+        kernel<<<grid, kWK * 32, smem, st>>>(a.xs, a.tp, a.items, a.nitems, a.svh_d, a.spair, a.y, a.K, a.N, a.SK);
+        return GB_CHECK_LAUNCH();
+    } else {
+        return launch_down<K2, CB, 4>(a, st);
+    }
 }
 
 #define GB_PF_FOR_CB(X, K2) X(K2, 0) X(K2, 1) X(K2, 2)
@@ -775,7 +835,7 @@ GB_EXPORT int gb_moe_pf_gateup(const void* xs0, const void* xs1, const void* tp0
         GuArgs c = a;                                                                                                   \
         c.items = a.items + 2 * cap;                                                                                    \
         c.nitems = a.nitems + 2;                                                                                        \
-        rc = launch_gateup<K2_, CB_, 4>(c, st);                                                                         \
+        rc = launch_gateup_c<K2_, CB_, 0>(c, st);                                                                       \
         c.items = a.items + cap;                                                                                        \
         c.nitems = a.nitems + 1;                                                                                        \
         if (!rc) rc = launch_gateup<K2_, CB_, 2>(c, st);                                                                \
@@ -816,7 +876,7 @@ GB_EXPORT int gb_moe_pf_gateup_softcap(const void* xs0, const void* xs1, const v
         GuArgs c = a;                                                                                                   \
         c.items = a.items + 2 * cap;                                                                                    \
         c.nitems = a.nitems + 2;                                                                                        \
-        rc = launch_gateup<K2_, CB_, 4, 1>(c, st);                                                                      \
+        rc = launch_gateup_c<K2_, CB_, 1>(c, st);                                                                      \
         c.items = a.items + cap;                                                                                        \
         c.nitems = a.nitems + 1;                                                                                        \
         if (!rc) rc = launch_gateup<K2_, CB_, 2, 1>(c, st);                                                             \
@@ -851,7 +911,7 @@ static int down_impl(const void* xd, const void* tp, const void* items, const vo
         DnArgs c = a;                                                                                                   \
         c.items = a.items + 2 * cap;                                                                                    \
         c.nitems = a.nitems + 2;                                                                                        \
-        rc = launch_down<K2_, CB_, 4>(c, st);                                                                           \
+        rc = launch_down_c<K2_, CB_>(c, st);                                                                            \
         c.items = a.items + cap;                                                                                        \
         c.nitems = a.nitems + 1;                                                                                        \
         if (!rc) rc = launch_down<K2_, CB_, 2>(c, st);                                                                  \
