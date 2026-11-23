@@ -23,7 +23,9 @@ use gb_cuda::inkling2::mix::prescale_query;
 use gb_cuda::inkling2::router::Router;
 use gb_cuda::moe::MoeExperts;
 use gb_cuda::DevBuf;
+use gb_cuda::inkling2::moe::softcap_prefill_has;
 use gb_exl3::checkpoint::{Checkpoint, LoadedGroup};
+use gb_exl3::Codebook;
 use std::collections::BTreeSet;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -284,6 +286,7 @@ pub fn load(
         let experts = MoeExperts::from_groups_arena(&egate, &eup, &edown, moe, &arena)
             .map_err(|e| ModelError::Config(format!("inkling2_loop: layer {l}: the expert bands cannot be built: {e}")))?;
         drop((egate, eup, edown));
+        check_prefill_bands(l, &experts.bands_desc().iter().map(|(gu, d, cb, m)| (*gu, *d, *cb, m.len())).collect::<Vec<_>>())?;
         let layer = DevLayer {
             index: l,
             global,
@@ -333,4 +336,33 @@ pub fn load(
     evict(inv.files.iter().map(|f| dir.join(f)));
     gb_cuda::rt::device_sync()?;
     Ok(DevWeights { embed, embed_norm_f32, layers, output_query, norm, unembed, bytes: total })
+}
+
+/// Refuses at boot a layer whose expert bands the softcapped PREFILL gate/up kernel has no instantiation for (mcg at every width, mul1 at 4 and
+/// 5 bits only): such a pack would load 14 GB and boot, and its first prefill chunk would fail with a bare invalid-value error. `bands` are
+/// `(gate/up bits, down bits, codebook, experts)`.
+pub fn check_prefill_bands(layer: usize, bands: &[(usize, usize, Codebook, usize)]) -> Result<(), ModelError> {
+    for &(gu, d, cb, n) in bands {
+        if !softcap_prefill_has(cb, gu) {
+            return Err(ModelError::Config(format!(
+                "inkling2_loop: layer {layer}: {n} experts at gate/up {gu} bits, down {d} bits, codebook {cb:?}: the prefill kernel has no {gu}-bit {cb:?} \
+                 gate/up (it has mcg at any width and mul1 at 4 and 5 bits); the pack cannot be served"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_band_the_prefill_kernel_lacks_is_refused_by_layer_and_width() {
+        let ok = [(4, 4, Codebook::Mul1, 100), (5, 4, Codebook::Mul1, 20), (3, 3, Codebook::Mcg, 8)];
+        assert!(check_prefill_bands(7, &ok).is_ok(), "mul1 at 4 and 5 bits and mcg at any width have a prefill kernel");
+        let e = check_prefill_bands(9, &[(4, 4, Codebook::Mul1, 100), (6, 5, Codebook::Mul1, 28)]).unwrap_err().to_string();
+        assert!(e.contains("layer 9") && e.contains("6 bits") && e.contains("28 experts"), "{e}");
+        assert!(check_prefill_bands(0, &[(4, 4, Codebook::Inst3, 128)]).is_err(), "3inst has no prefill kernel");
+    }
 }

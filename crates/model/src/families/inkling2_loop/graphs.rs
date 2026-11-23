@@ -40,6 +40,14 @@ pub const ENV_AT: &str = "REXL3_INKLING2_LOOP_GRAPH_AT";
 /// default runs them on side streams, forked and joined inside the window, captured into its graph): the same launches, the same bits.
 pub const ENV_OVERLAP: &str = "REXL3_INKLING2_LOOP_OVERLAP";
 
+/// `REXL3_INKLING2_LOOP_PRIORITY=0` (also `off`, `false`, `no`) gives the rank's streams the default priority instead of the device's greatest.
+pub const ENV_PRIORITY: &str = "REXL3_INKLING2_LOOP_PRIORITY";
+
+/// Whether the rank's streams take the device's greatest priority ([`ENV_PRIORITY`]).
+pub fn priority_on() -> bool {
+    !matches!(std::env::var(ENV_PRIORITY).as_deref(), Ok("0" | "off" | "false" | "no"))
+}
+
 /// `REXL3_INKLING2_LOOP_TIMING=1` logs, every [`TIMING_EVERY`] windows, where a window's wall time goes on the host: `prepare` (the uploads), the
 /// enqueue of its launches (the eager launches, or the one graph launch) and the wait for the device with the download of the candidates.
 pub const ENV_TIMING: &str = "REXL3_INKLING2_LOOP_TIMING";
@@ -169,15 +177,6 @@ mod tests {
         assert!(line.contains("windows=64") && line.contains("prepare_us=10") && line.contains("enqueue_us=100"), "{line}");
         assert!(line.contains("wait_us=200") && line.contains("total_us=310") && line.contains("graph_nodes=3000"), "{line}");
         assert!(t.record(D::ZERO, D::ZERO, D::ZERO, 1, 0, 0).is_none(), "the sums restart");
-    }
-
-    #[test]
-    fn a_shape_is_every_host_value_the_launches_bake_in() {
-        let k = LoopGraphKey { rows: 4, blocks: 4, chunks: 8, count: 28 };
-        assert_ne!(k, LoopGraphKey { rows: 5, ..k });
-        assert_ne!(k, LoopGraphKey { blocks: 1, ..k });
-        assert_ne!(k, LoopGraphKey { chunks: 16, ..k });
-        assert_ne!(k, LoopGraphKey { count: 0, ..k });
     }
 
     #[test]

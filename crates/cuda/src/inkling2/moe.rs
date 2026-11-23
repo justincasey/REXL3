@@ -102,7 +102,7 @@ fn codebook_code(cb: Codebook) -> i32 {
 }
 
 /// Whether the softcapped prefill gate/up kernel (`gb_moe_pf_gateup_softcap`) has an instantiation: mcg at every width, mul1 at 4 and 5 bits.
-fn softcap_prefill_has(cb: Codebook, bits: usize) -> bool {
+pub fn softcap_prefill_has(cb: Codebook, bits: usize) -> bool {
     match cb {
         Codebook::Mcg => true,
         Codebook::Mul1 => bits == 4 || bits == 5,
@@ -529,7 +529,7 @@ impl MoeExperts {
     /// `st` and joined back before the combine), each on its own scratch (`scratch[i]`, `own[i]`; `outs[i - 1]` is band `i`'s throwaway
     /// `out`), all writing the y of their picks into `scratch[0].y_pairs`. The chains read the same inputs and write disjoint pairs, and the
     /// one combine over all picks in slot order is the sequential path's own last step, so the bits are the sequential path's. A one-band
-    /// layer runs as [`MoeExperts::run_softcap_bands`] does. Works eagerly and under a stream capture (the forks and joins are captured).
+    /// layer runs as [`MoeExperts::run_softcap_bands`] does. `slow` is a test hook (a lane, cycles, drop the join). Works eagerly and under a stream capture (the forks and joins are captured).
     pub fn run_softcap_bands_par(
         &self,
         x: &DevBuf,
@@ -542,6 +542,7 @@ impl MoeExperts {
         outs: &mut [DevBuf],
         out: &mut DevBuf,
         lanes: &BandLanes,
+        slow: Option<(usize, i64, bool)>,
         st: &Stream,
     ) -> Result<(), CudaError> {
         let d = self.dims;
@@ -588,6 +589,15 @@ impl MoeExperts {
         let r0 = decode_chain(&d, &BandView::of_band(&self.bands[0]), x, rows, pick, wts, act, &scratch[0], &own[0].pick_local, y, out, st);
         // every lane is joined whatever happened: a captured stream left unjoined fails the capture, an eager one is left ordered
         for i in 1..nb {
+            // `slow` (tests only): lane `.0` spins `.1` cycles before its join, and with `.2` is not joined at all
+            if let Some((lane, cycles, drop_join)) = slow {
+                if lane == i - 1 {
+                    crate::graph::spin(&lanes.streams[i - 1], cycles)?;
+                    if drop_join {
+                        continue;
+                    }
+                }
+            }
             join(st, &lanes.streams[i - 1], &lanes.join[i - 1])?;
         }
         first?;
@@ -701,9 +711,9 @@ pub struct BandLanes {
 
 impl BandLanes {
     /// `n` lanes (non-blocking streams: a capture on the rank's stream must not drag the legacy default stream in).
-    pub fn new(n: usize) -> Result<Self, CudaError> {
+    pub fn new(n: usize, high: bool) -> Result<Self, CudaError> {
         Ok(Self {
-            streams: (0..n).map(|_| Stream::new_nonblocking()).collect::<Result<_, _>>()?,
+            streams: (0..n).map(|_| high.then(|| Stream::new_high_priority(true)).unwrap_or_else(Stream::new_nonblocking)).collect::<Result<_, _>>()?,
             fork: (0..n).map(|_| Event::new()).collect::<Result<_, _>>()?,
             join: (0..n).map(|_| Event::new()).collect::<Result<_, _>>()?,
         })

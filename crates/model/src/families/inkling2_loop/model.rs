@@ -197,12 +197,40 @@ struct VisitLanes {
 impl VisitLanes {
     fn new() -> Result<Self, CudaError> {
         Ok(Self {
-            s: [Stream::new_nonblocking()?, Stream::new_nonblocking()?],
+            s: [rank_stream(true)?, rank_stream(true)?],
             fork: [Event::new()?, Event::new()?],
             join: [Event::new()?, Event::new()?],
             q_ready: Event::new()?,
         })
     }
+}
+
+/// A lane of the overlap: the K branch, the V branch, or the MoE band lane `n` (band `n + 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    K,
+    V,
+    Band(usize),
+}
+
+/// A deliberate bug of the overlap, set by tests only ([`Inkling2LoopRank::set_mutant`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mutant {
+    /// `lane` spins `cycles` before its join, so a join that is missing or too weak lets the rank's stream run ahead of it; with `drop_join` the
+    /// join is not made at all (the window then reads a stale lane output: the tests must see the bits differ).
+    SlowLane { lane: Lane, cycles: i64, drop_join: bool },
+    /// A host synchronisation right after the lanes are forked, which a capture refuses: the capture fails with the lanes forked and not joined.
+    FailAfterFork,
+    /// An illegal host synchronisation whose error is ignored, right before the prologue launch of every visit (`Prologue`) or before the
+    /// split top-k (`TopK`): a capture is invalidated there, so that launch fails inside the capture with the runtime's own 900-series code.
+    InvalidateBefore(Launch),
+}
+
+/// Where [`Mutant::InvalidateBefore`] strikes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Launch {
+    Prologue,
+    TopK,
 }
 
 struct Pending {
@@ -231,6 +259,15 @@ struct RankDraft {
     tap_of: Vec<Option<usize>>,
     /// Proposals one call takes (the drafter's `max_reqs`).
     max_reqs: usize,
+}
+
+/// A stream of the rank's: of the greatest priority unless `REXL3_INKLING2_LOOP_PRIORITY=0`, so that an image encode (default priority, another
+/// thread) sharing the device cannot make a decode window wait for its kernels' blocks.
+fn rank_stream(nonblocking: bool) -> Result<Stream, CudaError> {
+    if !graphs::priority_on() {
+        return if nonblocking { Stream::new_nonblocking() } else { Stream::new() };
+    }
+    Stream::new_high_priority(nonblocking)
 }
 
 /// A zeroed buffer of `bytes`, counted in `total`.
@@ -314,6 +351,8 @@ pub struct Inkling2LoopRank {
     graph_nodes: usize,
     /// Test hook: a host synchronisation inside a capture, which the runtime refuses ([`Inkling2LoopRank::set_capture_sync_mutant`]).
     capture_sync_mutant: bool,
+    fail_commit: bool,
+    mutant: Option<Mutant>,
     timing: Option<graphs::WindowTiming>,
     /// Device bytes of the slots' state, the window records and the step buffers.
     pub buffer_bytes: u64,
@@ -444,7 +483,7 @@ impl Inkling2LoopRank {
         let own_dec: Vec<OwnScratch> = (0..max_bands).map(|_| OwnScratch::new(&moe, dec_rows)).collect::<Result<_, _>>()?;
         total += max_bands as u64 * OwnScratch::bytes_for(&moe, dec_rows) as u64;
         let band_out: Vec<DevBuf> = (1..max_bands).map(|_| alloc((dec_rows * h * 4) as u64, &mut total)).collect::<Result<_, _>>()?;
-        let lanes = BandLanes::new(max_bands - 1)?;
+        let lanes = BandLanes::new(max_bands - 1, graphs::priority_on())?;
         let mut moe_pf = PrefillScratch::new(&moe, opts.prefill_rows)?;
         moe_pf.use_parallel_plan(true);
         moe_pf.use_fused_groups(true);
@@ -465,7 +504,7 @@ impl Inkling2LoopRank {
             sched,
             d,
             w,
-            st: Stream::new()?,
+            st: rank_stream(false)?,
             stage: HostStage::new(),
             vs,
             attn_state,
@@ -495,10 +534,12 @@ impl Inkling2LoopRank {
             error: None,
             dump: None,
             graphs: WindowGraphs::from_env(graphs::ENV, graphs::ENV_AT),
-            graph_cap: Stream::new_nonblocking().ok(),
+            graph_cap: rank_stream(true).ok(),
             chunk_cap: graphs::chunk_cap(opts_max_context),
             graph_nodes: 0,
             capture_sync_mutant: false,
+            fail_commit: false,
+            mutant: None,
             timing: std::env::var(graphs::ENV_TIMING).is_ok_and(|v| !v.is_empty() && v != "0").then(graphs::WindowTiming::default),
             buffer_bytes: total,
         };
@@ -653,8 +694,20 @@ impl Inkling2LoopRank {
     }
 
     /// Applies the commits of the last window (see the module doc). Must run before anything uploads a new row plan.
+    ///
+    /// The commits are taken before the work and `commit` has already advanced each slot's length, so a failure of the work leaves slots whose
+    /// conv, ring and drafter state is behind their length, with nothing left to retry: it is [`ModelError::StateLost`] (fatal, as the Qwen
+    /// family's), not an error of whichever request called next.
     fn apply_pending(&mut self) -> Result<(), ModelError> {
         let Some(p) = self.pending.take() else { return Ok(()) };
+        self.apply_commits(p).map_err(|e| {
+            ModelError::StateLost(format!(
+                "the commits of the last window could not be applied ({e}): the slots' conv, ring and drafter state is behind their lengths"
+            ))
+        })
+    }
+
+    fn apply_commits(&mut self, p: Pending) -> Result<(), ModelError> {
         // the drafter takes the kept rows' taps now: the window's are still in the buffer (the next step overwrites them)
         let feed: Vec<CommitSeg> = p
             .segs
@@ -676,6 +729,9 @@ impl Inkling2LoopRank {
         }
         if cds.is_empty() {
             return Ok(());
+        }
+        if std::mem::take(&mut self.fail_commit) {
+            return Err(ModelError::Cuda(CudaError(9)));
         }
         let h = self.d.hidden;
         self.stage.upload(&mut self.keep, &keep, &self.st)?;
@@ -712,6 +768,11 @@ impl Inkling2LoopRank {
     /// Waits for the device; returns the first error a call that could not return one recorded.
     pub fn flush(&mut self) -> Result<(), ModelError> {
         self.stage.sync(&self.st)?;
+        // the drafter's staging buffers are released only by a sync: a window or a chunk the drafter was fed from, with no proposal after it,
+        // would keep them (and allocate afresh at every upload) for ever
+        if let Some(dr) = self.draft.as_mut() {
+            dr.d.sync(&self.st)?;
+        }
         match self.error.take() {
             Some(e) => Err(e),
             None => Ok(()),
@@ -786,6 +847,7 @@ impl Inkling2LoopRank {
         let core_end = core_start + c.loop_cfg.core_layers();
         let passes = c.loop_cfg.passes;
         let par = window && self.overlap;
+        let mutant = self.mutant;
         let (vl, lctl, lws) = (&self.vlanes, &mut self.lane_ctl, &mut self.lane_ws);
         let mut planes = dump_ops.map(|_| Planes::default());
         let mut taps = self.draft.as_mut().map(|d| (&mut d.taps, &d.tap_of));
@@ -883,6 +945,9 @@ impl Inkling2LoopRank {
             if par {
                 fork(st, &vl.s[0], &vl.fork[0])?;
                 fork(st, &vl.s[1], &vl.fork[1])?;
+                if mutant == Some(Mutant::FailAfterFork) {
+                    st.sync()?;
+                }
             }
             if vis.messages {
                 // the controllers of the q, k and v inputs: independent chains over the same mix, one a lane in a window
@@ -924,8 +989,18 @@ impl Inkling2LoopRank {
                 wait(s1, &vl.q_ready)?;
                 exl3_project(&lw.gate, &b.xq, &mut b.gb, n, Exl3Out::Bf16, ws1, s1)?;
                 linear(&b.xq, h, &lw.sink, &mut b.sb, nh, n, h, nh, LinOut::Bf16, s1)?;
-                join(st, s0, &vl.join[0])?;
-                join(st, s1, &vl.join[1])?;
+                for (lane, stream, ev) in [(Lane::K, s0, &vl.join[0]), (Lane::V, s1, &vl.join[1])] {
+                    let mut drop_join = false;
+                    if let Some(Mutant::SlowLane { lane: l, cycles, drop_join: d }) = mutant {
+                        if l == lane {
+                            gb_cuda::graph::spin(stream, cycles)?;
+                            drop_join = d;
+                        }
+                    }
+                    if !drop_join {
+                        join(st, stream, ev)?;
+                    }
+                }
             } else {
                 exl3_project(&lw.wq, &b.xq, &mut b.qb, n, Exl3Out::Bf16, &mut b.ws, st)?;
                 exl3_project(&lw.gate, &b.xq, &mut b.gb, n, Exl3Out::Bf16, &mut b.ws, st)?;
@@ -958,6 +1033,9 @@ impl Inkling2LoopRank {
                 v_conv: &lw.v_conv,
             };
             if window {
+                if mutant == Some(Mutant::InvalidateBefore(Launch::Prologue)) {
+                    let _ = st.sync();
+                }
                 vs.prologue(v, &aw, &proj, &self.rows, &self.table, &mut self.ascr, st)?;
             } else {
                 {
@@ -1017,6 +1095,10 @@ impl Inkling2LoopRank {
                         &mut self.band_out,
                         &mut b.part,
                         &self.lanes,
+                        match mutant {
+                            Some(Mutant::SlowLane { lane: Lane::Band(n), cycles, drop_join }) => Some((n, cycles, drop_join)),
+                            _ => None,
+                        },
                         st,
                     )?;
                 } else {
@@ -1089,6 +1171,9 @@ impl Inkling2LoopRank {
         let (st, b) = (&self.st, &mut self.b);
         let x = if from_xq { &b.xq } else { &b.h_rows };
         vocab::unembed_exl3(&self.w.unembed, x, &mut b.logits, m, &mut b.ws, st)?;
+        if self.mutant == Some(Mutant::InvalidateBefore(Launch::TopK)) {
+            let _ = st.sync();
+        }
         vocab::topk_split(&b.logits, vocab::EXL3_COLUMNS, vocab::EXL3_COLUMNS, count, m, &mut b.tpart, &mut b.tvals, &mut b.tids, st)?;
         Ok(())
     }
@@ -1308,8 +1393,28 @@ impl Inkling2LoopRank {
     }
 
     /// Switches the side-stream overlap of independent chains on or off for the windows that follow (the same bits either way).
+    ///
+    /// A captured graph holds the structure it was captured with (side streams or none), so a change drains the stream and forgets every
+    /// graph: the next sighting of a shape captures it again under the new setting.
     pub fn set_overlap(&mut self, on: bool) {
-        self.overlap = on;
+        if self.overlap != on {
+            self.overlap = on;
+            if let Err(e) = self.st.sync() {
+                self.error.get_or_insert(e.into());
+            }
+            self.graphs.clear();
+        }
+    }
+
+    /// Test hook: the next [`Inkling2LoopRank::apply_pending`] with something to commit fails with a retryable CUDA code after the drafter was
+    /// fed.
+    pub fn inject_commit_failure(&mut self) {
+        self.fail_commit = true;
+    }
+
+    /// Test hook ([`Mutant`]): a deliberate bug of the overlap, so the tests can show they notice it. Never set in serving.
+    pub fn set_mutant(&mut self, m: Option<Mutant>) {
+        self.mutant = m;
     }
 
     pub fn graphs_on(&self) -> bool {
@@ -1534,6 +1639,16 @@ impl Inkling2LoopRank {
     /// The drafter's committed length of `slot` (None without a drafter).
     pub fn draft_len(&self, slot: usize) -> Option<usize> {
         self.draft.as_ref().map(|d| d.d.kv.book(slot).len)
+    }
+
+    /// Host buffers the drafter's staging holds for copies that may still be queued (tests: none after a [`Inkling2LoopRank::flush`]).
+    pub fn draft_staged(&self) -> Option<usize> {
+        self.draft.as_ref().map(|d| d.d.staged())
+    }
+
+    /// Host buffers the rank's own staging holds (tests: none after a [`Inkling2LoopRank::flush`]).
+    pub fn staged(&self) -> usize {
+        self.stage.queued()
     }
 
     /// The drafter itself (tests: its state against a reference).
