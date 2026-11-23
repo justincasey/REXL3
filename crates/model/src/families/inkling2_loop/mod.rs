@@ -11,8 +11,8 @@
 //! * [`vision`]: the image path (preprocessing, the EXL3 vision tower as the image encoder, the splice of its rows into a prefill chunk).
 //!
 //! * [`engine`], [`backend`]: the boot (the TP1 memory plan, the capacity line, the rank, the engine) and the backend over the one
-//!   rank. Text and images, with a prefix cache for text (`model/snapshot.rs`: snapshot and restore of a slot's rings, conv state and
-//!   pages); no drafts: each is refused by name when asked for.
+//!   rank. Text and images, with the block drafter and a prefix cache for both (`model/snapshot.rs`: snapshot and restore of a slot's
+//!   rings, conv state and pages); a tensor-parallel group, `--prefix-cache pool`, `--spec mtp` and `--draft DIR` are refused by name.
 //!
 //! [`REQUIRED`] names the components the engine runs on; each moves into `family::BUILT_COMPONENTS` in the commit that lands it, with
 //! its oracle comparison, and `build` refuses by name while one is missing (`REXL3_ALLOW_UNGATED_COMPONENTS=1` is the bring-up

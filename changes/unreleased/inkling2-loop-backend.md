@@ -1,22 +1,22 @@
 ## New features and improvements
 
 - Added the serving backend of the Inkling 2 Mini family: prompts are sliced on an absolute grid of the prefill chunk, each slot's
-  window and commit are tracked, and a failed call is answered with NaN rows and a latched error the engine reads. The Mini serves
-  text without drafts and without a prefix cache; the backend reports neither.
+  window and commit are tracked, and a failed call is answered with NaN rows and a latched error the engine reads. The backend
+  carries the image splices, the block drafter's proposals and the prefix cache's snapshots, restores and releases (added by the changes below).
 - Added the boot of the Inkling 2 Mini engine: the one-rank memory plan (KV pool in int8 pages, per-slot state, step buffers), its
-  capacity line, and the engine over the rank. A drafter, the vision tower, a prefix cache and a tensor-parallel group are each refused
-  by name when asked for. The kernels (mixed-width experts, dense EXL3, attention, the attention-residual mix and the loop
+  capacity line, and the engine over the rank. A tensor-parallel group, `--prefix-cache pool`, an MTP head (`--spec mtp`) and `--draft DIR` are
+  each refused by name when asked for. The kernels (mixed-width experts, dense EXL3, attention, the attention-residual mix and the loop
   controllers), the short convolutions and the 48-visit forward are listed as built, each after its oracle comparison on the real
   pack; a component that is required and not built still stops the build by name, and `REXL3_ALLOW_UNGATED_COMPONENTS=1` stays the
   one bring-up override, which names the ungated components at boot.
 
 ## Known issues
 
-- Single stream only in practice: no drafts and no prefix cache for this family yet.
+- The vision tower, the block drafter and the prefix cache are served (see their own entries); `--prefix-cache pool` and a tensor-parallel group are not.
 - Connected the Inkling 2 Mini image tower to the serving path: with images on, the engine loads the tower after the rank's weights
   (its weights and encode buffers come out of the memory plan, and the features of the images in flight are held back), publishes
   the encoder once the engine exists, and splices each image's 2,304-wide feature rows over its placeholder rows in the prefill
-  chunks that meet it. A pack without the tower refuses images by name; `--no-vision` is unchanged.
+  chunks that meet it. A pack without the tower's tensors is refused by name (the loader binds them whether or not images are served).
 - The Inkling 2 Mini memory plan prices the image tower's encode buffers from the measured allocation of a loaded tower (568.5 MiB at the
   4,096-token cap) instead of an estimate that was 27 MiB short.
 - The Inkling 2 Mini plan now prices the weights the loader holds to the byte (the 4-byte codebook marker each EXL3 group carries on disk

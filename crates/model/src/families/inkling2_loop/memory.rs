@@ -13,8 +13,8 @@
 //!   the hidden-wide attention and MoE outputs): 48 visits, 1,916,928 B.
 //! * **Window records**: the raw conv inputs of a verify window's rows, from which `commit` advances the conv state by the rows kept.
 //! * **The drafter** (when it drafts): per slot its two local layers' bf16 rings and `f_rnn`; its global layer on the pages (above).
-//! * **Step buffers**: the host-derivable buffers of [`step_items`]. Kernel-private scratch that does not exist yet is named in
-//!   [`UNPRICED`] and covered by [`ACTIVATION_RESERVE`] until its lane lists it.
+//! * **Step buffers**: the buffers of [`step_items`], each named; what varies (graph captures, the first requests' pages) is [`UNPRICED`]
+//!   and held by [`ACTIVATION_RESERVE`].
 //! * **Weights** are not in the profile (the planner takes them from the pack): [`super::weights`] gives them per component.
 //! * **Vision**: the tower's weights, one encode's buffers and one image's features at the largest image.
 
@@ -73,14 +73,11 @@ pub const VISIT_STATE_SLACK: u64 = 382 << 20;
 /// 2,267 MiB at the bootstrap profile against 2,219 MiB of the items listed here.
 pub const SMALL_STEP_BUFFERS: u64 = 48 << 20;
 
-/// Buffers the plan does not price, and why: the drafter's per-proposal scratch (no drafter is served), and the CUDA graphs of the decode
-/// windows, which are captured as windows are first seen and move the device's free memory by a few hundred MiB either way (measured:
-/// +275 MiB and -393 MiB at the first capture, and 1.5 GiB less MemAvailable after the first requests at the `max` profile): both are held
-/// by [`ACTIVATION_RESERVE`], the variable part.
-pub const UNPRICED: &[&str] = &[
-    "the drafter's per-proposal scratch (no drafter is served)",
-    "CUDA graph capture workspaces and the pages the first requests touch (variable: held by the reserve)",
-];
+/// Buffers the plan does not price, and why: the CUDA graphs of the decode windows, which are captured as windows are first seen and move
+/// the device's free memory by a few hundred MiB either way (measured: +275 MiB and -393 MiB at the first capture, and 1.5 GiB less
+/// MemAvailable after the first requests at the `max` profile), and the pages the first requests touch: both are held by
+/// [`ACTIVATION_RESERVE`], the variable part. The drafter's scratch is priced ([`draft_scratch_bytes`]).
+pub const UNPRICED: &[&str] = &["CUDA graph capture workspaces and the pages the first requests touch (variable: held by the reserve)"];
 
 /// Rounds up to a multiple of 8 elements (a 16-byte row boundary in bf16).
 fn pad8(n: usize) -> u64 {
@@ -173,7 +170,7 @@ pub fn window_record_items(cfg: &Inkling2LoopConfig) -> Vec<(&'static str, u64)>
 }
 
 /// The step's device buffers, by name, at the serving settings: a prefill chunk of `opts.prefill_rows` rows and a window of
-/// `opts.window_rows` rows (`rows` below is the larger). Buffers that depend on kernels not built yet are [`UNPRICED`].
+/// `opts.window_rows` rows (`rows` below is the larger). What varies is [`UNPRICED`].
 pub fn step_items(cfg: &Inkling2LoopConfig, opts: &MemoryOptions) -> Result<Vec<(&'static str, u64)>, MemoryError> {
     let d = Dims::from_config(cfg);
     let (p, w) = (opts.prefill_rows as u64, opts.window_rows as u64);
@@ -500,11 +497,20 @@ mod tests {
         );
         // every fixed item is priced, so the reserve is the priced buffers and a full window of history plus the variable part
         assert_eq!(p.engine_reserve_bytes(), step + p.window_record_bytes() + ACTIVATION_RESERVE);
-        assert!((3.5..4.2).contains(&(step as f64 / GIB)), "{}", step as f64 / GIB);
+        // the items are named: removing or renaming one is a change the test sees
+        let names: Vec<&str> = step_items(&c, &o).unwrap().iter().map(|x| x.0).collect();
+        assert_eq!(
+            names,
+            [
+                "ids", "residual", "mix", "qkv_proj", "k_proj", "v_proj", "attn_out", "prefill_kv_record", "branch_out", "conv_out", "router",
+                "moe_decode", "moe_prefill", "h_rows", "logits", "topk_partials", "topk_out", "loop_dest", "loop_msg", "branch_partial",
+                "attention_scratch", "controller_scratch", "row_descriptors", "visit_state_slack", "exl3_workspaces_and_small_buffers",
+                "draft_taps", "draft_scratch"
+            ]
+        );
         // the taps of the widest step: 4 features of 2,304 per row
         let taps = step_items(&c, &o).unwrap().iter().find(|x| x.0 == "draft_taps").unwrap().1;
         assert_eq!(taps, 4096 * 4 * 2304 * 2);
-        assert!(!UNPRICED.is_empty());
     }
 
     /// The drafter's bytes at the bootstrap plan (4 slots, 4,100 pages, a 262,144-token window, 4,096-row chunks) against what the engine

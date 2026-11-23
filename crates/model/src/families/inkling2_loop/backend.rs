@@ -8,8 +8,9 @@
 //!
 //! **Prefix cache.** A slice ends at the first of the engine's cuts it would pass, so a snapshot is the state between two chunks (the
 //! chunking moves no bit); the rank copies its state into a snapshot slot and holds the slot's pages by reference
-//! (`model/snapshot.rs`), and a restore starts a slot over from one. The Mini serves without drafts: the backend proposes none, and
-//! `engine::build` refuses a drafter by name. The rank is reached through [`LoopRank`], the calls this backend makes of it, so the
+//! (`model/snapshot.rs`), and a restore starts a slot over from one. **Drafts.** With the block drafter attached the backend proposes a
+//! block per stream and the engine verifies it in the ordinary window (see `backend_spec_tests.rs`); `engine::build` refuses only an MTP
+//! head and a pool-page cache. The rank is reached through [`LoopRank`], the calls this backend makes of it, so the
 //! slicing and the bookkeeping are tested on the host against a recording rank.
 
 use super::memory::{MAX_CANDIDATES, SLOT_WINDOW_ROWS};

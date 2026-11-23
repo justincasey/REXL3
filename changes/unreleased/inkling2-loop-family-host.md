@@ -4,9 +4,5 @@
   24-layer mixture-of-experts model whose middle twelve layers run three times (48 layer visits a token) on one rank, with EXL3
   weights whose width differs per tensor (4- and 5-bit routed experts, 6-bit attention, unembed and vision, a 4-bit block drafter).
   The family probes a pack, parses and validates its config (the loop, the drafter's taps over visits), binds every tensor with its
-  width read from its own trellis, and plans its memory on one rank. The family does not serve yet: `build` refuses by name until its
-  kernels and the loop assembly land.
-
-## Known issues
-
-- The family still refuses to build by name: its kernels are separate changes and the loop assembly is not written yet.
+  width read from its own trellis, and plans its memory on one rank. Its kernels, the forward, the drafter, the vision tower and the prefix cache
+  arrived as the changes listed beside this one.

@@ -5,8 +5,8 @@
   snapshot slots; the 8 global visits' int8 pages are held by reference and the partial last page is copied on a restore), and a new
   request resumes from the longest stored prefix. The snapshot slots and the cache's pages come out of what the KV pool leaves spare
   (the window rule: the pages of one full window first, then `max(8, 4 x slots)` snapshot slots), and the capacity line reports them
-  (`prefix_entries`, `prefix_pages`, `prefix_gib`, `prefix_reach_tokens`). A cache with a drafter and a pool-page cache
-  (`--prefix-cache pool`) are refused by name.
+  (`prefix_entries`, `prefix_pages`, `prefix_gib`, `prefix_reach_tokens`). A pool-page cache (`--prefix-cache pool`) is refused by name; the cache works with the
+  block drafter (its rings and `f_rnn` ride in the snapshot).
 - The cache serves prompts with images too: a prompt's key replaces each image's placeholder run with tokens derived from the image's
   content, a cut is never inside an image, and a restore skips the images before it and splices the later ones at their rows, whatever
   the chunk grid. The tower's weights and reserve come out of the spare memory before the cache is carved.

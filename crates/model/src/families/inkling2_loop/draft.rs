@@ -7,8 +7,8 @@
 //! own `suh` / `svh`; the two Markov projections with a bf16 bias) as the trellis, the fp16 scales and the bias values. Nothing is
 //! converted or fused here: the unembed fold (`hidden_out` into the target's EXL3 unembed, UNKNOWN-17) happens on the device at upload.
 //!
-//! What this file does not do: wire the drafter into the rank and the engine (the target forward writes the four taps, the engine's
-//! spec loop proposes, verifies and commits); that follows the loop assembly.
+//! The rank and the engine wire the result in (the target forward writes the four taps, the engine's spec loop proposes, verifies and
+//! commits): this file is the host half only, the geometry check and the read of the pack's drafter.
 
 use super::bind::{Drafter, DraftLayer, Linear, Tensor};
 use super::config::Inkling2LoopConfig;
