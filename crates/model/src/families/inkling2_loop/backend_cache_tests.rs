@@ -265,7 +265,8 @@ fn engine(mutant: Mutant, units: usize, chunk: usize, cache: bool) -> (Engine<In
     let sim = Rc::new(RefCell::new(Sim::new(mutant, pages)));
     let mut backend = Inkling2LoopBackend::new(SimRank(sim.clone()), chunk, SLOTS, 8).unwrap();
     if cache {
-        let budget = CacheBudget { snapshot_slots: units, page_blocks: units * 8, snapshot_bytes: SNAP_BYTES, page_bytes: 4_227_072 };
+        let budget =
+            CacheBudget { snapshot_slots: units, page_blocks: units * 8, snapshot_bytes: SNAP_BYTES, page_bytes: 4_227_072 };
         backend = backend.with_prefix_cache(11, budget).unwrap();
     }
     let cfg = EngineConfig { max_rows: 8, max_drafts: 7, cost: CostModel::from_table(vec![(1, 1.0), (8, 1.0)]), drafting: false };
@@ -341,7 +342,10 @@ fn a_cached_reply_equals_the_uncached_one_below_at_and_above_the_window_and_at_t
         assert_eq!(copies > 0, (n - TAIL) % PAGE != 0, "n={n}: {copies} partial page copies");
         // the same prompt sampled: its own end cut is stored by now, so it resumes from there (or the shared one)
         let sampled = run(&mut e, vec![request(b.clone(), true, 0.8)]).remove(0);
-        assert!(sampled.cached_tokens >= n - TAIL && same(&sampled, &reference(&b, 700, 0.8)), "n={n}: the sampled cached reply differs");
+        assert!(
+            sampled.cached_tokens >= n - TAIL && same(&sampled, &reference(&b, 700, 0.8)),
+            "n={n}: the sampled cached reply differs"
+        );
         let again = run(&mut e, vec![request(a.clone(), true, 0.0)]).remove(0);
         assert!(same(&again, &cold) && again.cached_tokens > 0, "n={n}: a warm repeat");
         let st = e.prefix_stats();

@@ -45,8 +45,9 @@ fn open(snapshots: usize) -> Option<Inkling2LoopRank> {
         eprintln!("REXL3_INKLING2_LOOP_DIR unset: not run");
         return None;
     };
-    let cfg = Inkling2LoopConfig::from_json(&serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap())
-        .unwrap();
+    let cfg =
+        Inkling2LoopConfig::from_json(&serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap())
+            .unwrap();
     let w = load_pack(&cfg, &dir).unwrap();
     let opts = ModelOptions { slots: 4, kv_pages: KV_PAGES, max_context: 16384, prefill_rows: 2048, window_rows: 8 };
     let mut rank = Inkling2LoopRank::new(cfg, w, opts).unwrap();
@@ -76,7 +77,15 @@ fn batch(slot: usize, toks: &[u32], first: usize) -> RowBatch {
 }
 
 /// `toks[from..to]` on `slot` in chunks of `width` rows (a prefill from 0 begins the slot); the candidates of the last row when asked.
-fn prefill(rank: &mut Inkling2LoopRank, slot: usize, toks: &[u32], from: usize, to: usize, width: usize, want: bool) -> Option<Candidates> {
+fn prefill(
+    rank: &mut Inkling2LoopRank,
+    slot: usize,
+    toks: &[u32],
+    from: usize,
+    to: usize,
+    width: usize,
+    want: bool,
+) -> Option<Candidates> {
     if from == 0 {
         rank.begin_slot(slot).unwrap();
     }
@@ -153,12 +162,26 @@ fn assert_state(what: &str, a: &SlotState, b: &SlotState) {
 }
 
 fn assert_cands(what: &str, a: &Candidates, b: &Candidates) {
-    assert!(a == b, "{what}: candidates differ (ids {:?} vs {:?}; vals {:?} vs {:?})", &a.ids[..4], &b.ids[..4], &a.vals[..4], &b.vals[..4]);
+    assert!(
+        a == b,
+        "{what}: candidates differ (ids {:?} vs {:?}; vals {:?} vs {:?})",
+        &a.ids[..4],
+        &b.ids[..4],
+        &a.vals[..4],
+        &b.vals[..4]
+    );
 }
 
 /// One scenario: a cold prefill of `toks[..total]` that snapshots at `cut` (chunks of `cold` rows), then the restored slot's rest of the
 /// prefill (chunks of `resumed` rows) and four decode steps against it. Returns the digests for the record.
-fn scenario(rank: &mut Inkling2LoopRank, toks: &[u32], cut: usize, total: usize, cold: usize, resumed: usize) -> (String, String, String) {
+fn scenario(
+    rank: &mut Inkling2LoopRank,
+    toks: &[u32],
+    cut: usize,
+    total: usize,
+    cold: usize,
+    resumed: usize,
+) -> (String, String, String) {
     let baseline = rank.free_pages();
     // the cold run: slot 0
     prefill(rank, 0, toks, 0, cut, cold, false);
@@ -362,7 +385,9 @@ fn prefix_restore_after_eviction() {
     let e = rank.restore_prefix(1, sa, &pa, cut).unwrap_err().to_string();
     assert!(e.contains("not held"), "{e}");
     assert_eq!((rank.free_pages(), rank.held_snapshots()), (baseline, 0), "pages or snapshot slots leaked");
-    println!("LOOP_PFX_eviction cut {cut} restores 3 after_reuse after_eviction after_refill identical pages_returned {baseline}");
+    println!(
+        "LOOP_PFX_eviction cut {cut} restores 3 after_reuse after_eviction after_refill identical pages_returned {baseline}"
+    );
 }
 
 /// The candidates of row `r` of a multi-row window, as a one-row result.

@@ -19,7 +19,7 @@
 //! The fixed bytes of a slot are [`super::super::memory::snapshot_bytes`]: 168,919,040 B of rings and 1,916,928 B of conv state,
 //! 170,835,968 B, checked against the plan at [`Inkling2LoopRank::enable_snapshots`].
 
-use super::{DevBuf, Inkling2LoopRank, ModelError, KvError};
+use super::{DevBuf, Inkling2LoopRank, KvError, ModelError};
 use crate::families::inkling2_loop::memory;
 use gb_cuda::inkling2::conv;
 use gb_cuda::inkling2_attn::{LayerKind, Ring};
@@ -95,7 +95,9 @@ impl Inkling2LoopRank {
         let bytes = self.snapshot_bytes();
         let priced = memory::snapshot_bytes(&self.cfg, false);
         if bytes as u64 != priced {
-            return Err(ModelError::Config(format!("inkling2_loop: a snapshot holds {bytes} bytes, the memory model priced {priced}")));
+            return Err(ModelError::Config(format!(
+                "inkling2_loop: a snapshot holds {bytes} bytes, the memory model priced {priced}"
+            )));
         }
         let total = slots
             .checked_mul(bytes)
@@ -205,9 +207,15 @@ impl Inkling2LoopRank {
                 let (src, dst) = match self.tables.alloc_block(slot) {
                     Ok(b) => (pages[full] as usize, b as usize),
                     Err(KvError::OutOfPages { .. }) => {
-                        return Err(ModelError::Request(format!("slot {slot}: the KV pool has no page for the restored prefix's last page")))
+                        return Err(ModelError::Request(format!(
+                            "slot {slot}: the KV pool has no page for the restored prefix's last page"
+                        )))
                     }
-                    Err(e) => return Err(ModelError::Request(format!("slot {slot}: no page for the restored prefix's last page: {e:?}"))),
+                    Err(e) => {
+                        return Err(ModelError::Request(format!(
+                            "slot {slot}: no page for the restored prefix's last page: {e:?}"
+                        )))
+                    }
                 };
                 for v in 0..self.d.visits {
                     if let Some(kv) = self.vs.pages_mut(v) {
@@ -236,7 +244,10 @@ impl Inkling2LoopRank {
                 *h = None;
                 self.tables.release_pages(pages);
             }
-            _ => eprintln!("rexl3 level=warn event=inkling2_loop_release_not_held snapshot={snap} pages={} (nothing let go)", pages.len()),
+            _ => eprintln!(
+                "rexl3 level=warn event=inkling2_loop_release_not_held snapshot={snap} pages={} (nothing let go)",
+                pages.len()
+            ),
         }
     }
 
@@ -295,7 +306,9 @@ impl Inkling2LoopRank {
         }
         let mut conv = Vec::new();
         for v in 0..lay.visits {
-            for (buf, per) in [(&self.vs.conv(v).buf, lay.kv_conv), (&self.attn_state[v], lay.out_conv), (&self.mlp_state[v], lay.out_conv)] {
+            for (buf, per) in
+                [(&self.vs.conv(v).buf, lay.kv_conv), (&self.attn_state[v], lay.out_conv), (&self.mlp_state[v], lay.out_conv)]
+            {
                 let mut a = vec![0u8; per];
                 buf.download_range(slot * per, &mut a)?;
                 conv.extend(a);
