@@ -641,7 +641,7 @@ int launch_gateup(const GuArgs& a, cudaStream_t st) {
 // on the GB10 (4,096-row chunks of the real pack): the MoE of a layer 16.5 -> 15.4 ms (4 bits), no gain at 5 bits (the same blocks 17.2 -> 17.3 ms, and
 // the width the Small's prefill runs is not touched: that codebook is mcg), one tile a block (four to an item) slower (a 32K prefill 2,202 against 2,387 tok/s).
 template <int K2, int CB>
-constexpr bool kSplitItems = K2 == 8 && CB == 2;
+constexpr bool kSplitItems = (K2 == 8 || K2 == 10) && CB == 2;
 
 template <int K2, int CB, int ACT>
 int launch_gateup_split(const GuArgs& a, cudaStream_t st) {
