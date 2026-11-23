@@ -273,6 +273,87 @@ enum Source<'a, 'b> {
     Exl3 { group: &'a mut LoadGroup<'b>, bias: BiasMode },
 }
 
+/// A batch whose inputs are on the device ([`Inkling2VisionTower::stage`]): what [`Inkling2VisionTower::run`] needs.
+#[derive(Clone, Debug)]
+pub struct Staged {
+    rows: usize,
+    tokens: usize,
+    image_tokens: Vec<usize>,
+    cu: Vec<i32>,
+    max_len: usize,
+}
+
+impl Staged {
+    /// Tokens of the whole batch (the rows of [`Inkling2VisionTower::features`] that are valid).
+    pub fn tokens(&self) -> usize {
+        self.tokens
+    }
+}
+
+/// `qkv[row0 .. row0 + rows] = rope(bf16(acc + bias))` from the fused fp32 projection `acc` `[rows, 3072]` (q, k, v side by side): the
+/// Small's tower. `bias` bf16 `[3072]`, or `None` when `acc` already holds it. `meta` and `qkv` cover every row of the batch.
+pub fn qkv_post(
+    acc: &DevBuf,
+    bias: Option<&DevBuf>,
+    meta: &DevBuf,
+    inv_freq: &DevBuf,
+    qkv: &mut DevBuf,
+    row0: usize,
+    rows: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if acc.bytes() < rows * 3 * WIDTH * 4 || qkv.bytes() < (row0 + rows) * 3 * WIDTH * 2 || meta.bytes() < (row0 + rows) * 16 {
+        return Err(super::INVALID);
+    }
+    unsafe {
+        check(ffi::gb_inkling2_vis_qkv_post(
+            acc.ptr(),
+            bias.map_or(core::ptr::null(), |b| b.ptr() as *const _),
+            meta.ptr(),
+            inv_freq.ptr(),
+            qkv.ptr(),
+            row0 as i32,
+            rows as i32,
+            st.raw(),
+        ))
+    }
+}
+
+/// [`qkv_post`] from three fp32 projections `q`, `k`, `v` of `[rows, 1024]` (row stride `lda` >= 1,024): the Mini's three EXL3 outputs.
+pub fn qkv_post3(
+    q: &DevBuf,
+    k: &DevBuf,
+    v: &DevBuf,
+    lda: usize,
+    bias: Option<&DevBuf>,
+    meta: &DevBuf,
+    inv_freq: &DevBuf,
+    qkv: &mut DevBuf,
+    row0: usize,
+    rows: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let need = rows.saturating_sub(1) * lda * 4 + WIDTH * 4;
+    if lda < WIDTH || [q, k, v].iter().any(|b| b.bytes() < need) || qkv.bytes() < (row0 + rows) * 3 * WIDTH * 2 || meta.bytes() < (row0 + rows) * 16 {
+        return Err(super::INVALID);
+    }
+    unsafe {
+        check(ffi::gb_inkling2_vis_qkv_post3(
+            q.ptr(),
+            k.ptr(),
+            v.ptr(),
+            lda as i32,
+            bias.map_or(core::ptr::null(), |b| b.ptr() as *const _),
+            meta.ptr(),
+            inv_freq.ptr(),
+            qkv.ptr(),
+            row0 as i32,
+            rows as i32,
+            st.raw(),
+        ))
+    }
+}
+
 fn up(v: &[u16]) -> Result<DevBuf, String> {
     DevBuf::from_slice(v).map_err(|e| format!("vision weight upload: {e:?}"))
 }
@@ -551,9 +632,10 @@ impl Inkling2VisionTower {
         &self.s.feats
     }
 
-    /// Encode `images` (asynchronous on `st`); returns the total tokens, whose rows are [`Self::features`]. Refused (`CudaError(1)`,
-    /// nothing launched) when the batch exceeds the scratch or an image's patches do not match its grid.
-    pub fn encode(&mut self, images: &[TowerImage<'_>], st: &Stream) -> Result<usize, CudaError> {
+    /// Validate a batch and upload its inputs (the patches, the per-row tables, the image offsets); synchronises `st` first, because the
+    /// uploads are synchronous and must not overtake work still queued on the scratch. Refused (`CudaError(1)`, nothing uploaded) when the
+    /// batch exceeds the scratch or an image's patches do not match its grid. [`Self::run`] then queues the tower's launches.
+    pub fn stage(&mut self, images: &[TowerImage<'_>], st: &Stream) -> Result<Staged, CudaError> {
         let rows: usize = images.iter().map(TowerImage::tower_rows).sum();
         let tokens: usize = images.iter().map(TowerImage::tokens).sum();
         if images.is_empty()
@@ -572,12 +654,31 @@ impl Inkling2VisionTower {
                 at += 1;
             }
         }
-        st.sync()?; // the synchronous uploads below must not overtake work still queued on the scratch
+        st.sync()?;
         let s = &mut self.s;
         s.patches.upload(&padded)?;
         s.meta.upload(&plan.meta)?;
         s.prow.upload(&plan.prow)?;
         s.cu.upload(&plan.cu)?;
+        Ok(Staged { rows, tokens, image_tokens: images.iter().map(TowerImage::tokens).collect(), cu: plan.cu, max_len: plan.max_len })
+    }
+
+    /// Encode `images` (asynchronous on `st`); returns the total tokens, whose rows are [`Self::features`]. [`Self::stage`] then
+    /// [`Self::run`].
+    pub fn encode(&mut self, images: &[TowerImage<'_>], st: &Stream) -> Result<usize, CudaError> {
+        let staged = self.stage(images, st)?;
+        self.run(&staged, st)?;
+        Ok(staged.tokens)
+    }
+
+    /// The tower's launches over a staged batch: only kernel launches on `st`, no host synchronisation and no allocation, so a graph can
+    /// capture them and replay them over the same staged inputs (the replay gives the eager launches' bits).
+    pub fn run(&mut self, staged: &Staged, st: &Stream) -> Result<(), CudaError> {
+        let (rows, patches) = (staged.rows, MERGE * MERGE * staged.tokens);
+        if rows > self.max_rows {
+            return Err(super::INVALID);
+        }
+        let s = &mut self.s;
         let w = WIDTH;
         let out_hidden = self.out_hidden;
         let rv = |b: &DevBuf, row: usize, width: usize, elem: usize, n: usize| b.subview(row * width * elem, n * width * elem);
@@ -612,22 +713,10 @@ impl Inkling2VisionTower {
             for r0 in (0..rows).step_by(c) {
                 let n = c.min(rows - r0);
                 let x = rv(&s.normed, r0, w, 2, n);
-                let bqkv = l.bqkv.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _);
                 match &l.qkv {
                     Qkv::Fused(wqkv) => {
                         linear(&x, w, wqkv, &mut s.acc, 3 * w, n, w, 3 * w, LinOut::F32, st)?;
-                        unsafe {
-                            check(ffi::gb_inkling2_vis_qkv_post(
-                                s.acc.ptr(),
-                                bqkv,
-                                s.meta.ptr(),
-                                self.inv_freq.ptr(),
-                                s.qkv.ptr(),
-                                r0 as i32,
-                                n as i32,
-                                st.raw(),
-                            ))?;
-                        }
+                        qkv_post(&s.acc, l.bqkv.as_ref(), &s.meta, &self.inv_freq, &mut s.qkv, r0, n, st)?;
                     }
                     Qkv::Split(parts) => {
                         // three [n, 1024] fp32 projections one after another in `acc`
@@ -636,21 +725,8 @@ impl Inkling2VisionTower {
                             let mut y = s.acc.subview(j * bytes, bytes);
                             exl3_project(part, &x, &mut y, n, Exl3Out::F32, &mut s.ws, st)?;
                         }
-                        unsafe {
-                            check(ffi::gb_inkling2_vis_qkv_post3(
-                                s.acc.ptr_at(0),
-                                s.acc.ptr_at(bytes),
-                                s.acc.ptr_at(2 * bytes),
-                                w as i32,
-                                bqkv,
-                                s.meta.ptr(),
-                                self.inv_freq.ptr(),
-                                s.qkv.ptr(),
-                                r0 as i32,
-                                n as i32,
-                                st.raw(),
-                            ))?;
-                        }
+                        let (q, k, v) = (s.acc.subview(0, bytes), s.acc.subview(bytes, bytes), s.acc.subview(2 * bytes, bytes));
+                        qkv_post3(&q, &k, &v, w, l.bqkv.as_ref(), &s.meta, &self.inv_freq, &mut s.qkv, r0, n, st)?;
                     }
                 }
             }
@@ -659,8 +735,8 @@ impl Inkling2VisionTower {
                     s.qkv.ptr(),
                     s.cu.ptr(),
                     s.attn.ptr(),
-                    images.len() as i32,
-                    plan.max_len as i32,
+                    staged.image_tokens.len() as i32,
+                    staged.max_len as i32,
                     0.125,
                     st.raw(),
                 ))?;
@@ -688,31 +764,31 @@ impl Inkling2VisionTower {
         // the projector, image by image: its patch rows (after the CLS row) are [tokens, 4096] as they lie
         let c = chunk(PROJ_HIDDEN);
         let mut tok0 = 0;
-        for (im, &row0) in images.iter().zip(&plan.cu) {
-            let x = rv(&s.hidden, row0 as usize + 1, w, 2, MERGE * MERGE * im.tokens());
-            for t0 in (0..im.tokens()).step_by(c) {
-                let n = c.min(im.tokens() - t0);
+        for (&tokens, &row0) in staged.image_tokens.iter().zip(&staged.cu) {
+            let x = rv(&s.hidden, row0 as usize + 1, w, 2, MERGE * MERGE * tokens);
+            for t0 in (0..tokens).step_by(c) {
+                let n = c.min(tokens - t0);
                 let xin = rv(&x, t0 * MERGE * MERGE, w, 2, n * MERGE * MERGE);
                 project(&self.proj_in, &xin, MERGED, &mut s.acc, PROJ_HIDDEN, n, MERGED, PROJ_HIDDEN, LinOut::F32, &mut s.ws, st)?;
                 bias_gelu(&s.acc, None, &s.mlp, t0, n, PROJ_HIDDEN, st)?;
             }
-            let mut out = rv(&s.feats, tok0, out_hidden, 2, im.tokens());
+            let mut out = rv(&s.feats, tok0, out_hidden, 2, tokens);
             project(
                 &self.proj_out,
                 &s.mlp,
                 PROJ_HIDDEN,
                 &mut out,
                 out_hidden,
-                im.tokens(),
+                tokens,
                 PROJ_HIDDEN,
                 out_hidden,
                 LinOut::Bf16,
                 &mut s.ws,
                 st,
             )?;
-            tok0 += im.tokens();
+            tok0 += tokens;
         }
-        Ok(tokens)
+        Ok(())
     }
 
     /// [`Self::encode`] and the feature rows on the host (bf16 bits `[tokens, out_hidden]`); synchronises `st`.
