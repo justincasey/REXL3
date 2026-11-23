@@ -504,6 +504,8 @@ mod tests {
         /// `Some(fatal)`: a snapshot fails (recoverably, or fatally).
         fail_snapshot: Option<bool>,
         fail_restore: bool,
+        /// A rank with a graph cache: the first window of a shape runs eagerly, the second captures, the rest replay (what `run_window` does).
+        graphs: Option<(std::collections::HashSet<usize>, gb_engine::GraphCounters)>,
     }
 
     /// The bytes the test budgets price a snapshot slot at (the plan's 170,835,968).
@@ -560,8 +562,19 @@ mod tests {
             self.calls.push(format!("prefill_mm rows={} want={want:?} splices={cuts:?}", b.rows));
             Ok(want.map(|_| Candidates { rows: 1, count: 2, ids: vec![b.rows as i32, 0], vals: vec![1.0, 0.5] }))
         }
+        fn graph_counters(&self) -> Option<gb_engine::GraphCounters> {
+            self.graphs.as_ref().map(|g| g.1)
+        }
         fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
             self.calls.push(format!("window rows={}", b.rows));
+            if let Some((seen, c)) = self.graphs.as_mut() {
+                match (seen.contains(&b.rows), c.captures) {
+                    (false, _) => c.eager_windows += 1,
+                    (true, 0) => c.captures += 1,
+                    (true, _) => c.replays += 1,
+                }
+                seen.insert(b.rows);
+            }
             Ok(Candidates {
                 rows: b.rows,
                 count,
@@ -661,6 +674,21 @@ mod tests {
         b.prefill(0, 0, &[1], 0);
         assert!(b.take_error().unwrap().to_string().contains("candidate count"));
         assert!(b.rank.calls.is_empty());
+    }
+
+    #[test]
+    fn the_backend_reports_the_ranks_graph_counters_and_none_for_a_rank_without_graphs() {
+        let reqs = |t: u32| vec![RowRequest { slot: 0, tokens: vec![t], first_position: 0 }];
+        let mut b = backend();
+        assert!(b.graph_counters().is_none(), "a rank without a graph cache reports none");
+        let mut b = Inkling2LoopBackend::new(Recorder { graphs: Some(Default::default()), ..Default::default() }, 4096, 4, 64).unwrap();
+        b.prefill(0, 0, &[1, 2, 3], 2);
+        for i in 0..4 {
+            b.step(&reqs(7 + i), 2);
+            b.commit(0, 1);
+        }
+        let c = b.graph_counters().expect("the rank's counters");
+        assert_eq!((c.eager_windows, c.captures, c.replays), (1, 1, 2), "a shape: one eager window, one capture, then replays");
     }
 
     fn image(start: usize, merged: (usize, usize)) -> ImageSpan {
