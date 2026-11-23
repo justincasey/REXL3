@@ -146,7 +146,7 @@ pub struct ServePlan {
     /// Whether the block drafter is loaded and runs (`--spec dspark|auto`): its weights, state, taps and plane are priced.
     pub drafter: bool,
     pub free_after_weights: u64,
-    /// What the device holds for the weights beyond their bytes: the experts' 2 MiB allocations ([`memory::weight_allocation_padding`]).
+    /// What the device holds for the weights beyond their bytes ([`memory::weight_allocation_padding`]: one unused arena block).
     pub weight_padding_bytes: u64,
     /// Serving images: the tower's weights and one image's encode buffers (0 without images).
     pub tower_bytes: u64,

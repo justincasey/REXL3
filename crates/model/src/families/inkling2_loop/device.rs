@@ -156,8 +156,6 @@ pub fn evict(files: impl IntoIterator<Item = PathBuf>) {
     }
 }
 
-/// Bytes of one block of the experts' arena: a block is the most an arena can leave unused at the end.
-const EXPERT_ARENA_BLOCK: usize = 64 << 20;
 
 /// Threads that read one layer's expert groups.
 const READ_THREADS: usize = 8;
@@ -207,7 +205,7 @@ pub fn load(
     let t0 = std::time::Instant::now();
     // the experts' trellises, scales and tables are carved from blocks instead of being one allocation each (the driver rounds each
     // allocation to 2 MiB: 6.4 GiB over the pack's 9,216 expert tensors); the views keep their blocks alive
-    let arena = gb_cuda::arena::Arena::new(EXPERT_ARENA_BLOCK);
+    let arena = gb_cuda::arena::Arena::new(super::memory::EXPERT_ARENA_BLOCK);
     let embed = rd.dev(&w.embed, &mut total)?;
     super::bootmem::stage("weights_embedding");
     let embed_norm_f32 = rd.f32_of_bf16(&w.embed_norm, &mut total)?;

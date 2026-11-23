@@ -48,30 +48,16 @@ pub const RESIDUAL_EXTRA: u64 = 5;
 const BF16: u64 = 2;
 const F32: u64 = 4;
 
-/// The driver's allocation granularity for a `cudaMalloc` (2 MiB on GB10): each expert trellis is its own allocation
-/// (`MoeExperts::from_groups` uploads one `DevBuf` per tensor), so a 1.27 MiB 4-bit tensor holds 2 MiB of the device. Inferred from the
-/// boot's `mem_stage` lines, which show a layer of 384 expert tensors taking about 295 MiB more than its trellis bytes
-/// (recipe record `memory-plan`); the loader's own accounting (`DevWeights::bytes`) counts the bytes, not the allocations.
-pub const ALLOC_GRANULARITY: u64 = 2 << 20;
+/// Bytes of one block of the experts' arena (`device::load` carves every expert trellis, scale stack and table from blocks of this
+/// size instead of making one `cudaMalloc` of each: the driver rounds an allocation to 2 MiB, which held 6.4 GiB over the pack's 9,216
+/// expert tensors). An arena leaves at most one block unused at its end.
+pub const EXPERT_ARENA_BLOCK: usize = 64 << 20;
 
-/// What the loader's allocations hold beyond the expert padding, measured: `weights_loaded` took 20,745 MiB of the device at the bootstrap
-/// profile (cache off, vision off, node-1, `bench/records/<date>-memory-plan`), the loaded bytes are 13,879 MiB and the 2 MiB rounding
-/// of the experts' trellises 6,366 MiB, which leaves this: the 145 dense groups' trellises, the stacked scale vectors, the small tensors.
-pub const WEIGHTS_ALLOC_RESIDUAL: u64 = 500 << 20;
-
-/// What the device holds for the weights beyond their bytes: every routed expert tensor rounded up to [`ALLOC_GRANULARITY`] (it is its
-/// own allocation) plus [`WEIGHTS_ALLOC_RESIDUAL`].
-pub fn weight_allocation_padding(cfg: &Inkling2LoopConfig, bits: &super::weights::PackBits) -> u64 {
-    let elems = cfg.hidden as u64 * cfg.moe_intermediate as u64;
-    let padding: u64 = bits
-        .routed
-        .iter()
-        .map(|(&k, &n)| {
-            let trellis = elems * k as u64 / 8;
-            n * (trellis.div_ceil(ALLOC_GRANULARITY) * ALLOC_GRANULARITY - trellis)
-        })
-        .sum();
-    padding + WEIGHTS_ALLOC_RESIDUAL
+/// What the device holds for the weights beyond their bytes. Measured with the experts carved from the arena: the `weights_loaded` stage
+/// took 13,699 MiB of the device against 13,879 MiB of loaded bytes (bootstrap, cache off, vision off, node-1, record `expert-arena`),
+/// that is none; the figure priced is the arena's worst case, one unused block.
+pub fn weight_allocation_padding(_cfg: &Inkling2LoopConfig, _bits: &super::weights::PackBits) -> u64 {
+    EXPERT_ARENA_BLOCK as u64
 }
 
 /// Width bands a layer's experts split into at most (4 and 5 bit gate/up and down: layer 12 has three, `kernels-moe` record); the rank
