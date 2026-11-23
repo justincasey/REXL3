@@ -182,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn the_registry_sends_a_mini_pack_here_and_the_plan_names_what_is_missing() {
+    fn the_registry_sends_a_mini_pack_here_and_the_plan_names_nothing_missing() {
         let dir = dir_with("probe", MINI_CONFIG);
         let (fam, plan) = Registry::global().probe(&dir).unwrap();
         assert_eq!((fam.id(), plan.family, fam.max_tp_ranks()), ("inkling2_loop", "inkling2_loop", 1));
@@ -192,18 +192,22 @@ mod tests {
         assert_eq!((plan.chat_format, plan.drafters.clone()), ("inkling2", vec!["copy"]));
         let v = plan.vision.clone().unwrap();
         assert_eq!((v.tower, v.patch_size, v.merge_size, v.out_hidden, v.image_token_id), (VISION_TOWER, 20, 2, 2304, 200_054));
-        // the kernels are built, the short convolution's oracle comparison and the forward are not: the engine refuses by name
-        assert_eq!(plan.missing_components(), vec!["inkling2_loop_short_conv", "inkling2_loop_forward"]);
+        // every component the engine runs on is built (the forward and the short convolutions with the oracle comparison of the
+        // recipe's forward-oracle record): the plan names nothing missing
+        assert_eq!(plan.missing_components(), Vec::<&str>::new());
         assert_eq!(plan.unbuilt_vision(), None, "the tower is built");
         // the server's image preprocessing is the family's own: 40-pixel cells, an image over the cap refused
         let pp = fam.image_preprocessor(&dir, &crate::serve::ServeOptions::new(dir.clone())).unwrap().unwrap();
         assert!(pp.plan(40 * 65, 40 * 64).is_err() && pp.plan(40 * 64, 40 * 64).is_ok());
         let o = crate::serve::ServeOptions::new(dir.clone());
-        let e = match fam.build(plan, &BuildCtx { options: &o }) {
+        // the gate itself stays for whatever a later step adds: a required component that is not built stops the build by name
+        let (_, mut gated) = Registry::global().probe(&dir).unwrap();
+        gated.required_components.push("inkling2_loop_not_built_yet");
+        let e = match fam.build(gated, &BuildCtx { options: &o }) {
             Err(e) => e.to_string(),
-            Ok(_) => panic!("built an engine from a family with no components"),
+            Ok(_) => panic!("built an engine from a family with a component missing"),
         };
-        assert!(e.contains("Inkling 2 Mini engine: needs inkling2_loop_short_conv, inkling2_loop_forward") && e.contains("not built"), "{e}");
+        assert!(e.contains("Inkling 2 Mini engine: needs inkling2_loop_not_built_yet") && e.contains("not built"), "{e}");
         // pricing the plan reads the pack: a folder with a config and no weights is refused by name, not priced from a guess
         let (_, plan) = Registry::global().probe(&dir).unwrap();
         let e = plan.memory_profile(&MemoryOptions::serving_defaults()).unwrap_err().to_string();

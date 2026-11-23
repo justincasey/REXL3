@@ -226,6 +226,12 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "inkling2_loop_attention",
     "inkling2_loop_attn_res_mix",
     "inkling2_loop_controllers",
+    // The 48-visit forward and the short convolutions inside it, against the lab's float64 oracle on the real pack (record
+    // a lab record: teacher-forced per pass on two prompts, 96 passes, attention core
+    // median 9.3e-4, router picks identical in every pass, the oracle emulating the dense kernels' fp16 input rotation) and the
+    // engine's own invariances (byte-identical dumps, chunk width, decode == prefill row, window commit).
+    "inkling2_loop_short_conv",
+    "inkling2_loop_forward",
     // Inkling 2 Mini's vision tower (`families::inkling2_loop::vision`, `gb_cuda::inkling2::vision` at 2,304-wide features; record
     // a lab record: per-token cosine vs the pinned Hugging Face tower on the pack's own weights, batch ==
     // alone, graph == eager, preprocessing equal to the Hugging Face image processor byte for byte) and its serving path (encoder

@@ -6,8 +6,9 @@
 - Added the boot of the Inkling 2 Mini engine: the one-rank memory plan (KV pool in int8 pages, per-slot state, step buffers), its
   capacity line, and the engine over the rank. A drafter, the vision tower, a prefix cache and a tensor-parallel group are each refused
   by name when asked for. The kernels (mixed-width experts, dense EXL3, attention, the attention-residual mix and the loop
-  controllers) are listed as built; the engine still refuses to build until the short convolution and the forward have passed their
-  oracle comparison, unless `REXL3_ALLOW_UNGATED_COMPONENTS=1` is set for a bring-up, which names the ungated components at boot.
+  controllers), the short convolutions and the 48-visit forward are listed as built, each after its oracle comparison on the real
+  pack; a component that is required and not built still stops the build by name, and `REXL3_ALLOW_UNGATED_COMPONENTS=1` stays the
+  one bring-up override, which names the ungated components at boot.
 
 ## Known issues
 
