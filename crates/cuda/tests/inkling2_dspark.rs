@@ -970,3 +970,683 @@ fn bench_propose() {
     });
     eprintln!("propose at {SYN}, emulated TP4 (rank threads share one GPU): {:.2} ms", ms[0]);
 }
+
+// ---------------------------------------------------------------------------------------------------- the Mini
+//
+// The Mini's drafter (`gb_cuda::inkling2::dspark::mini`) on the real `mtp.safetensors` of the Mini pack (`REXL3_INKLING2_LOOP_DIR`) and the
+// target's EXL3 unembed and embedding from the same folder, one GPU, TP1. Against the lab's float64 reference
+// (the oracle's scripts, cases in `REXL3_INKLING2_LOOP_DSPARK_ORACLE`): context K/V of every layer, `f_rnn`, the block's rows,
+// the teacher-forced Markov state, latent and logits, and the greedy drafts; and, without the reference: incremental commit == one commit,
+// rollback == replay, row invariance across windows (the 1,024 window edges included), the int8 plane against the bf16 plane, the slot
+// snapshot, and graph replay == eager (with the programmatic-dependent-launch mask off and on).
+mod mini_drafter {
+    use super::{bf16, bytes, fnv, interleaved, to_bf, u16s, Err, ONE_AT_A_TIME};
+    use crate::common::{read_npy, Rng};
+    use crate::inkling2_support as pk;
+    use gb_cuda::attention::BlockTable;
+    use gb_cuda::exl3_linear::Exl3Weights;
+    use gb_cuda::graph::Graph;
+    use gb_cuda::inkling2::dspark::mini::*;
+    use gb_cuda::inkling2::dspark::{
+        CommitSeg, DraftError, DrafterOptions, PlaneFmt, ProposeOpts, ProposeOut, ProposeReq, Trace, BLOCK, DRAFTS, HEAD_DIM, MARKOV_RANK,
+        PAGE_TOKENS, WINDOW,
+    };
+    use gb_cuda::inkling2::VOCAB_VALID;
+    use gb_cuda::{device_available, DevBuf, Stream};
+    use std::path::{Path, PathBuf};
+    use std::sync::LazyLock;
+
+    // ------------------------------------------------------------------------------------------------ the pack
+
+    /// The drafter's host weights: its file is scanned alone (a folder holding a link to it) and every group and BF16 tensor read.
+    static HOST: LazyLock<Option<MiniHostDrafter>> = LazyLock::new(|| {
+        pk::mini_pack()?;
+        let dir = PathBuf::from(std::env::var_os("REXL3_INKLING2_LOOP_DIR")?);
+        let tmp = std::env::temp_dir().join(format!("rexl3-mini-mtp-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let link = tmp.join("mtp.safetensors");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(dir.join("mtp.safetensors"), &link).unwrap();
+        let m = gb_exl3::checkpoint::scan(&tmp, true).expect("scan mtp.safetensors");
+        assert!(m.bad.is_empty() && m.issues.is_empty(), "mtp.safetensors: {:?} {:?}", m.bad, m.issues);
+        let plain = |n: &str| -> Vec<u16> {
+            let e = m.plain.get(n).unwrap_or_else(|| panic!("{n}"));
+            assert_eq!(e.dtype, "BF16", "{n}");
+            m.read_u16(e).unwrap()
+        };
+        let grp = |p: &str| m.load_group(p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let layers = (0..LAYERS)
+            .map(|l| {
+                let (p, a) = (format!("layers.{l}."), format!("layers.{l}.self_attn."));
+                MiniLayerHost {
+                    dflare_norm: plain(&format!("{p}dflare_norm.weight")),
+                    input_norm: plain(&format!("{p}input_layernorm.weight")),
+                    post_attention_norm: plain(&format!("{p}post_attention_layernorm.weight")),
+                    q_norm: plain(&format!("{a}q_norm.weight")),
+                    k_norm: plain(&format!("{a}k_norm.weight")),
+                    k_norm_ctx: plain(&format!("{a}k_norm_ctx.weight")),
+                    q_proj: grp(&format!("{a}q_proj")),
+                    k_proj: grp(&format!("{a}k_proj")),
+                    v_proj: grp(&format!("{a}v_proj")),
+                    o_proj: grp(&format!("{a}o_proj")),
+                    k_proj_ctx: grp(&format!("{a}k_proj_ctx")),
+                    v_proj_ctx: grp(&format!("{a}v_proj_ctx")),
+                    gate_proj: grp(&format!("{p}mlp.gate_proj")),
+                    up_proj: grp(&format!("{p}mlp.up_proj")),
+                    down_proj: grp(&format!("{p}mlp.down_proj")),
+                }
+            })
+            .collect();
+        let host = MiniHostDrafter {
+            fuse_weight: plain("fuse_weight"),
+            mask_embed: plain("mask_embed"),
+            norm: plain("norm.weight"),
+            layers,
+            markov: MiniMarkovHost {
+                dflare_norm: plain("markov_head.dflare_norm.weight"),
+                rnn_proj: grp("markov_head.rnn_proj"),
+                markov_w1: plain("markov_head.markov_w1.weight"),
+                hidden_out: grp("markov_head.hidden_out"),
+            },
+        };
+        let _ = std::fs::remove_dir_all(&tmp);
+        host.check().expect("the pack's drafter is the Mini's geometry");
+        Some(host)
+    });
+
+    static EMBED: LazyLock<Vec<u16>> = LazyLock::new(|| pk::mini_bf16_bits("model.llm.embed.weight"));
+
+    /// The target's tables on the device.
+    struct World {
+        embed: DevBuf,
+        embed_norm: DevBuf,
+        unembed: Exl3Weights,
+    }
+
+    fn world() -> Option<(&'static MiniHostDrafter, World)> {
+        if !device_available() {
+            eprintln!("no CUDA device: not run");
+            return None;
+        }
+        let Some(host) = HOST.as_ref() else {
+            eprintln!("REXL3_INKLING2_LOOP_DIR unset: not run");
+            return None;
+        };
+        let ck = pk::mini_pack().unwrap();
+        let w = World {
+            embed: DevBuf::from_slice(&EMBED).unwrap(),
+            embed_norm: DevBuf::from_slice(&pk::mini_bf16_bits("model.llm.embed_norm.weight")).unwrap(),
+            unembed: Exl3Weights::from_loaded(&ck.load_group("model.llm.unembed").unwrap()).unwrap(),
+        };
+        Some((host, w))
+    }
+
+    /// One drafter with its stream, page table and the host feature rows it commits from.
+    struct Run {
+        d: MiniDrafter,
+        st: Stream,
+        table: BlockTable,
+        tables: Vec<Vec<u32>>,
+        taps: DevBuf,
+    }
+
+    impl Run {
+        fn new(host: &MiniHostDrafter, w: &World, plane: PlaneFmt, tables: &[Vec<u32>], max_reqs: usize, max_context: usize, taps: &[u16]) -> Run {
+            let st = Stream::new().unwrap();
+            let weights = MiniDraftWeights::upload(host, &w.unembed, &st).unwrap();
+            let pages = tables.iter().flatten().max().map_or(1, |&m| m as usize + 1);
+            let max_blocks = tables.iter().map(|t| t.len()).max().unwrap_or(1);
+            let opts = DrafterOptions { slots: tables.len(), pages, max_reqs, max_context, plane };
+            let d = MiniDrafter::new(weights, opts).unwrap();
+            assert_eq!(d.bytes(), planned_bytes(&d.w, &opts), "allocated != planned for {opts:?}");
+            let table = BlockTable::from_host(tables, max_blocks).unwrap();
+            let taps = DevBuf::from_slice(taps).unwrap();
+            gb_cuda::rt::device_sync().unwrap();
+            Run { d, st, table, tables: tables.to_vec(), taps }
+        }
+
+        fn t<'a>(w: &'a World) -> MiniTargetTables<'a> {
+            MiniTargetTables { embed: &w.embed, embed_norm: &w.embed_norm, unembed: &w.unembed }
+        }
+
+        fn propose(&mut self, w: &World, reqs: &[ProposeReq], opts: &ProposeOpts<'_>) -> ProposeOut {
+            self.d.propose(reqs, &Self::t(w), &self.table, opts, &self.st).unwrap()
+        }
+
+        fn commit(&mut self, segs: &[CommitSeg]) {
+            self.d.commit(segs, &self.taps, TAP_ROW, &self.table, &self.st).unwrap();
+            self.st.sync().unwrap();
+        }
+    }
+
+    const TRACE: ProposeOpts<'static> = ProposeOpts { force: None, trace: true };
+
+    /// Seeded synthetic features `[n][4][2304]` (bf16 bits), tap t of scale 0.5, 1, 2, 4 (the generator's `long` case's scales).
+    fn synth_taps(n: usize, seed: u64) -> Vec<u16> {
+        let scale = [0.5f32, 1.0, 2.0, 4.0];
+        let mut g = Rng(seed);
+        let mut v = Vec::with_capacity(n * TAP_ROW);
+        for _ in 0..n {
+            for s in scale {
+                for _ in 0..H {
+                    v.push(to_bf(g.uniform(-1.7, 1.7) * s));
+                }
+            }
+        }
+        v
+    }
+
+    fn synth_tokens(n: usize, seed: u64) -> Vec<u32> {
+        let mut g = Rng(seed);
+        (0..n).map(|_| (g.next_u64() % VOCAB_VALID as u64) as u32).collect()
+    }
+
+    // ------------------------------------------------------------------------------------------------ the oracle
+
+    fn oracle_dir() -> Option<PathBuf> {
+        let d = PathBuf::from(std::env::var_os("REXL3_INKLING2_LOOP_DSPARK_ORACLE")?);
+        d.exists().then_some(d)
+    }
+
+    struct Case {
+        feats: Vec<u16>,
+        tokens: Vec<i64>,
+        anchors: Vec<usize>,
+        drafts: Vec<[u32; DRAFTS]>,
+        hd: Vec<u16>,
+        frnn: Vec<u16>,
+        state: Vec<u16>,
+        latent: Vec<u16>,
+        logits: Vec<f32>,
+        ctxkv: Vec<u16>,
+        n: usize,
+    }
+
+    fn load_case(d: &Path, c: &str) -> Case {
+        let anchors: Vec<usize> = read_npy(&d.join(format!("{c}_anchors.npy"))).to_i64().iter().map(|&x| x as usize).collect();
+        let drafts = read_npy(&d.join(format!("{c}_drafts.npy")))
+            .to_i64()
+            .chunks_exact(DRAFTS)
+            .map(|r| {
+                let mut a = [0u32; DRAFTS];
+                for (x, &y) in a.iter_mut().zip(r) {
+                    *x = y as u32;
+                }
+                a
+            })
+            .collect();
+        let feats = u16s(d, &format!("{c}_feats.npy"));
+        let n = feats.len() / TAP_ROW;
+        Case {
+            tokens: read_npy(&d.join(format!("{c}_tokens.npy"))).to_i64(),
+            anchors,
+            drafts,
+            hd: u16s(d, &format!("{c}_hd.npy")),
+            frnn: u16s(d, &format!("{c}_frnn.npy")),
+            state: u16s(d, &format!("{c}_state.npy")),
+            latent: u16s(d, &format!("{c}_latent.npy")),
+            logits: read_npy(&d.join(format!("{c}_logits.npy"))).to_f32(),
+            ctxkv: u16s(d, &format!("{c}_ctxkv.npy")),
+            feats,
+            n,
+        }
+    }
+
+    /// What the drafter brings back from an oracle case.
+    struct CaseRun {
+        tokens: Vec<[u32; DRAFTS]>,
+        free: Vec<Trace>,
+        forced_tokens: Vec<[u32; DRAFTS]>,
+        forced: Vec<Trace>,
+        /// `[layer][position][kv_row]`, the positions the last anchor's window reads
+        kv: Vec<Vec<Vec<u16>>>,
+    }
+
+    fn run_case(host: &MiniHostDrafter, w: &World, plane: PlaneFmt, c: &Case) -> CaseRun {
+        let max_ctx = c.n + BLOCK;
+        let tables = interleaved(1, max_ctx.div_ceil(PAGE_TOKENS));
+        let mut r = Run::new(host, w, plane, &tables, 1, max_ctx, &c.feats);
+        let mut done = 0;
+        let mut out = CaseRun { tokens: vec![], free: vec![], forced_tokens: vec![], forced: vec![], kv: vec![] };
+        for (i, &p) in c.anchors.iter().enumerate() {
+            if p > done {
+                r.commit(&[CommitSeg { slot: 0, pos0: done, rows: p - done, tap_row0: done }]);
+                done = p;
+            }
+            let req = [ProposeReq { slot: 0, anchor: c.tokens[p] as u32 }];
+            let free = r.propose(w, &req, &TRACE);
+            out.tokens.push(free.tokens[0]);
+            out.free.push(free.trace.unwrap().remove(0));
+            let force = [c.drafts[i]];
+            let forced = r.propose(w, &req, &ProposeOpts { force: Some(&force), trace: true });
+            out.forced_tokens.push(forced.tokens[0]);
+            out.forced.push(forced.trace.unwrap().remove(0));
+        }
+        let last = *c.anchors.last().unwrap();
+        out.kv = (0..LAYERS)
+            .map(|l| {
+                let lo = if l == GLOBAL_LAYER { 0 } else { last.saturating_sub(WINDOW) };
+                (0..last)
+                    .map(|q| if q < lo { vec![] } else { r.d.kv.read_position(l, 0, q, &r.tables[0], &r.st).unwrap() })
+                    .collect()
+            })
+            .collect();
+        out
+    }
+
+    /// Tolerances against the float64 reference, about 2-2.5x the first measured run (GB10, the `long` case, `kernels-draft` record): context
+    /// K/V rel L2 9.3e-4 on the bf16 plane and 6.2e-3 on the int8 plane (the quantiser's own error), hd 1.2e-2 / 1.5e-2, Markov state 1.2e-2 /
+    /// 1.5e-2, logits max |d| 0.375 / 0.5. The EXL3 launches round their rotated input to fp16 (5.6e-4 to 9.2e-4 of a row's rms against the exact
+    /// decode, `kernels-dense`), so every linear is that far from the oracle's exact product before any bf16 rounding; f_rnn (no linear) is
+    /// bit-equal.
+    fn tol_kv_l2(plane: PlaneFmt) -> f64 {
+        match plane {
+            PlaneFmt::Bf16 => 2e-3,
+            PlaneFmt::Int8 => 1.5e-2,
+        }
+    }
+    const TOL_HD_L2: f64 = 3e-2;
+    const TOL_MARKOV_L2: f64 = 3e-2;
+    const TOL_LOGIT: f32 = 1.0;
+
+    fn check_case(name: &str, plane: PlaneFmt, c: &Case, r: &CaseRun) {
+        let p_count = c.anchors.len();
+        let mut kv = Err::default();
+        for (l, rows) in r.kv.iter().enumerate() {
+            for (q, row) in rows.iter().enumerate() {
+                if row.is_empty() {
+                    continue;
+                }
+                for kvi in 0..2 {
+                    for j in 0..KV_HEADS {
+                        let at = (((l * c.n + q) * 2 + kvi) * KV_HEADS + j) * HEAD_DIM;
+                        let o = (kvi * KV_HEADS + j) * HEAD_DIM;
+                        kv.add(&row[o..o + HEAD_DIM], &c.ctxkv[at..at + HEAD_DIM]);
+                    }
+                }
+            }
+        }
+        let (mut hd, mut frnn, mut markov, mut latent) = (Err::default(), Err::default(), Err::default(), Err::default());
+        let (mut lg_max, mut lg_sum, mut lg_n) = (0f32, 0f64, 0usize);
+        let (mut agree, mut forced_agree, mut flips, mut worst_gap) = (0usize, 0usize, 0usize, 0f32);
+        let mut first_div = vec![];
+        for i in 0..p_count {
+            let fr = &r.free[i];
+            for row in 0..BLOCK {
+                hd.add(&fr.hd[row * H..(row + 1) * H], &c.hd[(i * BLOCK + row) * H..(i * BLOCK + row + 1) * H]);
+            }
+            frnn.add(&fr.frnn, &c.frnn[i * H..(i + 1) * H]);
+            first_div.push((0..DRAFTS).find(|&s| r.tokens[i][s] != c.drafts[i][s]).unwrap_or(DRAFTS));
+            agree += (0..DRAFTS).filter(|&s| r.tokens[i][s] == c.drafts[i][s]).count();
+            let fo = &r.forced[i];
+            for s in 0..DRAFTS {
+                let at = (i * DRAFTS + s) * MARKOV_RANK;
+                markov.add(&fo.state[s * MARKOV_RANK..(s + 1) * MARKOV_RANK], &c.state[at..at + MARKOV_RANK]);
+                latent.add(&fo.latent[s * MARKOV_RANK..(s + 1) * MARKOV_RANK], &c.latent[at..at + MARKOV_RANK]);
+                let want = &c.logits[(i * DRAFTS + s) * VOCAB_VALID..(i * DRAFTS + s + 1) * VOCAB_VALID];
+                let got = &fo.logits[s * VOCAB_COLS..(s + 1) * VOCAB_COLS];
+                for (v, &g) in got.iter().enumerate() {
+                    if v < VOCAB_VALID {
+                        let d = (g - want[v]).abs();
+                        lg_max = lg_max.max(d);
+                        lg_sum += d as f64;
+                        lg_n += 1;
+                    } else {
+                        assert_eq!(g, f32::NEG_INFINITY, "{name}: padding column {v} not -inf");
+                    }
+                }
+                let pick = r.forced_tokens[i][s] as usize;
+                let refpick = c.drafts[i][s] as usize;
+                if pick == refpick {
+                    forced_agree += 1;
+                } else {
+                    // a different pick must be a near-tie in the reference's own logits
+                    let gap = want[refpick] - want[pick];
+                    worst_gap = worst_gap.max(gap);
+                    assert!(
+                        gap <= TOL_LOGIT,
+                        "{name} anchor {} step {}: picked {pick}, reference {refpick}, reference gap {gap}",
+                        c.anchors[i],
+                        s + 1
+                    );
+                    flips += 1;
+                }
+            }
+        }
+        let tot = p_count * DRAFTS;
+        eprintln!(
+            "{name} (anchors {:?}):\n  ctx K/V {kv}\n  f_rnn {frnn}\n  hd {hd}\n  Markov state {markov}\n  Markov latent {latent}\n  logits max |d| {lg_max} mean {:.2e}\n  \
+             drafts {agree}/{tot} equal (first divergence per anchor {first_div:?}); teacher-forced picks {forced_agree}/{tot} equal ({flips} flips, \
+             worst reference gap {worst_gap})",
+            c.anchors,
+            lg_sum / lg_n.max(1) as f64,
+        );
+        assert!(kv.rel_l2() <= tol_kv_l2(plane), "{name}: ctx K/V {kv}");
+        assert!(hd.rel_l2() <= TOL_HD_L2, "{name}: hd {hd}");
+        assert!(markov.rel_l2() <= TOL_MARKOV_L2 && latent.rel_l2() <= TOL_MARKOV_L2, "{name}: Markov {markov} {latent}");
+        assert!(lg_max <= TOL_LOGIT, "{name}: logits {lg_max}");
+    }
+
+    #[test]
+    fn mini_matches_the_oracle() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some((host, w)), Some(dir)) = (world(), oracle_dir()) else {
+            eprintln!("REXL3_INKLING2_LOOP_DIR / REXL3_INKLING2_LOOP_DSPARK_ORACLE unset: not run");
+            return;
+        };
+        let mut ran = 0;
+        for name in ["long", "real_raw-counting", "real_chat-sky-effort0.9"] {
+            if !dir.join(format!("{name}_meta.json")).exists() {
+                eprintln!("{name}: no fixture in {}", dir.display());
+                continue;
+            }
+            let c = load_case(&dir, name);
+            for plane in [PlaneFmt::Bf16, PlaneFmt::Int8] {
+                let r = run_case(host, &w, plane, &c);
+                check_case(&format!("{name} {plane:?} plane"), plane, &c, &r);
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no oracle case found in {}", dir.display());
+    }
+
+    // ------------------------------------------------------------------------------------------------ invariance and state
+
+    const SYN: usize = 1300;
+
+    fn same(name: &str, a: &(Vec<[u32; DRAFTS]>, Vec<Trace>), b: &(Vec<[u32; DRAFTS]>, Vec<Trace>)) {
+        assert_eq!(a.0, b.0, "{name}: drafts differ");
+        for (x, y) in a.1.iter().zip(&b.1) {
+            assert!(x == y, "{name}: traces differ");
+        }
+    }
+
+    #[test]
+    fn mini_rows_are_invariant_across_windows() {
+        for plane in [PlaneFmt::Bf16, PlaneFmt::Int8] {
+            rows_invariant(plane);
+        }
+    }
+
+    fn rows_invariant(plane: PlaneFmt) {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let taps = synth_taps(SYN, 7);
+        let toks = synth_tokens(SYN + 1, 8);
+        // short, mid, the window edges (1,023 .. 1,033) and long contexts
+        let lens = [5usize, 700, 1023, 1024, 1025, 1031, 1032, 1033, 1100, 1300];
+        let tables = interleaved(lens.len(), (SYN + BLOCK).div_ceil(PAGE_TOKENS));
+        let mut r = Run::new(host, &w, plane, &tables, lens.len(), SYN + BLOCK, &taps);
+        let segs: Vec<CommitSeg> =
+            lens.iter().enumerate().map(|(s, &n)| CommitSeg { slot: s, pos0: 0, rows: n, tap_row0: 0 }).collect();
+        r.commit(&segs);
+        let reqs: Vec<ProposeReq> = lens.iter().enumerate().map(|(s, &n)| ProposeReq { slot: s, anchor: toks[n] }).collect();
+        let one = |r: &mut Run, q: &[ProposeReq]| {
+            let o = r.propose(&w, q, &TRACE);
+            (o.tokens, o.trace.unwrap())
+        };
+        let all = one(&mut r, &reqs);
+        let alone: Vec<_> = reqs.iter().map(|q| one(&mut r, std::slice::from_ref(q))).collect();
+        let rev: Vec<ProposeReq> = reqs.iter().rev().copied().collect();
+        let rev = one(&mut r, &rev);
+        let again = one(&mut r, &reqs);
+        same("repeat", &all, &again);
+        for (i, a) in alone.iter().enumerate() {
+            same(&format!("request {i} (length {}) alone", lens[i]), &(vec![all.0[i]], vec![all.1[i].clone()]), a);
+            let j = lens.len() - 1 - i;
+            same(
+                &format!("request {i} (length {}) reversed", lens[i]),
+                &(vec![all.0[i]], vec![all.1[i].clone()]),
+                &(vec![rev.0[j]], vec![rev.1[j].clone()]),
+            );
+        }
+        eprintln!("{plane:?}: lengths {lens:?}: every request alone, in a reversed batch and repeated equals the batch (drafts and traces)");
+        eprintln!("  drafts: {:?}", all.0);
+    }
+
+    #[test]
+    fn mini_incremental_commit_equals_one_commit_and_rollback_equals_replay() {
+        for plane in [PlaneFmt::Bf16, PlaneFmt::Int8] {
+            rollback_restore(plane);
+        }
+    }
+
+    fn rollback_restore(plane: PlaneFmt) {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        // rows 0..1200 are the sequence; rows 1200.. are other features (a rejected window's rows)
+        let mut taps = synth_taps(1200, 11);
+        taps.extend(synth_taps(16, 12));
+        let toks = synth_tokens(1300, 13);
+        let tables = interleaved(5, 1216usize.div_ceil(PAGE_TOKENS));
+        let mut r = Run::new(host, &w, plane, &tables, 1, 1216, &taps);
+        let p = 1103;
+        let req = |s| [ProposeReq { slot: s, anchor: toks[p] }];
+        // slot 0: 1100 rows, a window of 8 rows of other features committed at 1100, then rewritten with 3 true rows
+        r.commit(&[CommitSeg { slot: 0, pos0: 0, rows: 1100, tap_row0: 0 }]);
+        r.commit(&[CommitSeg { slot: 0, pos0: 1100, rows: 8, tap_row0: 1200 }]);
+        r.commit(&[CommitSeg { slot: 0, pos0: 1100, rows: 3, tap_row0: 1100 }]);
+        let a = r.propose(&w, &req(0), &TRACE);
+        // slot 1: the same 1103 rows in two chunks; slot 2: in one; slot 3: in chunks of 7 rows after 1000 (many incremental commits)
+        r.commit(&[CommitSeg { slot: 1, pos0: 0, rows: 300, tap_row0: 0 }]);
+        r.commit(&[CommitSeg { slot: 1, pos0: 300, rows: 803, tap_row0: 300 }]);
+        let b = r.propose(&w, &req(1), &TRACE);
+        r.commit(&[CommitSeg { slot: 2, pos0: 0, rows: 1103, tap_row0: 0 }]);
+        let c = r.propose(&w, &req(2), &TRACE);
+        r.commit(&[CommitSeg { slot: 3, pos0: 0, rows: 1000, tap_row0: 0 }]);
+        let mut at = 1000;
+        while at < 1103 {
+            let n = (1103 - at).min(7);
+            r.commit(&[CommitSeg { slot: 3, pos0: at, rows: n, tap_row0: at }]);
+            at += n;
+        }
+        let d = r.propose(&w, &req(3), &TRACE);
+        // slot 4: committed past the window and rewound by 3 rows twice
+        r.commit(&[CommitSeg { slot: 4, pos0: 0, rows: 1106, tap_row0: 0 }]);
+        r.commit(&[CommitSeg { slot: 4, pos0: 1103, rows: 3, tap_row0: 1200 }]);
+        r.commit(&[CommitSeg { slot: 4, pos0: 1103, rows: 3, tap_row0: 1200 + 3 }]);
+        r.commit(&[CommitSeg { slot: 4, pos0: 1100, rows: 3, tap_row0: 1100 }]);
+        let e = r.propose(&w, &req(4), &TRACE);
+        let key = |o: &ProposeOut| (o.tokens.clone(), o.trace.clone().unwrap());
+        same("rollback == replay (slot 0 vs slot 2)", &key(&a), &key(&c));
+        same("two chunks == one (slot 1 vs slot 2)", &key(&b), &key(&c));
+        same("many small commits == one (slot 3 vs slot 2)", &key(&d), &key(&c));
+        same("rewound twice == replay (slot 4 vs slot 2)", &key(&e), &key(&c));
+        // the stored context is the same too, position by position, on every layer
+        for l in 0..LAYERS {
+            for q in (1103usize.saturating_sub(WINDOW)..1103).step_by(37).chain([1102]) {
+                let x = r.d.kv.read_position(l, 2, q, &r.tables[2], &r.st).unwrap();
+                for s in [0usize, 1, 3, 4] {
+                    assert_eq!(r.d.kv.read_position(l, s, q, &r.tables[s], &r.st).unwrap(), x, "{plane:?} layer {l} position {q} slot {s}");
+                }
+            }
+        }
+        assert_eq!(r.d.kv.read_frnn(0, &r.st).unwrap(), r.d.kv.read_frnn(2, &r.st).unwrap());
+        eprintln!("{plane:?}: drafts at {p}: {:?}; rollback, chunked and many-commit replays are bit-equal", a.tokens[0]);
+    }
+
+    #[test]
+    fn mini_slot_snapshot_restores_the_bits() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let taps = synth_taps(1250, 21);
+        let toks = synth_tokens(1300, 22);
+        let pages = 1260usize.div_ceil(PAGE_TOKENS);
+        let tables = interleaved(2, pages);
+        let mut r = Run::new(host, &w, PlaneFmt::Int8, &tables, 1, 1260, &taps);
+        r.commit(&[CommitSeg { slot: 0, pos0: 0, rows: 1250, tap_row0: 0 }]);
+        let a = r.propose(&w, &[ProposeReq { slot: 0, anchor: toks[1250] }], &TRACE);
+        let mut snap = DevBuf::alloc(MiniDrafter::slot_snapshot_bytes()).unwrap();
+        let book = r.d.save_slot(0, &mut snap, 0, &r.st).unwrap();
+        // the engine copies the plane's pages with the target's
+        for (s, d) in tables[0].iter().zip(&tables[1]) {
+            r.d.copy_plane_page(*s, *d, &r.st).unwrap();
+        }
+        r.d.load_slot(1, &snap, 0, book, &r.st).unwrap();
+        let b = r.propose(&w, &[ProposeReq { slot: 1, anchor: toks[1250] }], &TRACE);
+        same("restored slot", &(a.tokens, a.trace.unwrap()), &(b.tokens, b.trace.unwrap()));
+        eprintln!("a slot restored from its snapshot and plane pages proposes the same bits");
+    }
+
+    #[test]
+    fn mini_refuses_what_it_cannot_draft() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let taps = synth_taps(40, 31);
+        let tables = interleaved(2, 1);
+        let mut r = Run::new(host, &w, PlaneFmt::Bf16, &tables, 2, 64, &taps);
+        let refused = |e: Result<ProposeOut, DraftError>| matches!(e, Err(DraftError::Refused(_)));
+        let t = Run::t(&w);
+        // nothing committed
+        let req = [ProposeReq { slot: 0, anchor: 1 }];
+        assert!(refused(r.d.propose(&req, &t, &r.table, &TRACE, &r.st)));
+        r.commit(&[CommitSeg { slot: 0, pos0: 0, rows: 40, tap_row0: 0 }]);
+        // an anchor past the vocabulary, the same slot twice, a hole in a commit, too many requests
+        assert!(refused(r.d.propose(&[ProposeReq { slot: 0, anchor: 201_024 }], &t, &r.table, &TRACE, &r.st)));
+        assert!(refused(r.d.propose(&[req[0], req[0]], &t, &r.table, &TRACE, &r.st)));
+        assert!(r.d.commit(&[CommitSeg { slot: 1, pos0: 5, rows: 1, tap_row0: 0 }], &r.taps, TAP_ROW, &r.table, &r.st).is_err());
+        assert!(r.d.propose(&[req[0], ProposeReq { slot: 1, anchor: 1 }, req[0]], &t, &r.table, &TRACE, &r.st).is_err());
+        assert!(r.d.propose(&req, &t, &r.table, &TRACE, &r.st).is_ok());
+        // a short tap stride, and a host drafter of the wrong geometry
+        assert!(r.d.commit(&[CommitSeg { slot: 0, pos0: 0, rows: 1, tap_row0: 0 }], &r.taps, TAP_ROW - 8, &r.table, &r.st).is_err());
+        let mut bad = host.clone();
+        bad.layers.pop();
+        assert!(matches!(bad.check(), Err(DraftError::Refused(_))));
+        eprintln!("the drafter refuses an empty context, an anchor past the vocabulary, a repeated slot, a hole, a short stride, a wrong geometry");
+    }
+
+    #[test]
+    fn mini_int8_plane_tracks_the_bf16_plane() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let taps = synth_taps(SYN, 51);
+        let toks = synth_tokens(SYN + 1, 52);
+        let lens = [5usize, 300, 700, 1100, 1300];
+        let tables = interleaved(lens.len(), (SYN + BLOCK).div_ceil(PAGE_TOKENS));
+        let segs: Vec<CommitSeg> =
+            lens.iter().enumerate().map(|(s, &n)| CommitSeg { slot: s, pos0: 0, rows: n, tap_row0: 0 }).collect();
+        let reqs: Vec<ProposeReq> = lens.iter().enumerate().map(|(s, &n)| ProposeReq { slot: s, anchor: toks[n] }).collect();
+        let mut out = vec![];
+        for plane in [PlaneFmt::Bf16, PlaneFmt::Int8] {
+            let mut r = Run::new(host, &w, plane, &tables, lens.len(), SYN + BLOCK, &taps);
+            r.commit(&segs);
+            let free = r.propose(&w, &reqs, &TRACE);
+            let kv: Vec<Vec<u16>> = lens
+                .iter()
+                .enumerate()
+                .map(|(s, &n)| r.d.kv.read_position(GLOBAL_LAYER, s, n - 1, &r.tables[s], &r.st).unwrap())
+                .collect();
+            out.push((free, kv));
+        }
+        let (mut kv, mut hd) = (Err::default(), Err::default());
+        let mut agree = 0;
+        for i in 0..lens.len() {
+            kv.add(&out[1].1[i], &out[0].1[i]);
+            for (a, b) in out[1].0.trace.as_ref().unwrap()[i].hd.chunks(H).zip(out[0].0.trace.as_ref().unwrap()[i].hd.chunks(H)) {
+                hd.add(a, b);
+            }
+            agree += (0..DRAFTS).filter(|&s| out[0].0.tokens[i][s] == out[1].0.tokens[i][s]).count();
+        }
+        eprintln!(
+            "int8 vs bf16 plane, lengths {lens:?}: free drafts agree {agree}/{}; layer-1 K/V {kv}; hd {hd}",
+            lens.len() * DRAFTS
+        );
+        assert!(kv.rel_l2() < 2e-2 && hd.rel_l2() < 5e-2, "the int8 plane is far from the bf16 plane: {kv} / {hd}");
+    }
+
+    #[test]
+    fn mini_graph_replay_equals_eager() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let taps = synth_taps(SYN, 61);
+        let toks = synth_tokens(SYN + 1, 62);
+        let lens = [40usize, 1024, 1300];
+        let tables = interleaved(lens.len(), (SYN + BLOCK).div_ceil(PAGE_TOKENS));
+        for plane in [PlaneFmt::Bf16, PlaneFmt::Int8] {
+            for mask in [0, gb_cuda::inkling2::linear::PDL_DECODE_CHAIN | 3] {
+                gb_cuda::exl3_linear::set_pdl_mask(mask).unwrap();
+                let mut r = Run::new(host, &w, plane, &tables, lens.len(), SYN + BLOCK, &taps);
+                let segs: Vec<CommitSeg> =
+                    lens.iter().enumerate().map(|(s, &n)| CommitSeg { slot: s, pos0: 0, rows: n, tap_row0: 0 }).collect();
+                r.commit(&segs);
+                let reqs: Vec<ProposeReq> = lens.iter().enumerate().map(|(s, &n)| ProposeReq { slot: s, anchor: toks[n] }).collect();
+                let forced: Vec<[u32; DRAFTS]> = (0..lens.len()).map(|i| std::array::from_fn(|j| toks[i * 9 + j])).collect();
+                for use_force in [false, true] {
+                    let f = use_force.then_some(&forced[..]);
+                    let t = Run::t(&w);
+                    // eager
+                    let b = r.d.stage_proposal(&reqs, f, &t, &r.st).unwrap();
+                    r.d.enqueue_proposal(b, &t, &r.table, use_force, &r.st).unwrap();
+                    let eager = r.d.finish_proposal(b, use_force, &r.st).unwrap();
+                    let eager_blocks: Vec<_> = (0..b).map(|i| r.d.last_block(i, &r.st).unwrap()).collect();
+                    // graph: capture the launches, re-stage, replay
+                    let g = {
+                        let (d, table, st) = (&mut r.d, &r.table, &r.st);
+                        Graph::capture(st, || d.enqueue_proposal(b, &t, table, use_force, st)).map_err(|_| "capture").unwrap()
+                    };
+                    r.d.stage_proposal(&reqs, f, &t, &r.st).unwrap();
+                    g.launch(&r.st).unwrap();
+                    let replay = r.d.finish_proposal(b, use_force, &r.st).unwrap();
+                    assert_eq!(replay, eager, "pdl mask {mask}, forced {use_force}: drafts differ");
+                    for (i, e) in eager_blocks.iter().enumerate() {
+                        assert!(r.d.last_block(i, &r.st).unwrap() == *e, "pdl mask {mask}, forced {use_force}: request {i}: hd / Markov state differ");
+                    }
+                    // and the graph is replayable
+                    r.d.stage_proposal(&reqs, f, &t, &r.st).unwrap();
+                    g.launch(&r.st).unwrap();
+                    assert_eq!(r.d.finish_proposal(b, use_force, &r.st).unwrap(), eager, "second replay");
+                }
+                eprintln!("{plane:?}, pdl mask {mask}: graph replay == eager (free and forced; drafts, hd, Markov state)");
+            }
+        }
+        gb_cuda::exl3_linear::set_pdl_mask(0).unwrap();
+    }
+
+    #[test]
+    fn mini_propose_timing() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let taps = synth_taps(SYN, 41);
+        let toks = synth_tokens(SYN + 1, 42);
+        let tables = interleaved(1, (SYN + BLOCK).div_ceil(PAGE_TOKENS));
+        let mut r = Run::new(host, &w, PlaneFmt::Int8, &tables, 1, SYN + BLOCK, &taps);
+        r.commit(&[CommitSeg { slot: 0, pos0: 0, rows: SYN, tap_row0: 0 }]);
+        let req = [ProposeReq { slot: 0, anchor: toks[SYN] }];
+        let t = Run::t(&w);
+        let b = r.d.stage_proposal(&req, None, &t, &r.st).unwrap();
+        let g = {
+            r.d.enqueue_proposal(b, &t, &r.table, false, &r.st).unwrap();
+            let (d, table, st) = (&mut r.d, &r.table, &r.st);
+            Graph::capture(st, || d.enqueue_proposal(b, &t, table, false, st)).map_err(|_| "capture").unwrap()
+        };
+        r.st.sync().unwrap();
+        let ms = |f: &mut dyn FnMut()| {
+            f();
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                f();
+            }
+            t0.elapsed().as_secs_f64() * 1000.0 / 20.0
+        };
+        let eager = ms(&mut || {
+            r.d.enqueue_proposal(b, &t, &r.table, false, &r.st).unwrap();
+            r.st.sync().unwrap();
+        });
+        let graph = ms(&mut || {
+            g.launch(&r.st).unwrap();
+            r.st.sync().unwrap();
+        });
+        let commit8 = {
+            let segs = [CommitSeg { slot: 0, pos0: SYN - 8, rows: 8, tap_row0: SYN - 8 }];
+            ms(&mut || r.commit(&segs))
+        };
+        eprintln!("timing at {SYN} positions, one request, int8 plane: propose {eager:.2} ms eager, {graph:.2} ms as a graph; commit of 8 rows {commit8:.2} ms");
+        assert!(eager.is_finite() && graph.is_finite() && commit8.is_finite());
+    }
+
+    // unused-import guards for names only some cfgs touch
+    #[allow(dead_code)]
+    fn _names(_: &[u8]) {
+        let _ = (bytes::<u8>, fnv, bf16 as fn(u16) -> f32);
+    }
+}
