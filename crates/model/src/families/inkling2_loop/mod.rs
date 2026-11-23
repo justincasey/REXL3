@@ -185,7 +185,7 @@ mod tests {
         assert_eq!((v.tower, v.patch_size, v.merge_size, v.out_hidden, v.image_token_id), (VISION_TOWER, 20, 2, 2304, 200_054));
         // the kernels are built, the short convolution's oracle comparison and the forward are not: the engine refuses by name
         assert_eq!(plan.missing_components(), vec!["inkling2_loop_short_conv", "inkling2_loop_forward"]);
-        assert_eq!(plan.unbuilt_vision(), Some(VISION_TOWER));
+        assert_eq!(plan.unbuilt_vision(), None, "the tower is built");
         let o = crate::serve::ServeOptions::new(dir.clone());
         let e = match fam.build(plan, &BuildCtx { options: &o }) {
             Err(e) => e.to_string(),

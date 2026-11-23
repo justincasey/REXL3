@@ -33,6 +33,7 @@ use super::device::{self, DevWeights};
 use super::dims::Dims;
 use super::memory::{self, MAX_CANDIDATES, SLOT_WINDOW_ROWS};
 use super::schedule::Schedule;
+use super::vision::LoopSplice;
 use crate::error::ModelError;
 use crate::forward::Candidates;
 use crate::kvtables::{KvError, KvTables};
@@ -632,7 +633,14 @@ impl Inkling2LoopRank {
 
     /// The forward of a step over the 48 visits: the final norm output lands in `b.xq` `[rows, hidden]`. With `dump`, the planes of the
     /// chunk are collected (a prefill chunk only) and returned.
-    fn forward(&mut self, n: usize, nseg: usize, window: bool, dump_ops: Option<bool>) -> Result<Option<Planes>, ModelError> {
+    fn forward(
+        &mut self,
+        n: usize,
+        nseg: usize,
+        window: bool,
+        dump_ops: Option<bool>,
+        splices: &[LoopSplice],
+    ) -> Result<Option<Planes>, ModelError> {
         let c = &self.cfg;
         let (h, eps) = (c.hidden, c.rms_norm_eps);
         let st = &self.st;
@@ -652,6 +660,10 @@ impl Inkling2LoopRank {
         unsafe {
             glue::embed(w.embed.ptr(), b.ids.ptr(), b.res[0].ptr(), n, h, c.vocab, st)?;
             glue::rmsnorm(b.res[0].ptr(), w.embed_norm_f32.ptr(), b.res[0].ptr(), n, h, eps, st)?;
+        }
+        // an image's rows are the tower's projector output in place of their normed text embeddings (`vision.rs`, the splice contract)
+        for s in splices {
+            s.write(&mut b.res[0], st)?;
         }
         let mut blocks: Vec<usize> = Vec::with_capacity(8);
         let mut p = 0usize;
@@ -916,14 +928,34 @@ impl Inkling2LoopRank {
 
     /// One prefill chunk; the candidates of batch row `want` when asked. The slots' state advances by every row.
     pub fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
+        self.prefill_chunk_mm(b, want, &[])
+    }
+
+    /// [`Inkling2LoopRank::prefill_chunk`] of one prompt's chunk whose image rows take `splices` (chunk-relative, every written row an
+    /// image placeholder).
+    pub fn prefill_chunk_mm(
+        &mut self,
+        b: &RowBatch,
+        want: Option<usize>,
+        splices: &[LoopSplice],
+    ) -> Result<Option<Candidates>, ModelError> {
         self.apply_pending()?;
         let segs = self.segments(b, false)?;
         if want.is_some_and(|r| r >= b.rows) {
             return Err(ModelError::Request(format!("candidates of row {want:?} of a chunk of {}", b.rows)));
         }
+        if !splices.is_empty() {
+            if segs.len() != 1 {
+                return Err(ModelError::Request(format!("image rows in a chunk of {} prompts (one prompt a chunk)", segs.len())));
+            }
+            let ids: Vec<u32> = b.ids.iter().map(|&t| t as u32).collect();
+            for s in splices {
+                s.check_ids(&ids)?;
+            }
+        }
         self.prepare(b, &segs, false)?;
         let dump_ops = self.dump.as_ref().map(|d| d.ops);
-        let planes = self.forward(b.rows, segs.len(), false, dump_ops)?;
+        let planes = self.forward(b.rows, segs.len(), false, dump_ops, splices)?;
         for &(slot, _, n, first) in &segs {
             self.len[slot] = first + n;
         }
@@ -951,7 +983,7 @@ impl Inkling2LoopRank {
         }
         let segs = self.segments(b, true)?;
         self.prepare(b, &segs, true)?;
-        self.forward(b.rows, segs.len(), true, None)?;
+        self.forward(b.rows, segs.len(), true, None, &[])?;
         let c = self.vocab_tail(b.rows, count, true)?;
         self.pending = Some(Pending { keep: vec![None; segs.len()], segs });
         Ok(c)
@@ -962,7 +994,7 @@ impl Inkling2LoopRank {
         self.apply_pending()?;
         let segs = self.segments(b, true)?;
         self.prepare(b, &segs, true)?;
-        self.forward(b.rows, segs.len(), true, None)?;
+        self.forward(b.rows, segs.len(), true, None, &[])?;
         let logits = self.download_logits(b.rows)?;
         self.pending = Some(Pending { keep: vec![None; segs.len()], segs });
         Ok(logits)

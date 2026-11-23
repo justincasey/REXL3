@@ -12,3 +12,7 @@
 ## Known issues
 
 - Single stream only in practice: no drafts and no prefix cache for this family yet.
+- Connected the Inkling 2 Mini image tower to the serving path: with images on, the engine loads the tower after the rank's weights
+  (its weights and encode buffers come out of the memory plan, and the features of the images in flight are held back), publishes
+  the encoder once the engine exists, and splices each image's 2,304-wide feature rows over its placeholder rows in the prefill
+  chunks that meet it. A pack without the tower refuses images by name; `--no-vision` is unchanged.

@@ -4,26 +4,30 @@
 //! **Capacity.** The KV pool holds every slot's whole context (`--slots` x `--max-model-len`, or `--kv-tokens`): the lanes are
 //! long-context lanes, each admitted at its full window. The plan logs one capacity line (`event=inkling2_loop_plan`).
 //!
-//! **What is not served.** The engine serves text, one rank, no drafts, no prefix cache: [`refuse_unsupported`] names each one
-//! asked for (a drafter, the vision tower, a prefix cache, a tensor-parallel group, a KV format other than int8) instead of
-//! ignoring the flag.
+//! **Vision.** With images on (`o.vision`), the tower's weights and one image's encode buffers come out of the room the plan has
+//! after the weights, the features of the images in flight are held back, and the encoder is published once the engine exists.
+//!
+//! **What is not served.** The engine serves one rank, no drafts, no prefix cache: [`refuse_unsupported`] names each one asked for
+//! (a drafter, a prefix cache, a tensor-parallel group, a KV format other than int8) instead of ignoring the flag.
 
 use super::backend::{Inkling2LoopBackend, LoopRank};
 use super::config::Inkling2LoopConfig;
 use super::memory::{self, SLOT_WINDOW_ROWS};
 use super::model::{Inkling2LoopRank, ModelOptions};
 use super::weights::{self, PackBits};
-use super::{bind, device, inventory, VISION_TOWER};
+use super::vision::{self, LoopEncoder};
+use super::{bind, device, inventory};
 use crate::error::ModelError;
 use crate::family::{BuildCtx, FamilyPlan};
 use crate::forward::Candidates;
 use crate::hostmem::{self, MemInfo};
-use crate::memory::MemoryOptions;
+use crate::memory::{MemoryOptions, VisionOptions};
 use crate::plan::{choose_slots, plan_memory_cached_windowed, MemoryPlan};
 use crate::rows::RowBatch;
-use crate::serve::{gib, PrefixCacheOption, ServeOptions};
+use crate::serve::{gib, FeatureBudget, PrefixCacheOption, ServeOptions};
 use gb_engine::{boot, Engine, EngineConfig, NoDrafts, ServeEngine};
 use gb_sched::{CostModel, MemoryProfile, ModelMemory};
+use std::sync::Arc;
 
 /// The widest prefill chunk (the MoE prefill path's and the attention plan's limit).
 pub const PREFILL_ROWS_MAX: usize = 4096;
@@ -40,6 +44,10 @@ pub struct ServePlan {
     /// The weights the rank loads (the tower's and the drafter's are not loaded).
     pub weight_bytes: u64,
     pub free_after_weights: u64,
+    /// Serving images: the tower's weights and one image's encode buffers (0 without images).
+    pub tower_bytes: u64,
+    /// Serving images: the features of the images in flight (0 without images).
+    pub vision_reserve: u64,
 }
 
 /// The rows of a prefill chunk for these options.
@@ -53,17 +61,34 @@ pub fn loaded_weight_bytes(cfg: &Inkling2LoopConfig, bits: &PackBits) -> u64 {
     w.total() - w.vision - w.drafter
 }
 
+/// The vision options the plan prices: the tower is loaded when the server asks for images.
+fn vision_options(o: &ServeOptions) -> Option<VisionOptions> {
+    o.vision.as_ref().map(|_| VisionOptions {
+        max_image_tokens: o.max_image_tokens,
+        max_images_per_request: VisionOptions::SERVER_DEFAULT.max_images_per_request,
+    })
+}
+
+/// Whether the pack holds the image tower: its patch embedding and its last projector linear.
+pub fn pack_has_tower(inv: &inventory::PackInventory) -> bool {
+    let p = gb_cuda::inkling2::vision::PREFIX;
+    inv.plain.contains_key(&format!("{p}backbone.embeddings.patch_embedding.weight")) && inv.groups.contains_key(&format!("{p}proj_out"))
+}
+
+/// Refuses images for a pack that has no tower, by name.
+pub fn refuse_images_without_tower(o: &ServeOptions, inv: &inventory::PackInventory) -> Result<(), ModelError> {
+    if o.vision.is_some() && !pack_has_tower(inv) {
+        return Err(ModelError::Config("Inkling 2 Mini: this pack has no vision tower; pass --no-vision".into()));
+    }
+    Ok(())
+}
+
 /// What this engine does not serve, refused by name: a flag that is silently ignored would let an operator believe it runs.
 pub fn refuse_unsupported(o: &ServeOptions) -> Result<(), ModelError> {
     if o.drafting {
         return Err(ModelError::Config(format!(
             "Inkling 2 Mini: --spec {} asks for drafts, and this engine serves without a drafter; pass --spec none",
             o.spec
-        )));
-    }
-    if o.vision.is_some() {
-        return Err(ModelError::Config(format!(
-            "Inkling 2 Mini: the vision tower ({VISION_TOWER}) is not built; pass --no-vision"
         )));
     }
     if !matches!(o.prefix_cache, PrefixCacheOption::Off | PrefixCacheOption::Mib(0)) || o.prefix_pool {
@@ -108,17 +133,24 @@ pub fn plan_with_free(
         vision: None,
         trees: false,
     };
+    let vision = vision_options(o);
+    let mem = MemoryOptions { vision, ..mem };
     let profile = memory::memory_profile(cfg, bits, &mem).map_err(|e| ModelError::Config(e.to_string()))?;
-    let free = hostmem::planning_free(cuda_free, host).saturating_sub(weight_bytes);
+    let tower = profile.vision().map_or(0, |v| v.weight_bytes.unwrap_or(0) + v.encoder_scratch_bytes);
+    let free = hostmem::planning_free(cuda_free, host).saturating_sub(weight_bytes + tower);
+    let reserve = |slots: usize| -> Result<u64, gb_sched::MemoryError> {
+        vision.map_or(Ok(0), |v| profile.vision_reserve_bytes(0, v.concurrent_images(slots)))
+    };
     let cap = |slots: usize| o.kv_tokens.map_or(max_context as u64 * slots as u64, |t| t as u64);
     let plan_at = |slots: usize| {
+        let vr = reserve(slots).map_err(|_| crate::plan::PlanError::Overflow("the vision reserve"))?;
         plan_memory_cached_windowed(
             &profile,
             free,
             o.floor_bytes,
             slots,
             cap(slots),
-            0,
+            vr,
             PrefixCacheOption::Off.request(),
             0,
             0,
@@ -127,8 +159,9 @@ pub fn plan_with_free(
     };
     let choice = choose_slots(o.slots, o.slots_auto, cap(o.slots), plan_at).map_err(|e| {
         ModelError::Config(format!(
-            "inkling2_loop memory plan: {e}; MemAvailable after the weights {:.1} GiB",
-            gib(free)
+            "inkling2_loop memory plan: {e}; MemAvailable after the weights {:.1} GiB (the tower's {:.2} GiB among them)",
+            gib(free),
+            gib(tower)
         ))
     })?;
     let p = &choice.plan;
@@ -142,6 +175,7 @@ pub fn plan_with_free(
         )));
     }
     let model = ModelOptions { slots: choice.slots, kv_pages: p.kv_blocks, ..mo0 };
+    let vision_reserve = reserve(choice.slots).map_err(|e| ModelError::Config(e.to_string()))?;
     Ok(ServePlan {
         requested_slots: choice.requested,
         model,
@@ -149,6 +183,8 @@ pub fn plan_with_free(
         plan: choice.plan,
         weight_bytes,
         free_after_weights: free,
+        tower_bytes: tower,
+        vision_reserve,
     })
 }
 
@@ -167,7 +203,7 @@ pub fn capacity_line(sp: &ServePlan, o: &ServeOptions) -> String {
     format!(
         "rexl3 event=inkling2_loop_plan slots={} max_context={} kv_pages={} kv_tokens={} kv_gib={:.2} lanes_at_max_context={} \
          weights_gib={:.2} free_after_gib={:.2} floor_gib={:.2} reserve_gib={:.2} state_mib_per_slot={:.1} kv_bytes_per_token={} \
-         kv_dtype=int8 drafter=none prefix_cache=off spare_gib={:.2}",
+         kv_dtype=int8 drafter=none prefix_cache=off spare_gib={:.2} tower_gib={:.2} vision_reserve_gib={:.2}",
         sp.model.slots,
         sp.model.max_context,
         p.kv_blocks,
@@ -181,6 +217,8 @@ pub fn capacity_line(sp: &ServePlan, o: &ServeOptions) -> String {
         p.state_bytes_per_slot as f64 / 1048576.0,
         sp.profile.kv_bytes_per_token(),
         gib(p.spare_bytes),
+        gib(sp.tower_bytes),
+        gib(sp.vision_reserve),
     )
 }
 
@@ -196,6 +234,14 @@ impl LoopRank for Inkling2LoopRank {
     }
     fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
         Inkling2LoopRank::prefill_chunk(self, b, want)
+    }
+    fn prefill_chunk_mm(
+        &mut self,
+        b: &RowBatch,
+        want: Option<usize>,
+        splices: &[super::vision::LoopSplice],
+    ) -> Result<Option<Candidates>, ModelError> {
+        Inkling2LoopRank::prefill_chunk_mm(self, b, want, splices)
     }
     fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
         Inkling2LoopRank::window_candidates(self, b, count)
@@ -213,6 +259,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     let o = ctx.options;
     refuse_unsupported(o)?;
     let (ck, inv) = inventory::scan(&fam.dir).map_err(ModelError::Config)?;
+    refuse_images_without_tower(o, &inv)?;
     let w = bind::bind(cfg, &inv).map_err(|e| ModelError::Config(e.to_string()))?;
     let bits = w.census().pack_bits().map_err(ModelError::Config)?;
     let sp = plan_rank(cfg, &bits, o)?;
@@ -234,6 +281,23 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     }
     boot::mark("weights_loaded", Some(gib(dw.bytes)));
     let rank = Inkling2LoopRank::new(cfg.clone(), dw, sp.model.clone())?;
+    // the tower, after the rank's weights (its bytes were taken out of the plan)
+    let tower = match vision_options(o) {
+        Some(v) => {
+            let pack =
+                crate::pack::Pack::open(&fam.dir).map_err(|e| ModelError::Config(format!("{}: {e}", fam.dir.display())))?;
+            let enc = LoopEncoder::from_pack(&pack, cfg, o, FeatureBudget::new(sp.vision_reserve))?;
+            eprintln!(
+                "rexl3 event=inkling2_loop_vision_loaded tokens={} planned_tower_gib={:.3} scratch_mib={:.1} features_reserve_gib={:.2}",
+                v.max_image_tokens,
+                gib(sp.tower_bytes),
+                enc.scratch_allocated() as f64 / 1048576.0,
+                gib(sp.vision_reserve)
+            );
+            Some((enc, v))
+        }
+        None => None,
+    };
     let backend = Inkling2LoopBackend::new(rank, sp.model.prefill_rows, sp.model.slots, sp.model.window_rows)?;
     let admission = sp
         .plan
@@ -249,6 +313,11 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
         Box::new(|| Box::new(NoDrafts)),
     );
     boot::fact("spec_budget", "none");
+    // the encoder is published only now that the engine exists: a request that carries an image cannot arrive before
+    if let (Some((enc, v)), Some(slot)) = (tower, o.vision.as_ref()) {
+        let _ = slot.set(Arc::new(crate::serve::VisionService::new(Box::new(enc), v.max_image_tokens)));
+        eprintln!("rexl3 event=vision_ready family=inkling2_loop tokens={}", v.max_image_tokens);
+    }
     Ok(Box::new(engine))
 }
 
@@ -324,6 +393,40 @@ mod tests {
     }
 
     #[test]
+    fn images_take_the_tower_and_the_feature_reserve_out_of_the_plan() {
+        let mut o = options(4, 262_144);
+        let text = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        assert_eq!((text.tower_bytes, text.vision_reserve), (0, 0));
+        o.vision = Some(Default::default());
+        let sp = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        let v = sp.profile.vision().unwrap();
+        assert_eq!(sp.tower_bytes, v.weight_bytes.unwrap() + v.encoder_scratch_bytes);
+        assert!(sp.vision_reserve >= v.feature_bytes_per_image, "{}", sp.vision_reserve);
+        assert_eq!(sp.free_after_weights, text.free_after_weights - sp.tower_bytes);
+        // the line reports both
+        assert!(capacity_line(&sp, &o).contains("tower_gib=0."), "{}", capacity_line(&sp, &o));
+        // the pool is the same: the tower comes out of the spare memory
+        assert_eq!(sp.plan.kv_tokens, text.plan.kv_tokens);
+    }
+
+    #[test]
+    fn a_pack_without_a_tower_refuses_images_by_name_and_serves_text() {
+        let inv = inventory::from_table(include_str!("../../../../../testdata/inkling2_loop/tensor_inventory.tsv")).unwrap();
+        assert!(pack_has_tower(&inv));
+        let mut o = options(1, 4096);
+        o.vision = Some(Default::default());
+        assert!(refuse_images_without_tower(&o, &inv).is_ok());
+        let mut bare = inv.clone();
+        bare.plain.retain(|k, _| !k.starts_with("model.visual."));
+        bare.groups.retain(|k, _| !k.starts_with("model.visual."));
+        assert!(!pack_has_tower(&bare));
+        assert!(refuse_images_without_tower(&o, &bare).unwrap_err().to_string().contains("no vision tower; pass --no-vision"));
+        // --no-vision on the same pack is untouched
+        o.vision = None;
+        assert!(refuse_images_without_tower(&o, &bare).is_ok());
+    }
+
+    #[test]
     fn what_the_engine_does_not_serve_is_refused_by_name() {
         let ok = options(1, 4096);
         assert!(refuse_unsupported(&ok).is_ok());
@@ -331,9 +434,10 @@ mod tests {
         o.drafting = true;
         o.spec = gb_spec::SpecMode::Copy;
         assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("--spec copy asks for drafts"));
+        // images are served: the tower is not refused
         let mut o = ok.clone();
         o.vision = Some(Default::default());
-        assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("--no-vision"));
+        assert!(refuse_unsupported(&o).is_ok());
         let mut o = ok.clone();
         o.prefix_cache = PrefixCacheOption::On;
         assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("prefix cache is not built"));

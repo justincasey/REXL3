@@ -226,6 +226,11 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "inkling2_loop_attention",
     "inkling2_loop_attn_res_mix",
     "inkling2_loop_controllers",
+    // Inkling 2 Mini's vision tower (`families::inkling2_loop::vision`, `gb_cuda::inkling2::vision` at 2,304-wide features; record
+    // a lab record: per-token cosine vs the pinned Hugging Face tower on the pack's own weights, batch ==
+    // alone, graph == eager, preprocessing equal to the Hugging Face image processor byte for byte) and its serving path (encoder
+    // service, splice into the prefill embeddings; record bench/records/<date>-vision-smoke).
+    "vision_inkling2_loop",
 ];
 
 /// Components of `required` that are not built, in the order given.

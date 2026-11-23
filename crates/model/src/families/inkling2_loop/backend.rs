@@ -3,11 +3,15 @@
 //! of the last window a commit may keep) and latches errors for `take_error` (the trait's methods cannot fail: an error is answered
 //! with NaN rows, a fatal one stops the engine).
 //!
-//! The Mini serves text, without drafts and without a prefix cache: the backend reports none of them (`prefix_caps` is `None`, no
+//! **Images.** A chunk that meets an image span carries the span's feature rows (the tower made them) in [`LoopRank::prefill_chunk_mm`]
+//! as splices clipped to the chunk; a chunk without one is the plain prefill call.
+//!
+//! The Mini serves without drafts and without a prefix cache: the backend reports none of them (`prefix_caps` is `None`, no
 //! proposals), and `engine::build` refuses each by name when it is asked for. The rank is reached through [`LoopRank`], the calls
 //! this backend makes of it, so the slicing and the bookkeeping are tested on the host against a recording rank.
 
 use super::memory::{MAX_CANDIDATES, SLOT_WINDOW_ROWS};
+use super::vision::LoopSplice;
 use crate::error::ModelError;
 use crate::forward::Candidates;
 use crate::rows::RowBatch;
@@ -26,6 +30,8 @@ pub trait LoopRank {
     fn end_slot(&mut self, slot: usize);
     /// One prefill chunk; the candidates of row `want` of the chunk when asked.
     fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError>;
+    /// [`LoopRank::prefill_chunk`] of one prompt's chunk whose image rows take `splices` (chunk-relative).
+    fn prefill_chunk_mm(&mut self, b: &RowBatch, want: Option<usize>, splices: &[LoopSplice]) -> Result<Option<Candidates>, ModelError>;
     /// One verify window over the slots of `b`: `count` candidates of every row.
     fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError>;
     /// Keeps the first `keep` rows of `slot`'s last window.
@@ -140,11 +146,19 @@ impl<R: LoopRank> Inkling2LoopBackend<R> {
         slot: usize,
         first: usize,
         tokens: &[u32],
+        images: &[ImageSpan],
         candidates: Option<usize>,
     ) -> Result<Option<RowOutput>, ModelError> {
         let b = RowBatch::from_requests(&[RowRequest { slot, first_position: first as u64, tokens: tokens.to_vec() }]);
         let want = candidates.map(|_| b.rows - 1);
-        let c = self.rank.prefill_chunk(&b, want)?;
+        let end = first + tokens.len();
+        let mut splices: Vec<LoopSplice> = Vec::new();
+        for im in images {
+            if let Some(s) = LoopSplice::from_span(im)?.clip(first, end) {
+                splices.push(s);
+            }
+        }
+        let c = if splices.is_empty() { self.rank.prefill_chunk(&b, want)? } else { self.rank.prefill_chunk_mm(&b, want, &splices)? };
         let Some(n) = candidates else { return Ok(None) };
         let c = c.ok_or_else(|| ModelError::Request("no candidates for the final prefill slice".into()))?;
         row_of(&c, 0, n).map(Some)
@@ -168,6 +182,7 @@ impl<R: LoopRank> Inkling2LoopBackend<R> {
         slot: usize,
         start: u64,
         tokens: &[u32],
+        images: &[ImageSpan],
         total: usize,
         candidates: usize,
     ) -> Result<RowOutput, ModelError> {
@@ -182,20 +197,27 @@ impl<R: LoopRank> Inkling2LoopBackend<R> {
         while at < piece_end {
             let end = next_chunk_end(at, piece_end, self.effective_chunk());
             let want = (end == piece_end).then_some(candidates);
-            last = self.run_chunk(slot, at, &tokens[at - first..end - first], want)?;
+            last = self.run_chunk(slot, at, &tokens[at - first..end - first], images, want)?;
             at = end;
         }
         last.ok_or_else(|| ModelError::Request("prefill produced no candidates".into()))
     }
 
-    fn slice_inner(&mut self, slot: usize, prompt: &[u32], done: usize, candidates: usize) -> Result<PrefillStep, ModelError> {
+    fn slice_inner(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        images: &[ImageSpan],
+        done: usize,
+        candidates: usize,
+    ) -> Result<PrefillStep, ModelError> {
         if done >= prompt.len() {
             return Err(ModelError::Request("empty or completed prefill slice".into()));
         }
         self.start(slot, done, prompt.len(), candidates)?;
         let end = next_chunk_end(done, prompt.len(), self.effective_chunk());
         let want = (end == prompt.len()).then_some(candidates);
-        let row = self.run_chunk(slot, done, &prompt[done..end], want)?;
+        let row = self.run_chunk(slot, done, &prompt[done..end], images, want)?;
         Ok(PrefillStep { done: end, row })
     }
 
@@ -252,10 +274,25 @@ impl<R: LoopRank> Backend for Inkling2LoopBackend<R> {
         if self.dead() {
             return nan_row(candidates);
         }
-        match self.prefill_inner(slot, start, tokens, total, candidates) {
+        match self.prefill_inner(slot, start, tokens, &[], total, candidates) {
             Ok(row) => row,
             Err(e) => {
                 self.record(&format!("prefill of slot {slot}"), &e);
+                self.drop_slot(slot);
+                nan_row(candidates)
+            }
+        }
+    }
+
+    fn prefill_mm(&mut self, slot: usize, start: u64, tokens: &[u32], images: &[ImageSpan], candidates: usize) -> RowOutput {
+        if self.dead() {
+            return nan_row(candidates);
+        }
+        let total = (start as usize).saturating_add(tokens.len());
+        match self.prefill_inner(slot, start, tokens, images, total, candidates) {
+            Ok(row) => row,
+            Err(e) => {
+                self.record(&format!("multimodal prefill of slot {slot}"), &e);
                 self.drop_slot(slot);
                 nan_row(candidates)
             }
@@ -266,7 +303,7 @@ impl<R: LoopRank> Backend for Inkling2LoopBackend<R> {
         &mut self,
         slot: usize,
         prompt: &[u32],
-        _images: &[ImageSpan],
+        images: &[ImageSpan],
         done: usize,
         candidates: usize,
     ) -> PrefillStep {
@@ -274,7 +311,7 @@ impl<R: LoopRank> Backend for Inkling2LoopBackend<R> {
         if self.dead() {
             return fail(candidates);
         }
-        match self.slice_inner(slot, prompt, done, candidates) {
+        match self.slice_inner(slot, prompt, images, done, candidates) {
             Ok(step) => step,
             Err(e) => {
                 self.record(&format!("prefill slice of slot {slot}"), &e);
@@ -367,6 +404,11 @@ mod tests {
         }
         fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
             self.calls.push(format!("prefill rows={} want={want:?}", b.rows));
+            Ok(want.map(|_| Candidates { rows: 1, count: 2, ids: vec![b.rows as i32, 0], vals: vec![1.0, 0.5] }))
+        }
+        fn prefill_chunk_mm(&mut self, b: &RowBatch, want: Option<usize>, sp: &[LoopSplice]) -> Result<Option<Candidates>, ModelError> {
+            let cuts: Vec<String> = sp.iter().map(|s| format!("{}+{}@{}", s.src, s.n, s.dst)).collect();
+            self.calls.push(format!("prefill_mm rows={} want={want:?} splices={cuts:?}", b.rows));
             Ok(want.map(|_| Candidates { rows: 1, count: 2, ids: vec![b.rows as i32, 0], vals: vec![1.0, 0.5] }))
         }
         fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
@@ -470,6 +512,44 @@ mod tests {
         b.prefill(0, 0, &[1], 0);
         assert!(b.take_error().unwrap().to_string().contains("candidate count"));
         assert!(b.rank.calls.is_empty());
+    }
+
+    fn image(start: usize, merged: (usize, usize)) -> ImageSpan {
+        let tokens = merged.0 * merged.1;
+        let rows = vec![0u16; tokens * 2304];
+        let f = super::super::vision::LoopImageFeatures::from_rows(rows, merged, 2304, 9).unwrap();
+        ImageSpan { start, tokens, merged, features: std::sync::Arc::new(f), key: 9 }
+    }
+
+    #[test]
+    fn an_image_span_is_clipped_to_each_chunk_it_meets() {
+        // chunk grid of 4: an image of 6 placeholders at rows 2..8 meets chunks [0,4), [4,8)
+        let mut b = Inkling2LoopBackend::new(Recorder::default(), 4, 4, 64).unwrap();
+        let prompt: Vec<u32> = (0..10).collect();
+        let im = [image(2, (2, 3))];
+        let mut done = 0;
+        while done < prompt.len() {
+            done = b.prefill_slice(0, &prompt, &im, done, 2).done;
+        }
+        assert!(b.take_error().is_none());
+        assert_eq!(
+            b.rank.calls[1..],
+            [
+                "prefill_mm rows=4 want=None splices=[\"0+2@2\"]",
+                "prefill_mm rows=4 want=None splices=[\"2+4@0\"]",
+                "prefill rows=2 want=Some(1)"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_image_span_with_the_wrong_features_fails_the_slot_by_name() {
+        let mut b = backend();
+        let mut im = image(0, (1, 2));
+        im.features = std::sync::Arc::new(5u8);
+        let r = b.prefill_mm(0, 0, &[1, 2, 3], &[im], 2);
+        assert!(r.values.iter().all(|v| v.is_nan()));
+        assert!(b.take_error().unwrap().to_string().contains("not Inkling 2 Mini's"));
     }
 
     #[test]
