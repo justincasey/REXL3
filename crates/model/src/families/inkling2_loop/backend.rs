@@ -926,3 +926,7 @@ mod tests {
 #[cfg(test)]
 #[path = "backend_cache_tests.rs"]
 mod cache_tests;
+
+#[cfg(test)]
+#[path = "backend_spec_tests.rs"]
+mod spec_tests;
