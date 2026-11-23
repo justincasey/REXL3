@@ -969,6 +969,42 @@ GB_EXPORT int gb_i2d_markov_logits(int step, const void* latent, int reqs, const
     return gb_i2d_markov_logits_ld(step, latent, reqs, fold_w, fold_b, base, n, n, col_base, valid, logits, stream);
 }
 
+// Variant (c) of the Markov head (no fold): the logits of step `step` from the base rows and the unembed's output for the head's hidden state.
+// grid (ceil(n / 256), reqs), 256 threads: x = bf16(base + delta), logit = bf16(float(30 tanh(x / 30))) in double, -inf past the valid vocabulary.
+__global__ void __launch_bounds__(256) markov_logits_delta_kernel(int step, const bf16* __restrict__ delta, const bf16* __restrict__ base,
+                                                                  long long ld_base, int n, int col_base, int valid, float* __restrict__ logits) {
+    const int v = blockIdx.x * 256 + threadIdx.x;
+    if (v >= n) return;
+    const size_t b = blockIdx.y;
+    const float x = rbf(__fadd_rn(bf(base[(b * BLK + step) * ld_base + v]), bf(delta[b * n + v])));
+    logits[b * n + v] = col_base + v >= valid ? __int_as_float(0xff800000) : rbf((float)(30.0 * tanh((double)x / 30.0)));
+}
+
+// out [rows][n] bf16 = bf16(y [rows][n] f32 + bias [n] bf16): one fp32 add, one rounding.
+__global__ void __launch_bounds__(256) bias_bf16_kernel(const float* __restrict__ y, const bf16* __restrict__ bias, int rows, int n, bf16* __restrict__ out) {
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (size_t)rows * n) return;
+    out[i] = tobf(__fadd_rn(y[i], bf(bias[i % n])));
+}
+
+GB_EXPORT int gb_i2d_markov_logits_delta(int step, const void* delta, int reqs, const void* base, long long ld_base, int n, int col_base, int valid,
+                                         float* logits, void* stream) {
+    if (step < 1 || step >= BLK || reqs < 0 || n < 1 || ld_base < n || !delta || !base || !logits) I2D_BAD();
+    if (reqs == 0) return 0;
+    markov_logits_delta_kernel<<<dim3((unsigned)((n + 255) / 256), (unsigned)reqs), 256, 0, gb_stream(stream)>>>(
+        step, static_cast<const bf16*>(delta), static_cast<const bf16*>(base), ld_base, n, col_base, valid, logits);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_i2d_bias_bf16(const float* y, const void* bias, int rows, int n, void* out, void* stream) {
+    if (rows < 0 || n < 1 || !y || !bias || !out) I2D_BAD();
+    if (rows == 0) return 0;
+    const long long total = (long long)rows * n;
+    bias_bf16_kernel<<<(unsigned)((total + 255) / 256), 256, 0, gb_stream(stream)>>>(y, static_cast<const bf16*>(bias), rows, n,
+                                                                                      static_cast<bf16*>(out));
+    return GB_CHECK_LAUNCH();
+}
+
 GB_EXPORT int gb_i2d_fold_pack(const float* ft, long long ld_ft, const float* fb, int n, void* fold_w, void* fold_b, void* stream) {
     if (n < 1 || ld_ft < n || !ft || !fb || !fold_w || !fold_b) I2D_BAD();
     fold_pack_kernel<<<(unsigned)((n + 31) / 32), 256, 0, gb_stream(stream)>>>(ft, ld_ft, fb, n, static_cast<bf16*>(fold_w),

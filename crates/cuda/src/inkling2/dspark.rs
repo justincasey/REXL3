@@ -113,6 +113,10 @@ mod ffi {
         pub fn gb_i2d_markov_logits_ld(step: i32, latent: *const c_void, reqs: i32, fold_w: *const c_void,
             fold_b: *const c_void, base: *const c_void, ld_base: i64, n: i32, col_base: i32, valid: i32,
             logits: *mut c_void, stream: *mut c_void) -> i32;
+        pub fn gb_i2d_markov_logits_delta(step: i32, delta: *const c_void, reqs: i32, base: *const c_void, ld_base: i64,
+            n: i32, col_base: i32, valid: i32, logits: *mut c_void, stream: *mut c_void) -> i32;
+        pub fn gb_i2d_bias_bf16(y: *const c_void, bias: *const c_void, rows: i32, n: i32, out: *mut c_void,
+            stream: *mut c_void) -> i32;
         pub fn gb_i2d_fold(unembed: *const c_void, n: i32, wout: *const c_void, bout: *const c_void, fold_w: *mut c_void,
             fold_b: *mut c_void, stream: *mut c_void) -> i32;
         pub fn gb_i2d_fold_pack(ft: *const c_void, ld_ft: i64, fb: *const c_void, n: i32, fold_w: *mut c_void,

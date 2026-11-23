@@ -252,6 +252,9 @@ pub struct MiniDraftWeights {
     /// `[201088][256]` and `[201088]`: `bf16(U . hidden_out)`, `bf16(U . hidden_out_bias)` over the unembed's columns
     fold_w: DevBuf,
     fold_b: DevBuf,
+    /// `hidden_out` `[256 -> 2304]` and its bf16 bias `[2304]`, kept for variant (c) (no fold; [`MarkovVariant::Unfolded`])
+    hidden_out: Exl3Weights,
+    hidden_out_bias: DevBuf,
 }
 
 fn cat(parts: &[&[u16]]) -> Vec<u16> {
@@ -305,6 +308,8 @@ impl MiniDraftWeights {
             markov_w1: up(&m.markov_w1)?,
             fold_w: DevBuf::alloc(VOCAB_COLS * MARKOV_RANK * 2)?,
             fold_b: DevBuf::alloc(VOCAB_COLS * 2)?,
+            hidden_out: exl3_no_bias(&m.hidden_out)?,
+            hidden_out_bias: up(&bias_bits(&m.hidden_out))?,
         };
         w.fold(&m.hidden_out, unembed, st)?;
         Ok(w)
@@ -312,7 +317,7 @@ impl MiniDraftWeights {
 
     /// `fold_w`, `fold_b` from `hidden_out` and the EXL3 unembed (module doc).
     fn fold(&self, hidden_out: &LoadedGroup, unembed: &Exl3Weights, st: &Stream) -> Result<(), DraftError> {
-        let ho = exl3_no_bias(hidden_out)?;
+        let ho = &self.hidden_out;
         let r = MARKOV_RANK;
         // the identity (bf16, exact) through hidden_out: row j is H_out's column j, f32 [256][2304]
         let mut eye = vec![0u16; r * r];
@@ -364,17 +369,28 @@ impl MiniDraftWeights {
                     + [&l.q, &l.k, &l.v, &l.o, &l.k_ctx, &l.v_ctx, &l.gate, &l.up, &l.down].iter().map(|w| ex(w)).sum::<usize>()
             })
             .sum();
-        let rest: usize = [&self.mask_embed, &self.norm, &self.mix_norms, &self.alpha, &self.rnn_bias, &self.markov_w1, &self.fold_w, &self.fold_b]
-            .iter()
-            .map(|b| b.bytes())
-            .sum::<usize>()
-            + ex(&self.rnn);
+        let rest: usize = [
+            &self.mask_embed,
+            &self.norm,
+            &self.mix_norms,
+            &self.alpha,
+            &self.rnn_bias,
+            &self.markov_w1,
+            &self.fold_w,
+            &self.fold_b,
+            &self.hidden_out_bias,
+        ]
+        .iter()
+        .map(|b| b.bytes())
+        .sum::<usize>()
+            + ex(&self.rnn)
+            + ex(&self.hidden_out);
         (layers + rest) as u64
     }
 
     /// Bytes of EXL3 workspace every launch of the drafter fits in, for `max_reqs` requests (the commit's 512-row chunks, the block's 8
     /// rows a request, the Markov head's 7).
-    fn workspace_bytes(&self, max_reqs: usize) -> usize {
+    fn workspace_bytes(&self, max_reqs: usize, variant: MarkovVariant) -> usize {
         let need = |w: &Exl3Weights, rows: usize| exl3_workspace_bytes(w, rows.min(128)).max(exl3_workspace_bytes(w, rows));
         let block = max_reqs * BLOCK;
         let mut ws = 0usize;
@@ -386,7 +402,11 @@ impl MiniDraftWeights {
                 ws = ws.max(need(w, COMMIT_CHUNK));
             }
         }
-        ws.max(need(&self.rnn, block))
+        ws = ws.max(need(&self.rnn, block));
+        if variant == MarkovVariant::Unfolded {
+            ws = ws.max(need(&self.hidden_out, max_reqs));
+        }
+        ws
     }
 }
 
@@ -546,13 +566,62 @@ pub fn scratch_bytes_per_req(max_context: usize) -> u64 {
 }
 
 /// Device bytes [`MiniDrafter::new`] allocates for `o` over weights `w` (the state, the scratch and the EXL3 workspace; not the weights):
-/// `slots * slot_bytes + pages * page_bytes + scratch_fixed_bytes + max_reqs * scratch_bytes_per_req + workspace`.
+/// `slots * slot_bytes + pages * page_bytes + scratch_fixed_bytes + max_reqs * scratch_bytes_per_req + workspace`; the folded Markov head
+/// ([`MarkovVariant::Folded`]).
 pub fn planned_bytes(w: &MiniDraftWeights, o: &DrafterOptions) -> u64 {
+    planned_bytes_for(w, o, MarkovVariant::Folded)
+}
+
+/// [`planned_bytes`] for a Markov head variant: variant (c) adds [`markov_c_bytes`] and `hidden_out`'s workspace.
+pub fn planned_bytes_for(w: &MiniDraftWeights, o: &DrafterOptions, variant: MarkovVariant) -> u64 {
     o.slots as u64 * MiniKv::slot_bytes()
         + o.pages as u64 * MiniKv::page_bytes(o.plane)
         + scratch_fixed_bytes()
         + o.max_reqs as u64 * scratch_bytes_per_req(o.max_context)
-        + w.workspace_bytes(o.max_reqs) as u64
+        + w.workspace_bytes(o.max_reqs, variant) as u64
+        + if variant == MarkovVariant::Unfolded { markov_c_bytes(o.max_reqs) } else { 0 }
+}
+
+/// How the Markov head's logits come from the target's unembed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MarkovVariant {
+    /// Variant (a): `hidden_out` folded into the unembed at load (`fold_w`, `fold_b`); one bf16 `[201,088][256]` read a step.
+    #[default]
+    Folded,
+    /// Variant (c): no fold; every step `hid = bf16(hidden_out(latent) + bias)` then `delta = bf16(unembed(hid))` through the target's EXL3
+    /// unembed (7 extra EXL3 unembed launches a round).
+    Unfolded,
+}
+
+/// Device bytes of variant (c)'s scratch: `hid` bf16 `[max_reqs][2304]`, `delta` bf16 `[max_reqs][VOCAB_COLS]`, `y` f32 `[max_reqs][2304]`.
+pub fn markov_c_bytes(max_reqs: usize) -> u64 {
+    (max_reqs * (H * 2 + VOCAB_COLS * 2 + H * 4)) as u64
+}
+
+/// The variant `REXL3_INKLING2_LOOP_MARKOV` names: `a` or empty (or unset) folded, `c` unfolded, anything else refused.
+fn markov_variant_from_env() -> Result<MarkovVariant, DraftError> {
+    match std::env::var("REXL3_INKLING2_LOOP_MARKOV").as_deref() {
+        Err(_) | Ok("") | Ok("a") => Ok(MarkovVariant::Folded),
+        Ok("c") => Ok(MarkovVariant::Unfolded),
+        Ok(other) => refused(format!("REXL3_INKLING2_LOOP_MARKOV={other:?}: expected a or c")),
+    }
+}
+
+/// Variant (c)'s scratch.
+struct MarkovC {
+    hid: DevBuf,
+    delta: DevBuf,
+    y: DevBuf,
+}
+
+impl MarkovC {
+    fn new(max_reqs: usize) -> Result<Self, CudaError> {
+        Ok(MarkovC {
+            hid: DevBuf::alloc(max_reqs * H * 2)?,
+            delta: DevBuf::alloc(max_reqs * VOCAB_COLS * 2)?,
+            y: DevBuf::alloc(max_reqs * H * 4)?,
+        })
+    }
 }
 
 struct Scratch {
@@ -602,10 +671,12 @@ struct Scratch {
     row_pos: DevBuf,
     seg_last: DevBuf,
     seg_slot: DevBuf,
+    /// variant (c)'s scratch (allocated only when the variant is [`MarkovVariant::Unfolded`])
+    mc: Option<MarkovC>,
 }
 
 impl Scratch {
-    fn new(w: &MiniDraftWeights, o: &DrafterOptions) -> Result<Self, CudaError> {
+    fn new(w: &MiniDraftWeights, o: &DrafterOptions, variant: MarkovVariant) -> Result<Self, CudaError> {
         let r = o.max_reqs;
         let rows = r * BLOCK;
         let max_parts = attn_parts(false, o.max_context).max(2);
@@ -654,7 +725,7 @@ impl Scratch {
             picked: al(r * BLOCK * 4)?,
             req_slot: al(r * 4)?,
             req_p: al(r * 4)?,
-            ws: al(w.workspace_bytes(r))?,
+            ws: al(w.workspace_bytes(r, variant))?,
             ctx,
             kk: al(COMMIT_CHUNK * KV_W * 2)?,
             vv: al(COMMIT_CHUNK * KV_W * 2)?,
@@ -663,8 +734,9 @@ impl Scratch {
             row_pos: al(COMMIT_CHUNK * 4)?,
             seg_last: al(r * 4)?,
             seg_slot: al(r * 4)?,
+            mc: if variant == MarkovVariant::Unfolded { Some(MarkovC::new(r)?) } else { None },
         };
-        s.bytes = total.get() + ctx_block.bytes() as u64;
+        s.bytes = total.get() + ctx_block.bytes() as u64 + if s.mc.is_some() { markov_c_bytes(r) } else { 0 };
         Ok(s)
     }
 }
@@ -676,6 +748,7 @@ pub struct MiniDrafter {
     opts: DrafterOptions,
     s: Scratch,
     stage: HostStage,
+    variant: MarkovVariant,
 }
 
 impl MiniDrafter {
@@ -683,12 +756,14 @@ impl MiniDrafter {
         if opts.max_reqs == 0 || opts.max_reqs > opts.slots || opts.max_context == 0 {
             return refused(format!("drafter options {opts:?}"));
         }
+        let variant = markov_variant_from_env()?;
         Ok(MiniDrafter {
             kv: MiniKv::new(opts.slots, opts.pages, opts.plane)?,
-            s: Scratch::new(&w, &opts)?,
+            s: Scratch::new(&w, &opts, variant)?,
             w,
             opts,
             stage: HostStage::new(),
+            variant,
         })
     }
 
@@ -705,9 +780,33 @@ impl MiniDrafter {
         self.kv.reset_slot(slot);
     }
 
-    /// Device bytes this drafter allocated (state, scratch and workspace, counted at allocation; not the weights): [`planned_bytes`].
+    /// Device bytes this drafter allocated (state, scratch and workspace, counted at allocation; not the weights): [`planned_bytes_for`]
+    /// of its [`MarkovVariant`] ([`planned_bytes`] for the default).
     pub fn bytes(&self) -> u64 {
         self.kv.bytes() + self.s.bytes
+    }
+
+    pub fn markov_variant(&self) -> MarkovVariant {
+        self.variant
+    }
+
+    /// Switches the Markov head variant (lab and tests): allocates variant (c)'s scratch and regrows the EXL3 workspace, or frees them and
+    /// restores the folded size. Not while a launch is in flight or captured.
+    pub fn set_markov_variant(&mut self, v: MarkovVariant, st: &Stream) -> Result<(), DraftError> {
+        if v == self.variant {
+            return Ok(());
+        }
+        st.sync()?;
+        let r = self.opts.max_reqs;
+        let ws = DevBuf::alloc(self.w.workspace_bytes(r, v))?;
+        let mc = if v == MarkovVariant::Unfolded { Some(MarkovC::new(r)?) } else { None };
+        let s = &mut self.s;
+        s.bytes = s.bytes - s.ws.bytes() as u64 + ws.bytes() as u64;
+        s.bytes = if mc.is_some() { s.bytes + markov_c_bytes(r) } else { s.bytes - markov_c_bytes(r) };
+        s.ws = ws;
+        s.mc = mc;
+        self.variant = v;
+        Ok(())
     }
 
     /// Bytes of one slot's snapshot: the two local rings `[RING_ROWS][KV_ROW]` bf16 in ring order, then `f_rnn` `[2304]` bf16.
@@ -1044,6 +1143,9 @@ impl MiniDrafter {
     ) -> Result<(), DraftError> {
         let rows = b * BLOCK;
         let s = &mut self.s;
+        if s.mc.is_some() && s.ws.bytes() < exl3_workspace_bytes(t.unembed, b) {
+            return refused(format!("the EXL3 workspace of {} bytes does not fit the unembed at {b} rows", s.ws.bytes()));
+        }
         let w = &self.w;
         let kv = &self.kv;
         unsafe {
@@ -1186,20 +1288,44 @@ impl MiniDrafter {
                     s.latent.ptr(),
                     st.raw(),
                 ))?;
-                check(ffi::gb_i2d_markov_logits_ld(
-                    step as i32,
-                    s.latent.ptr(),
-                    b as i32,
-                    w.fold_w.ptr(),
-                    w.fold_b.ptr(),
-                    s.base.ptr(),
-                    VOCAB_COLS as i64,
-                    VOCAB_COLS as i32,
-                    0,
-                    VOCAB_VALID as i32,
-                    s.logits.ptr(),
-                    st.raw(),
-                ))?;
+                if s.mc.is_none() {
+                    check(ffi::gb_i2d_markov_logits_ld(
+                        step as i32,
+                        s.latent.ptr(),
+                        b as i32,
+                        w.fold_w.ptr(),
+                        w.fold_b.ptr(),
+                        s.base.ptr(),
+                        VOCAB_COLS as i64,
+                        VOCAB_COLS as i32,
+                        0,
+                        VOCAB_VALID as i32,
+                        s.logits.ptr(),
+                        st.raw(),
+                    ))?;
+                }
+            }
+            if let Some(mc) = s.mc.as_mut() {
+                // variant (c): hid = bf16(hidden_out(latent) + bias), delta = bf16(unembed(hid)), then the epilogue of the folded kernel
+                exl3_project(&w.hidden_out, &s.latent, &mut mc.y, b, Exl3Out::F32, &mut s.ws, st)?;
+                unsafe {
+                    check(ffi::gb_i2d_bias_bf16(mc.y.ptr(), w.hidden_out_bias.ptr(), b as i32, H as i32, mc.hid.ptr(), st.raw()))?;
+                }
+                exl3_project(t.unembed, &mc.hid, &mut mc.delta, b, Exl3Out::Bf16, &mut s.ws, st)?;
+                unsafe {
+                    check(ffi::gb_i2d_markov_logits_delta(
+                        step as i32,
+                        mc.delta.ptr(),
+                        b as i32,
+                        s.base.ptr(),
+                        VOCAB_COLS as i64,
+                        VOCAB_COLS as i32,
+                        0,
+                        VOCAB_VALID as i32,
+                        s.logits.ptr(),
+                        st.raw(),
+                    ))?;
+                }
             }
             vocab::topk_local(&s.logits, VOCAB_COLS, shard, 1, 0, 1, b, true, &mut s.exch, st)?;
             vocab::topk_merge(&s.exch, 1, b, 1, &mut s.vals, &mut s.ids, st)?;
