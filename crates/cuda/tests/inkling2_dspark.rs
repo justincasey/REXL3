@@ -1744,6 +1744,242 @@ mod mini_drafter {
         assert!(eager.is_finite() && graph.is_finite() && commit8.is_finite());
     }
 
+    // ------------------------------------------------------------------------------------------------ Markov head variant (c): no fold
+
+    fn median(v: &mut [f64]) -> f64 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0
+    }
+
+    fn assert_sane(name: &str, tokens: &[[u32; DRAFTS]], trace: &[Trace]) {
+        for t in tokens.iter().flatten() {
+            assert!((*t as usize) < VOCAB_VALID, "{name}: pick {t} is not a valid id");
+        }
+        for tr in trace {
+            assert!(tr.logits.iter().all(|x| !x.is_nan()), "{name}: NaN logit");
+            assert!(tr.latent.iter().chain(&tr.state).chain(&tr.hd).all(|&x| bf16(x).is_finite()), "{name}: non-finite state");
+        }
+    }
+
+    #[test]
+    fn mini_markov_variant_c_is_deterministic_and_graph_safe() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let taps = synth_taps(SYN, 71);
+        let toks = synth_tokens(SYN + 1, 72);
+        let lens = [40usize, 1024, 1300];
+        let tables = interleaved(lens.len(), (SYN + BLOCK).div_ceil(PAGE_TOKENS));
+        for plane in [PlaneFmt::Bf16, PlaneFmt::Int8] {
+            for mask in [0, gb_cuda::inkling2::linear::PDL_DECODE_CHAIN | 3] {
+                gb_cuda::exl3_linear::set_pdl_mask(mask).unwrap();
+                let mut r = Run::new(host, &w, plane, &tables, lens.len(), SYN + BLOCK, &taps);
+                assert_eq!(r.d.markov_variant(), MarkovVariant::Folded);
+                r.d.set_markov_variant(MarkovVariant::Unfolded, &r.st).unwrap();
+                assert_eq!(r.d.markov_variant(), MarkovVariant::Unfolded);
+                let o = r.d.options();
+                assert_eq!(r.d.bytes(), planned_bytes_for(&r.d.w, &o, MarkovVariant::Unfolded), "variant c: allocated != planned");
+                let segs: Vec<CommitSeg> =
+                    lens.iter().enumerate().map(|(s, &n)| CommitSeg { slot: s, pos0: 0, rows: n, tap_row0: 0 }).collect();
+                r.commit(&segs);
+                let reqs: Vec<ProposeReq> = lens.iter().enumerate().map(|(s, &n)| ProposeReq { slot: s, anchor: toks[n] }).collect();
+                let forced: Vec<[u32; DRAFTS]> = (0..lens.len()).map(|i| std::array::from_fn(|j| toks[i * 9 + j])).collect();
+                for use_force in [false, true] {
+                    let f = use_force.then_some(&forced[..]);
+                    let opts = ProposeOpts { force: f, trace: true };
+                    // the same proposal twice
+                    let p1 = r.propose(&w, &reqs, &opts);
+                    let p2 = r.propose(&w, &reqs, &opts);
+                    assert_eq!(p1.tokens, p2.tokens, "{plane:?} mask {mask} forced {use_force}: proposals differ");
+                    assert!(p1.trace == p2.trace, "{plane:?} mask {mask} forced {use_force}: traces differ");
+                    assert_sane("variant c", &p1.tokens, p1.trace.as_ref().unwrap());
+                    let t = Run::t(&w);
+                    // eager
+                    let b = r.d.stage_proposal(&reqs, f, &t, &r.st).unwrap();
+                    r.d.enqueue_proposal(b, &t, &r.table, use_force, &r.st).unwrap();
+                    let eager = r.d.finish_proposal(b, use_force, &r.st).unwrap();
+                    let eager_blocks: Vec<_> = (0..b).map(|i| r.d.last_block(i, &r.st).unwrap()).collect();
+                    if !use_force {
+                        assert_eq!(eager, p1.tokens, "propose and eager enqueue differ");
+                    }
+                    // graph: capture, re-stage, replay twice
+                    let g = {
+                        let (d, table, st) = (&mut r.d, &r.table, &r.st);
+                        Graph::capture(st, || d.enqueue_proposal(b, &t, table, use_force, st)).map_err(|_| "capture").unwrap()
+                    };
+                    r.d.stage_proposal(&reqs, f, &t, &r.st).unwrap();
+                    g.launch(&r.st).unwrap();
+                    let replay = r.d.finish_proposal(b, use_force, &r.st).unwrap();
+                    assert_eq!(replay, eager, "{plane:?} mask {mask} forced {use_force}: graph drafts differ");
+                    for (i, e) in eager_blocks.iter().enumerate() {
+                        assert!(r.d.last_block(i, &r.st).unwrap() == *e, "{plane:?} mask {mask} forced {use_force}: request {i}: hd / Markov state differ");
+                    }
+                    r.d.stage_proposal(&reqs, f, &t, &r.st).unwrap();
+                    g.launch(&r.st).unwrap();
+                    assert_eq!(r.d.finish_proposal(b, use_force, &r.st).unwrap(), eager, "second replay");
+                }
+                // back to the fold: the allocation is the default's again
+                r.d.set_markov_variant(MarkovVariant::Folded, &r.st).unwrap();
+                assert_eq!(r.d.bytes(), planned_bytes(&r.d.w, &o), "folded again: allocated != planned");
+                eprintln!("MARKOV_VARIANT_GRAPH {plane:?} pdl mask {mask}: variant c twice equal, graph replay == eager (free and forced)");
+            }
+        }
+        gb_cuda::exl3_linear::set_pdl_mask(0).unwrap();
+    }
+
+    /// One variant's run over `anchors` of one sequence: the free proposals, the teacher-forced traces (forced to `forced`, or to the variant's
+    /// own free drafts) and the picks.
+    struct MarkovPass {
+        free: Vec<[u32; DRAFTS]>,
+        forced_in: Vec<[u32; DRAFTS]>,
+        forced_trace: Vec<Trace>,
+    }
+
+    fn markov_pass(
+        host: &MiniHostDrafter,
+        w: &World,
+        variant: MarkovVariant,
+        feats: &[u16],
+        toks: &[u32],
+        anchors: &[usize],
+        forced: Option<&[[u32; DRAFTS]]>,
+    ) -> MarkovPass {
+        let max_ctx = feats.len() / TAP_ROW + BLOCK;
+        let tables = interleaved(1, max_ctx.div_ceil(PAGE_TOKENS));
+        let mut r = Run::new(host, w, PlaneFmt::Bf16, &tables, 1, max_ctx, feats);
+        r.d.set_markov_variant(variant, &r.st).unwrap();
+        let mut out = MarkovPass { free: vec![], forced_in: vec![], forced_trace: vec![] };
+        let mut done = 0;
+        for (i, &p) in anchors.iter().enumerate() {
+            if p > done {
+                r.commit(&[CommitSeg { slot: 0, pos0: done, rows: p - done, tap_row0: done }]);
+                done = p;
+            }
+            let req = [ProposeReq { slot: 0, anchor: toks[p] }];
+            let free = r.propose(w, &req, &TRACE);
+            assert_sane(&format!("{variant:?} free"), &free.tokens, free.trace.as_ref().unwrap());
+            let f = [forced.map_or(free.tokens[0], |f| f[i])];
+            let fo = r.propose(w, &req, &ProposeOpts { force: Some(&f), trace: true });
+            assert_sane(&format!("{variant:?} forced"), &fo.tokens, fo.trace.as_ref().unwrap());
+            out.free.push(free.tokens[0]);
+            out.forced_in.push(f[0]);
+            out.forced_trace.push(fo.trace.unwrap().remove(0));
+        }
+        out
+    }
+
+    #[test]
+    fn mini_markov_variant_c_agrees_with_a() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        // the real-feature case when the oracle planes are present (its first non-`long` case, else `long`), else synthetic features
+        let (label, feats, toks, anchors, forced): (String, Vec<u16>, Vec<u32>, Vec<usize>, Option<Vec<[u32; DRAFTS]>>) = match oracle_dir() {
+            Some(dir) => {
+                let mut names: Vec<String> = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix("_meta.json").map(String::from))
+                    .collect();
+                names.sort_by_key(|n| (n == "long", n.clone()));
+                match names.first() {
+                    Some(name) => {
+                        let c = load_case(&dir, name);
+                        let toks = c.tokens.iter().map(|&t| t as u32).collect();
+                        (format!("oracle case {name}"), c.feats, toks, c.anchors, Some(c.drafts))
+                    }
+                    None => panic!("no oracle case found in {}", dir.display()),
+                }
+            }
+            None => (
+                "synthetic features".to_string(),
+                synth_taps(SYN, 81),
+                synth_tokens(SYN + 1, 82),
+                vec![5, 40, 300, 700, 1024, 1100, 1300],
+                None,
+            ),
+        };
+        let a = markov_pass(host, &w, MarkovVariant::Folded, &feats, &toks, &anchors, forced.as_deref());
+        let c = markov_pass(host, &w, MarkovVariant::Unfolded, &feats, &toks, &anchors, Some(&a.forced_in));
+        assert_eq!(a.forced_in, c.forced_in);
+        let n = anchors.len();
+        let eq_free: Vec<usize> = (0..DRAFTS).map(|s| (0..n).filter(|&i| a.free[i][s] == c.free[i][s]).count()).collect();
+        // the teacher-forced picks (the argmax of each step's logits given the same previous drafts)
+        let pick = |t: &Trace, s: usize| -> usize {
+            let l = &t.logits[s * VOCAB_COLS..(s + 1) * VOCAB_COLS];
+            (0..VOCAB_VALID).max_by(|&x, &y| l[x].partial_cmp(&l[y]).unwrap().then(y.cmp(&x))).unwrap()
+        };
+        let eq_forced: Vec<usize> =
+            (0..DRAFTS).map(|s| (0..n).filter(|&i| pick(&a.forced_trace[i], s) == pick(&c.forced_trace[i], s)).count()).collect();
+        let (mut max_d, mut sum_d, mut cnt) = (0f32, 0f64, 0usize);
+        let mut per_step = [0f32; DRAFTS];
+        for i in 0..n {
+            for s in 0..DRAFTS {
+                let la = &a.forced_trace[i].logits[s * VOCAB_COLS..(s + 1) * VOCAB_COLS];
+                let lc = &c.forced_trace[i].logits[s * VOCAB_COLS..(s + 1) * VOCAB_COLS];
+                for v in 0..VOCAB_COLS {
+                    if v < VOCAB_VALID {
+                        let d = (la[v] - lc[v]).abs();
+                        assert!(!d.is_nan(), "NaN difference at anchor {i} step {} column {v}", s + 1);
+                        max_d = max_d.max(d);
+                        per_step[s] = per_step[s].max(d);
+                        sum_d += d as f64;
+                        cnt += 1;
+                    } else {
+                        assert_eq!((la[v], lc[v]), (f32::NEG_INFINITY, f32::NEG_INFINITY), "padding column {v} not -inf");
+                    }
+                }
+            }
+        }
+        eprintln!("MARKOV_VARIANT_AGREE {label}, {n} anchors {anchors:?}");
+        eprintln!("MARKOV_VARIANT_AGREE free drafts equal (a vs c) at positions 1..7 of {n}: {eq_free:?}");
+        eprintln!("MARKOV_VARIANT_AGREE teacher-forced argmax equal (a vs c) at positions 1..7 of {n}: {eq_forced:?}");
+        eprintln!(
+            "MARKOV_VARIANT_AGREE teacher-forced logits max |a - c| {max_d} (per step {per_step:?}), mean {:.3e}",
+            sum_d / cnt.max(1) as f64
+        );
+        if let Some(d) = &forced {
+            let eq = |p: &MarkovPass| -> Vec<usize> { (0..DRAFTS).map(|s| (0..n).filter(|&i| p.free[i][s] == d[i][s]).count()).collect() };
+            eprintln!("MARKOV_VARIANT_AGREE free drafts equal to the oracle's at positions 1..7: a {:?}, c {:?}", eq(&a), eq(&c));
+        }
+    }
+
+    #[test]
+    fn mini_markov_variant_c_timing() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let taps = synth_taps(SYN, 91);
+        let toks = synth_tokens(SYN + 1, 92);
+        let tables = interleaved(4, (SYN + BLOCK).div_ceil(PAGE_TOKENS));
+        let mut r = Run::new(host, &w, PlaneFmt::Int8, &tables, 4, SYN + BLOCK, &taps);
+        let segs: Vec<CommitSeg> = (0..4).map(|s| CommitSeg { slot: s, pos0: 0, rows: SYN, tap_row0: 0 }).collect();
+        r.commit(&segs);
+        let t = Run::t(&w);
+        for b in [1usize, 4] {
+            let reqs: Vec<ProposeReq> = (0..b).map(|s| ProposeReq { slot: s, anchor: toks[SYN - s] }).collect();
+            let opts = ProposeOpts { force: None, trace: false };
+            let mut med = [0f64; 2];
+            for (k, v) in [MarkovVariant::Folded, MarkovVariant::Unfolded].into_iter().enumerate() {
+                r.d.set_markov_variant(v, &r.st).unwrap();
+                for _ in 0..3 {
+                    r.d.propose(&reqs, &t, &r.table, &opts, &r.st).unwrap();
+                }
+                let mut ms: Vec<f64> = (0..20)
+                    .map(|_| {
+                        let t0 = std::time::Instant::now();
+                        r.d.propose(&reqs, &t, &r.table, &opts, &r.st).unwrap();
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    })
+                    .collect();
+                med[k] = median(&mut ms);
+            }
+            eprintln!(
+                "MARKOV_VARIANT_TIMING b={b} at {SYN} positions (int8 plane, median of 20 propose calls): a {:.3} ms, c {:.3} ms, c - a {:.3} ms per round",
+                med[0],
+                med[1],
+                med[1] - med[0]
+            );
+            assert!(med[0].is_finite() && med[1].is_finite());
+        }
+    }
+
     // unused-import guards for names only some cfgs touch
     #[allow(dead_code)]
     fn _names(_: &[u8]) {
