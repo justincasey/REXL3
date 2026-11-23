@@ -205,6 +205,13 @@ impl TreeRequest {
     }
 }
 
+/// What [`Backend::chained_round`] answers: the drafts of each request (as many as were asked of it) and each request's rows
+/// (`1 + drafts` of them).
+pub struct ChainedRound {
+    pub drafts: Vec<Vec<u32>>,
+    pub rows: Vec<Vec<RowOutput>>,
+}
+
 /// What the engine needs from a model runtime.
 ///
 /// The contract: every row's output is bit-identical to what the same backend returns for that row in a
@@ -303,6 +310,16 @@ pub trait Backend {
     fn step_verified(&mut self, reqs: &[RowRequest], candidates: usize, greedy: &[bool]) -> Vec<Vec<RowOutput>> {
         assert_eq!(reqs.len(), greedy.len(), "step_verified: flags and requests differ in length");
         self.step(reqs, candidates)
+    }
+    /// A decode round whose drafts ride its own verify window, run as ONE chain: the backend drafts for the requests whose `draft_max[i]`
+    /// is above 0, puts the drafts into the window's rows on the device without waiting for them on the host, runs the window, and
+    /// answers once with the drafts and the window's rows. `reqs[i].tokens` holds only the token not yet fed; the backend appends the
+    /// drafts (exactly `draft_max[i]` of them, each from the drafter it would have answered `propose_batch_scored` with, so the window it
+    /// runs is the one `step_verified` would have run for those drafts). `None` (the default, and the answer of a backend that cannot serve
+    /// every asked stream natively right now): nothing was started, the engine runs `propose_batch_scored` and `step_verified`.
+    fn chained_round(&mut self, reqs: &[RowRequest], draft_max: &[usize], candidates: usize, greedy: &[bool]) -> Option<ChainedRound> {
+        let _ = (reqs, draft_max, candidates, greedy);
+        None
     }
     /// Keep the first `keep` rows of `slot`'s last step (drop the rejected drafts' KV and state).
     fn commit(&mut self, slot: usize, keep: usize);
@@ -1957,6 +1974,40 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// [`Backend::chained_round`] for the active sequences: the base rows (the token not yet fed), the draft counts the `Plan` budget fixed,
+    /// and the answer checked against them. `Ok(None)`: the backend does not chain this round, nothing was started.
+    fn chained_round(
+        &mut self,
+        ask_max: &[usize],
+        cand: usize,
+        greedy: &[bool],
+    ) -> Result<Option<(Vec<Proposal>, Vec<Vec<RowOutput>>)>, StepError> {
+        let base: Vec<RowRequest> = self
+            .active
+            .iter()
+            .map(|s| RowRequest { slot: s.slot, tokens: vec![*s.tokens.last().unwrap()], first_position: (s.tokens.len() - 1) as u64 })
+            .collect();
+        let Some(out) = self.backend.chained_round(&base, ask_max, cand, greedy) else { return Ok(None) };
+        if let Some(m) = self.backend_fault()? {
+            return Err(StepError::Backend(m));
+        }
+        if out.drafts.len() != base.len() || out.rows.len() != base.len() {
+            return Err(StepError::BackendShape(format!(
+                "a chained round answered {} draft lists and {} row lists for {} requests",
+                out.drafts.len(),
+                out.rows.len(),
+                base.len()
+            )));
+        }
+        for (i, d) in out.drafts.iter().enumerate() {
+            if d.len() > ask_max[i] {
+                return Err(StepError::BackendShape(format!("request {i}: {} drafts of {} asked", d.len(), ask_max[i])));
+            }
+        }
+        let proposals = out.drafts.into_iter().map(|tokens| Proposal { tokens, ..Default::default() }).collect();
+        Ok(Some((proposals, out.rows)))
+    }
+
     fn decode_round(&mut self) -> Result<bool, StepError> {
         if self.active.is_empty() {
             return Ok(false);
@@ -2002,33 +2053,52 @@ impl<B: Backend> Engine<B> {
         };
         // one backend call for every sequence that wants drafts, so a drafter that batches reads its weights once
         let asks: Vec<usize> = (0..self.active.len()).filter(|&i| ask_max[i] > 0).collect();
+        let vocab = self.backend.vocab_size();
+        let cand = self.active.iter().map(|s| s.req.sampling.candidate_count(vocab)).max().unwrap();
+        // the backend may verify all-greedy windows on the device (fewer readback bytes); the flag of
+        // each request is exactly "samples at temperature 0" and a backend must ignore it if it cannot
+        let greedy: Vec<bool> = self.active.iter().map(|s| s.req.sampling.temperature == 0.0).collect();
         round_trace::mark("plan0");
         let t_draft = Instant::now();
-        let native = {
-            let reqs: Vec<ProposeRequest> = asks
-                .iter()
-                .map(|&i| {
-                    let s = &self.active[i];
-                    ProposeRequest { slot: s.slot, tokens: &s.tokens, sampling: &s.req.sampling, max: ask_max[i] }
-                })
-                .collect();
-            self.backend.propose_batch_scored(&reqs)
+        // The `Plan` budget fixed every stream's draft count before the draft; a backend that can run the draft and its window as one chain
+        // (no host wait between them) takes the round whole. It answers for the window too: its time is the round's verify time.
+        let chained = if self.policy == BudgetPolicy::Plan && !asks.is_empty() {
+            self.chained_round(&ask_max, cand, &greedy)?
+        } else {
+            None
         };
-        // a recoverable drafting error only costs this round its native drafts (the sequences' own drafters fill in; drafts
-        // never change what is emitted); a fatal one stops the engine
-        self.backend_fault()?;
-        let mut proposals: Vec<Proposal> = vec![Proposal::default(); self.active.len()];
-        for (&i, d) in asks.iter().zip(native) {
-            let s = &mut self.active[i];
-            proposals[i] = match d {
-                Some(d) => d,
-                None => Proposal { tokens: s.drafter.propose(&s.tokens, &s.req.sampling, ask_max[i]), ..Default::default() },
-            };
-        }
-        round_trace::mark("proposed");
-        let draft_ns = t_draft.elapsed().as_nanos() as u64;
-        // what the draft that ran is modelled to have cost: a decision made after it holds the round to its whole-round rate
-        let spent_draft_ms = self.round_cost.draft_ms(asks.len(), proposals.iter().map(|p| p.tokens.len()).sum());
+        let chain_ns = chained.as_ref().map(|_| t_draft.elapsed().as_nanos() as u64);
+        let (proposals, draft_ns, spent_draft_ms, mut chain_rows) = match chained {
+            Some((proposals, rows)) => (proposals, 0u64, 0.0f64, Some(rows)),
+            None => {
+                let native = {
+                    let reqs: Vec<ProposeRequest> = asks
+                        .iter()
+                        .map(|&i| {
+                            let s = &self.active[i];
+                            ProposeRequest { slot: s.slot, tokens: &s.tokens, sampling: &s.req.sampling, max: ask_max[i] }
+                        })
+                        .collect();
+                    self.backend.propose_batch_scored(&reqs)
+                };
+                // a recoverable drafting error only costs this round its native drafts (the sequences' own drafters fill in; drafts
+                // never change what is emitted); a fatal one stops the engine
+                self.backend_fault()?;
+                let mut proposals: Vec<Proposal> = vec![Proposal::default(); self.active.len()];
+                for (&i, d) in asks.iter().zip(native) {
+                    let s = &mut self.active[i];
+                    proposals[i] = match d {
+                        Some(d) => d,
+                        None => Proposal { tokens: s.drafter.propose(&s.tokens, &s.req.sampling, ask_max[i]), ..Default::default() },
+                    };
+                }
+                round_trace::mark("proposed");
+                let draft_ns = t_draft.elapsed().as_nanos() as u64;
+                // what the draft that ran is modelled to have cost: a decision made after it holds the round to its whole-round rate
+                let spent_draft_ms = self.round_cost.draft_ms(asks.len(), proposals.iter().map(|p| p.tokens.len()).sum());
+                (proposals, draft_ns, spent_draft_ms, None)
+            }
+        };
         // the margin model's probability for each pick (the `Margin` policy), kept to score the model against what lands
         let mut margin_preds: Vec<Vec<f64>> = vec![Vec::new(); self.active.len()];
         let alloc: Vec<usize> = match self.policy {
@@ -2090,15 +2160,13 @@ impl<B: Backend> Engine<B> {
                 RowRequest { slot: s.slot, tokens, first_position: (s.tokens.len() - 1) as u64 }
             })
             .collect();
-        let vocab = self.backend.vocab_size();
-        let cand = self.active.iter().map(|s| s.req.sampling.candidate_count(vocab)).max().unwrap();
-        // the backend may verify all-greedy windows on the device (fewer readback bytes); the flag of
-        // each request is exactly "samples at temperature 0" and a backend must ignore it if it cannot
-        let greedy: Vec<bool> = self.active.iter().map(|s| s.req.sampling.temperature == 0.0).collect();
         round_trace::mark("planned");
         let t_verify = Instant::now();
-        let outs = self.backend.step_verified(&reqs, cand, &greedy);
-        let verify_ns = t_verify.elapsed().as_nanos() as u64;
+        let outs = match chain_rows.take() {
+            Some(rows) => rows,
+            None => self.backend.step_verified(&reqs, cand, &greedy),
+        };
+        let verify_ns = chain_ns.unwrap_or_else(|| t_verify.elapsed().as_nanos() as u64);
         round_trace::mark("verified");
         // the backend's own account of the step comes first: a step that reported an error has no usable rows
         if let Some(m) = self.backend_fault()? {

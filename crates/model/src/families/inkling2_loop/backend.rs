@@ -19,7 +19,7 @@ use crate::error::ModelError;
 use crate::forward::Candidates;
 use crate::rows::RowBatch;
 use gb_engine::{
-    Backend, BackendError, CacheBudget, Captured, CutStep, ImageSpan, PrefillStep, PrefixCaps, PrefixHandle, Proposal, ProposeRequest,
+    Backend, BackendError, CacheBudget, Captured, ChainedRound, CutStep, ImageSpan, PrefillStep, PrefixCaps, PrefixHandle, Proposal, ProposeRequest,
     RowOutput, RowRequest,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,6 +75,14 @@ pub trait LoopRank {
     /// `None` for the others. One call for all of them.
     fn propose(&mut self, reqs: &[(usize, u32, usize)]) -> Result<Vec<Option<Vec<u32>>>, ModelError> {
         Ok(vec![None; reqs.len()])
+    }
+    /// A verify window whose drafts come from the drafter on the device, as one chain with no host wait between the proposal and the window
+    /// ([`gb_engine::Backend::chained_round`]): `asks` are `(slot, anchor, position of the anchor, drafts wanted)` of the streams that draft;
+    /// `b` is the whole window with a placeholder token in every draft row. `Ok(None)`: the rank cannot serve every ask now and has
+    /// launched nothing; else each ask's drafts and the window's candidates.
+    fn chain(&mut self, asks: &[(usize, u32, usize, usize)], b: &RowBatch, count: usize) -> Result<Option<(Vec<Vec<u32>>, Candidates)>, ModelError> {
+        let _ = (asks, b, count);
+        Ok(None)
     }
 }
 
@@ -288,6 +296,15 @@ impl<R: LoopRank> Inkling2LoopBackend<R> {
         Ok(CutStep { step: PrefillStep { done: end, row }, captured })
     }
 
+    /// A chained round that failed: the error is the round's (as a failed window step), the answer is no drafts and a NaN row a request.
+    fn chain_failed(&mut self, e: &ModelError, reqs: &[RowRequest], candidates: usize) -> ChainedRound {
+        for r in reqs {
+            self.windows.remove(&r.slot);
+        }
+        self.record("chained round", e);
+        ChainedRound { drafts: vec![Vec::new(); reqs.len()], rows: reqs.iter().map(|_| vec![nan_row(candidates)]).collect() }
+    }
+
     fn check_window(&self, reqs: &[RowRequest], candidates: usize) -> Result<(), ModelError> {
         Self::check_count(candidates)?;
         let rows: usize = reqs.iter().map(|r| r.tokens.len()).sum();
@@ -437,6 +454,59 @@ impl<R: LoopRank> Backend for Inkling2LoopBackend<R> {
                 self.record("window step", &e);
                 nans()
             }
+        }
+    }
+
+    fn chained_round(&mut self, reqs: &[RowRequest], draft_max: &[usize], candidates: usize, _greedy: &[bool]) -> Option<ChainedRound> {
+        if self.dead() || !self.rank.has_drafter() || reqs.len() != draft_max.len() || draft_max.iter().all(|&k| k == 0) {
+            return None;
+        }
+        // the window as it will run, a placeholder token in every draft row (the chain writes the drafts into them on the device)
+        let ext: Vec<RowRequest> = reqs
+            .iter()
+            .zip(draft_max)
+            .map(|(r, &k)| {
+                let mut tokens = r.tokens.clone();
+                tokens.extend(std::iter::repeat_n(0u32, k));
+                RowRequest { slot: r.slot, tokens, first_position: r.first_position }
+            })
+            .collect();
+        // a window the regular path would refuse is the regular path's to refuse (it says why)
+        if reqs.iter().any(|r| r.tokens.len() != 1) || self.check_window(&ext, candidates).is_err() {
+            return None;
+        }
+        let asks: Vec<(usize, u32, usize, usize)> = reqs
+            .iter()
+            .zip(draft_max)
+            .filter(|(_, &k)| k > 0)
+            .map(|(r, &k)| (r.slot, r.tokens[0], r.first_position as usize, k))
+            .collect();
+        let b = RowBatch::from_requests(&ext);
+        let run = (|| -> Result<Option<(Vec<Vec<u32>>, Candidates)>, ModelError> {
+            self.rank.flush()?;
+            self.rank.chain(&asks, &b, candidates)
+        })();
+        match run {
+            Ok(None) => None,
+            Ok(Some((by_ask, c))) => {
+                let rows: Result<Vec<Vec<RowOutput>>, ModelError> = if c.rows != b.rows {
+                    Err(ModelError::Request(format!("{} candidate rows for a window of {}", c.rows, b.rows)))
+                } else {
+                    (0..ext.len()).map(|i| b.seq_rows(i).map(|r| row_of(&c, r, candidates)).collect()).collect()
+                };
+                match rows {
+                    Ok(rows) => {
+                        for r in &ext {
+                            self.windows.insert(r.slot, r.tokens.len());
+                        }
+                        let mut by_ask = by_ask.into_iter();
+                        let drafts = draft_max.iter().map(|&k| if k > 0 { by_ask.next().unwrap_or_default() } else { Vec::new() }).collect();
+                        Some(ChainedRound { drafts, rows })
+                    }
+                    Err(e) => Some(self.chain_failed(&e, reqs, candidates)),
+                }
+            }
+            Err(e) => Some(self.chain_failed(&e, reqs, candidates)),
         }
     }
 

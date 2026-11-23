@@ -781,6 +781,12 @@ impl MiniDrafter {
         self.stage.queued()
     }
 
+    /// The device buffer a proposal's drafted tokens land in (`[request][8]` i32: the anchor, then the seven drafts): a launch that
+    /// consumes drafts on the device (a verify window's token ids) reads them here, in stream order after the proposal.
+    pub fn drafts_buf(&self) -> &DevBuf {
+        &self.s.drafts
+    }
+
     pub fn reset_slot(&mut self, slot: usize) {
         self.kv.reset_slot(slot);
     }

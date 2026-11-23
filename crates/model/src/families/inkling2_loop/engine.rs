@@ -472,6 +472,14 @@ impl LoopRank for Inkling2LoopRank {
     fn propose(&mut self, reqs: &[(usize, u32, usize)]) -> Result<Vec<Option<Vec<u32>>>, ModelError> {
         Ok(Inkling2LoopRank::propose(self, reqs)?.into_iter().map(|b| b.map(|a| a.to_vec())).collect())
     }
+    fn chain(
+        &mut self,
+        asks: &[(usize, u32, usize, usize)],
+        b: &RowBatch,
+        count: usize,
+    ) -> Result<Option<(Vec<Vec<u32>>, Candidates)>, ModelError> {
+        Inkling2LoopRank::chain_round(self, asks, b, count)
+    }
     fn vocab_size(&self) -> usize {
         Inkling2LoopRank::vocab_size(self)
     }

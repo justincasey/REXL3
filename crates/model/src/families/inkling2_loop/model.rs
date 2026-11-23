@@ -1632,6 +1632,68 @@ impl Inkling2LoopRank {
         Ok(out)
     }
 
+    /// A drafted round as one chain on the stream: the commits of the last window, the proposal for `asks`, the window `b` (its draft rows
+    /// copied from the proposal's buffer on the device) and one wait for both. Each ask is `(slot, anchor, anchor position, drafts wanted)`;
+    /// `b` holds a placeholder token in every draft row. The launches, their order on the stream and every byte they read are those of
+    /// [`Inkling2LoopRank::propose`] followed by [`Inkling2LoopRank::window_candidates`]; only the host's wait between the two is gone, so the
+    /// window starts the moment the proposal ends. `Ok(None)` (nothing launched, the last window's commits applied): the drafter cannot
+    /// serve every ask now.
+    pub fn chain_round(
+        &mut self,
+        asks: &[(usize, u32, usize, usize)],
+        b: &RowBatch,
+        count: usize,
+    ) -> Result<Option<(Vec<Vec<u32>>, Candidates)>, ModelError> {
+        if asks.is_empty() || count == 0 || count > MAX_CANDIDATES {
+            return Ok(None);
+        }
+        self.apply_pending()?;
+        self.upload_table()?;
+        {
+            let (slots, live) = (self.opts.slots, &self.live);
+            let Some(dr) = self.draft.as_ref() else { return Ok(None) };
+            if asks.len() > dr.max_reqs {
+                return Ok(None);
+            }
+            for &(slot, _, pos, k) in asks {
+                if k == 0 || k > DRAFTS || slot >= slots || !live[slot] || dr.d.kv.book(slot).len != pos || dr.d.refuse(slot).is_some() {
+                    return Ok(None);
+                }
+            }
+        }
+        let segs = self.segments(b, true)?;
+        let reqs: Vec<ProposeReq> = asks.iter().map(|&(slot, anchor, _, _)| ProposeReq { slot, anchor }).collect();
+        let nb = {
+            let Some(dr) = self.draft.as_mut() else { return Ok(None) };
+            let t = MiniTargetTables { embed: &self.w.embed, embed_norm: &dr.embed_norm, unembed: &self.w.unembed };
+            let nb = dr.d.stage_proposal(&reqs, None, &t, &self.st).map_err(draft_err)?;
+            dr.d.enqueue_proposal(nb, &t, &self.table, false, &self.st).map_err(draft_err)?;
+            nb
+        };
+        gb_engine::round_trace::mark("k_proposed");
+        self.prepare(b, &segs, true)?;
+        gb_engine::round_trace::mark("k_prepared");
+        {
+            let dr = self.draft.as_ref().ok_or_else(|| ModelError::Request("this rank runs no drafter".into()))?;
+            for (i, &(slot, _, _, k)) in asks.iter().enumerate() {
+                let row0 = segs.iter().find(|s| s.0 == slot).map(|s| s.1).ok_or_else(|| ModelError::Request(format!("slot {slot} is not in the window")))?;
+                // ids[row0 + 1 + j] = drafts[i][1 + j], j < k (i32 each; the block of a request is `DRAFTS + 1` ids)
+                self.b.ids.copy_from_at((row0 + 1) * 4, dr.d.drafts_buf(), (i * (DRAFTS + 1) + 1) * 4, k * 4, &self.st)?;
+            }
+        }
+        self.run_window(b.rows, segs.len(), count)?;
+        gb_engine::round_trace::mark("k_launched");
+        let blocks = {
+            let dr = self.draft.as_mut().ok_or_else(|| ModelError::Request("this rank runs no drafter".into()))?;
+            dr.d.finish_proposal(nb, false, &self.st).map_err(draft_err)?
+        };
+        gb_engine::round_trace::mark("k_synced");
+        let c = self.vocab_download(b.rows, count)?;
+        self.pending = Some(Pending { keep: vec![None; segs.len()], segs });
+        let drafts = asks.iter().zip(blocks).map(|(&(_, _, _, k), blk)| blk[..k].to_vec()).collect();
+        Ok(Some((drafts, c)))
+    }
+
     /// The taps of the last step's first `rows` rows, `[rows][4][2304]` bf16 (tests: what the forward wrote for the drafter).
     pub fn read_taps(&mut self, rows: usize) -> Result<Vec<u16>, ModelError> {
         self.st.sync()?;
