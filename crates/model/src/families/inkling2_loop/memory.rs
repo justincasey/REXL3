@@ -522,7 +522,9 @@ mod tests {
         assert_eq!(page, 528_384);
         let taps = 4096 * 4 * 2304 * 2;
         let state = 4 * draft_slot_bytes(&c) + 4100 * page + taps + draft_scratch_bytes(262_144);
-        assert_eq!(state, 2_335_736_192);
+        // 2,335,736,192 before the drafter's draft pick moved onto the split top-k: its candidate buffer is 784 bytes a request, the exchange
+        // buffer's was 8 (4 requests: + 3,104 bytes; `state_and_taps_bytes` 216,461,696 -> 216,464,800 in the boot log)
+        assert_eq!(state, 2_335_739_296);
         assert_eq!(draft_weight_bytes(&c, &shipped_bits()), 339_917_888);
     }
 
