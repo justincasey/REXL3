@@ -437,7 +437,11 @@ pub fn floor_bytes_from_env() -> u64 {
 /// Refuse settings the kernels cannot honour, before any weight is loaded: an over-wide prefill chunk used to pass startup
 /// and then trip an assert on the engine thread at the first long prompt, leaving a server that answers "engine has shut down".
 pub fn check_options(o: &ServeOptions) -> Result<(), ModelError> {
-    let max_chunk = gb_cuda::attention::MAX_PREFILL_ROWS.min(gb_cuda::gdn::PREFILL_MAX_ROWS);
+    check_options_up_to(o, gb_cuda::attention::MAX_PREFILL_ROWS.min(gb_cuda::gdn::PREFILL_MAX_ROWS))
+}
+
+/// [`check_options`] with the widest prefill chunk the pack's family takes: the generic kernels' 4,096, or the Inkling 2 Mini's own cap (its kernels take 8,192).
+pub fn check_options_up_to(o: &ServeOptions, max_chunk: usize) -> Result<(), ModelError> {
     if o.prefill_chunk == 0 || o.prefill_chunk > max_chunk {
         return Err(ModelError::Config(format!("--prefill-chunk must be between 1 and {max_chunk}, got {}", o.prefill_chunk)));
     }
@@ -761,8 +765,16 @@ pub fn start(o: &ServeOptions) -> Result<Box<dyn ServeEngine>, ModelError> {
 
 /// [`start`] against a given registry.
 pub fn start_in(registry: &Registry, o: &ServeOptions) -> Result<Box<dyn ServeEngine>, ModelError> {
-    check_options(o)?;
     let (family, plan) = registry.probe(&o.model_dir)?;
+    let mini = family.id() == "inkling2_loop";
+    check_options_up_to(
+        o,
+        if mini {
+            crate::families::inkling2_loop::engine::PREFILL_ROWS_MAX
+        } else {
+            gb_cuda::attention::MAX_PREFILL_ROWS.min(gb_cuda::gdn::PREFILL_MAX_ROWS)
+        },
+    )?;
     if let Some(dir) = &o.intervention_dir {
         // fail-closed: an overlay whose layers or tensors do not match this model refuses to serve, naming both sides
         let iv =
@@ -1569,6 +1581,16 @@ mod tests {
         }
         // one rank needs no address
         assert!(TpOptions::new(1, 0, "").validate().is_ok());
+    }
+
+    #[test]
+    fn a_family_cap_widens_the_prefill_chunk_check() {
+        let mut o = ServeOptions::new(std::path::PathBuf::from("/nonexistent"));
+        o.prefill_chunk = 8192;
+        assert!(check_options(&o).is_err(), "the generic kernels take 4,096 rows");
+        assert!(check_options_up_to(&o, 8192).is_ok(), "the Mini's cap takes 8,192");
+        o.prefill_chunk = 8193;
+        assert!(check_options_up_to(&o, 8192).is_err());
     }
 
     #[test]
