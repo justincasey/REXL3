@@ -11,13 +11,15 @@
 //! reference to the pages: `model/snapshot.rs`) and resumes a new request from the longest stored prefix, byte-identically to the
 //! uncached path. Its snapshot slots and its pages come out of what the KV pool leaves spare (`plan_memory_cached_windowed`, the
 //! window rule: the pages of one full window first), and the capacity line says what it took (`prefix_entries`, `prefix_pages`,
-//! `prefix_gib`, `prefix_reach_tokens`).
+//! `prefix_gib`, `prefix_reach_tokens`). It serves images too: a prompt's cache key replaces each image's placeholder run with tokens
+//! derived from the image's content key (`gb_engine`'s `cache_tokens`), a cut is never inside an image, and image rows are ordinary rows of
+//! the forward, so a snapshot after them is the state an uncut prefill holds (`backend`, the rank's tests).
 //!
 //! **Drafting.** `--spec dspark` runs the pack's block drafter (`mtp.safetensors`: weights folded into the target's unembed, per-slot rings, a
 //! plane of the pool's pages, the taps the forward writes at visits 5, 23, 41 and the final norm), `--spec auto` the same with the copy
 //! drafter for the streams it cannot serve, `--spec copy` the copy drafter alone, `--spec none` nothing. Drafts change speed, never a byte
-//! of a reply (`gates.py spec`). **What is not served** is refused by name ([`refuse_unsupported`]): a pool-page cache, a prefix cache with
-//! images, the drafter with images, a tensor-parallel group, a KV format other than int8.
+//! of a reply (`gates.py spec`). **What is not served** is refused by name ([`refuse_unsupported`]): a pool-page cache, the drafter with
+//! images, a tensor-parallel group, a KV format other than int8.
 
 use super::backend::{Inkling2LoopBackend, LoopRank};
 use super::config::Inkling2LoopConfig;
@@ -217,26 +219,10 @@ pub fn refuse_unsupported(o: &ServeOptions) -> Result<(), ModelError> {
                 .into(),
         ));
     }
-    if o.vision.is_some() && matches!(o.prefix_cache, PrefixCacheOption::On | PrefixCacheOption::Mib(1..)) {
-        return Err(ModelError::Config(
-            "Inkling 2 Mini: the prefix cache is not built for images (a cut inside an image's rows is unproven); pass --no-vision or \
-             --prefix-cache off"
-                .into(),
-        ));
-    }
     if o.tp.as_ref().is_some_and(|t| t.is_group()) {
         return Err(ModelError::Config("Inkling 2 Mini runs on one rank: a tensor-parallel group is not supported".into()));
     }
     Ok(())
-}
-
-/// The cache the plan is asked for: what `--prefix-cache` says, except that `auto` (no flag) with images on is off, said at boot
-/// ([`refuse_unsupported`] refuses `on` and a size with images).
-pub fn cache_request(o: &ServeOptions) -> CacheRequest {
-    match o.prefix_cache {
-        PrefixCacheOption::Auto if o.vision.is_some() => CacheRequest::Off,
-        asked => asked.request(),
-    }
 }
 
 /// The key namespace of this pack's snapshots: the pack's identity (its fingerprint), the KV format, the page size, the window of the
@@ -307,7 +293,7 @@ pub fn plan_with_free(
             slots,
             cap(slots),
             vr,
-            cache_request(o),
+            o.prefix_cache.request(),
             memory::snapshot_bytes(cfg, drafter),
             0,
             max_context as u64,
@@ -489,9 +475,8 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
         boot::fact("prefix_cache", format!("{} entries, {:.2} GiB", cache.snapshot_slots, gib(cache.bytes())));
         boot::fact("prefix_cache_reach_tokens", cache.reach_tokens().to_string());
     } else {
-        let why = match (o.prefix_cache, o.vision.is_some()) {
-            (PrefixCacheOption::Auto, true) => "auto: off with images (the cache is not built for them; --no-vision to cache)",
-            _ if matches!(cache_request(o), CacheRequest::Off) => "off",
+        let why = match o.prefix_cache.request() {
+            CacheRequest::Off => "off",
             _ => "no spare memory for two entries after the KV pool (pass --prefix-cache-mib to carve one out of it)",
         };
         eprintln!("rexl3 event=prefix_cache_plan entries=0 reason=\"{why}\" spare_gib={:.2}", gib(sp.plan.spare_bytes));
@@ -772,7 +757,7 @@ mod tests {
         o.drafting = false;
         o.vision = None;
         assert!(!dspark_wanted(&o));
-        // images are served: the tower is not refused, and the cache is served: it is not refused either
+        // images are served, and so is the cache: neither is refused, alone or together (the tower's bytes come out of the plan first)
         let mut o = ok.clone();
         o.vision = Some(Default::default());
         assert!(refuse_unsupported(&o).is_ok());
@@ -781,6 +766,12 @@ mod tests {
         assert!(refuse_unsupported(&o).is_ok());
         o.prefix_cache = PrefixCacheOption::Mib(2048);
         assert!(refuse_unsupported(&o).is_ok());
+        for asked in [PrefixCacheOption::On, PrefixCacheOption::Auto, PrefixCacheOption::Mib(2048)] {
+            let mut o = ok.clone();
+            o.prefix_cache = asked;
+            o.vision = Some(Default::default());
+            assert!(refuse_unsupported(&o).is_ok(), "{asked:?} with images");
+        }
         // the cache carries the block drafter's state (its rings and `f_rnn` ride in the snapshot, its plane pages with the target's)
         o.drafting = true;
         for spec in [gb_spec::SpecMode::Dspark, gb_spec::SpecMode::Auto, gb_spec::SpecMode::Copy] {
@@ -792,21 +783,6 @@ mod tests {
         o.prefix_cache = PrefixCacheOption::On;
         o.prefix_pool = true;
         assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("--prefix-cache pool is not built"));
-        for asked in [PrefixCacheOption::On, PrefixCacheOption::Mib(2048)] {
-            let mut o = ok.clone();
-            o.prefix_cache = asked;
-            o.vision = Some(Default::default());
-            let e = refuse_unsupported(&o).unwrap_err().to_string();
-            assert!(e.contains("prefix cache is not built for images") && e.contains("--no-vision"), "{asked:?}: {e}");
-        }
-        // `auto` and a size of 0 are not asks for a cache: with images they boot (the plan then gives none)
-        for asked in [PrefixCacheOption::Auto, PrefixCacheOption::Off, PrefixCacheOption::Mib(0)] {
-            let mut o = ok.clone();
-            o.prefix_cache = asked;
-            o.vision = Some(Default::default());
-            assert!(refuse_unsupported(&o).is_ok(), "{asked:?}");
-            assert!(matches!(cache_request(&o), CacheRequest::Off));
-        }
         let mut o = ok;
         o.tp = Some(crate::serve::TpOptions::new(2, 0, "127.0.0.1:1"));
         assert!(refuse_unsupported(&o).unwrap_err().to_string().contains("one rank"));
@@ -862,5 +838,30 @@ mod tests {
         assert_ne!(a, prefix_namespace("sha256:bb", false));
         // a snapshot that carries the drafter's state is another layout
         assert_ne!(a, prefix_namespace("sha256:aa", true));
+    }
+
+    /// The cache and the image tower together: the tower's weights and one encode's buffers and the features in flight come out of the
+    /// room first, the KV pool is the same, and the cache is the window rule's, carved from what is spare after them.
+    #[test]
+    fn the_cache_is_carved_beside_the_tower() {
+        let mut o = options(4, 262_144);
+        o.prefix_cache = PrefixCacheOption::On;
+        let text = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        o.vision = Some(Default::default());
+        assert!(refuse_unsupported(&o).is_ok());
+        let both = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        let c = both.plan.cache;
+        assert_eq!((c.snapshot_slots, c.page_blocks), (16, 1536), "the same cache as without the tower");
+        assert_eq!((both.plan.kv_blocks, both.plan.kv_tokens), (text.plan.kv_blocks, text.plan.kv_tokens));
+        assert!(both.tower_bytes > 0 && both.vision_reserve > 0);
+        // the tower and its reserve are paid out of the spare memory, not out of the cache or the pool
+        let paid = text.plan.spare_bytes - both.plan.spare_bytes;
+        assert_eq!(paid, both.tower_bytes + both.vision_reserve, "tower {} reserve {}", both.tower_bytes, both.vision_reserve);
+        let line = capacity_line(&both, &o);
+        assert!(line.contains("prefix_cache=on prefix_entries=16 prefix_pages=1536 prefix_gib=8.59") && line.contains("tower_gib=0."), "{line}");
+        // `auto` with images is a cache too now
+        o.prefix_cache = PrefixCacheOption::Auto;
+        let auto = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        assert_eq!(auto.plan.cache, c);
     }
 }

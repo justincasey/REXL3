@@ -19,7 +19,7 @@ use gb_sched::{Admission, CostModel, ModelMemory};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-const VOCAB: usize = 512;
+const VOCAB: usize = 200_064;
 const PAGE: usize = 256;
 const RING: usize = 1031;
 const WINDOW: usize = 1024;
@@ -118,6 +118,27 @@ impl Sim {
     }
 }
 
+impl SimRank {
+    /// One prefill chunk whose rows `over` (chunk-relative row, token) take another token than the batch's id.
+    fn chunk(&mut self, b: &RowBatch, want: Option<usize>, over: &[(usize, u32)]) -> Result<Option<Candidates>, ModelError> {
+        let mut s = self.0.borrow_mut();
+        let slot = b.row_slot[0] as usize;
+        if !s.live[slot] || b.positions[0] as usize != s.len[slot] {
+            return Err(ModelError::Request(format!("slot {slot}: rows start at {}, it holds {}", b.positions[0], s.len[slot])));
+        }
+        for r in 0..b.rows {
+            let t = over.iter().find(|o| o.0 == r).map_or(b.ids[r] as u32, |o| o.1);
+            s.write_row(slot, b.positions[r] as usize, t)?;
+            s.chain[slot] = mix(s.chain[slot], t as u64);
+        }
+        s.len[slot] += b.rows;
+        Ok(want.map(|r| {
+            let (ids, vals) = s.candidates_of(slot, s.chain[slot], b.positions[r] as usize);
+            Candidates { rows: 1, count: 64, ids, vals }
+        }))
+    }
+}
+
 impl LoopRank for SimRank {
     fn vocab_size(&self) -> usize {
         VOCAB
@@ -197,23 +218,25 @@ impl LoopRank for SimRank {
         s.tables.release_pages(pages);
     }
     fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
-        let mut s = self.0.borrow_mut();
-        let slot = b.row_slot[0] as usize;
-        if !s.live[slot] || b.positions[0] as usize != s.len[slot] {
-            return Err(ModelError::Request(format!("slot {slot}: rows start at {}, it holds {}", b.positions[0], s.len[slot])));
-        }
-        for r in 0..b.rows {
-            s.write_row(slot, b.positions[r] as usize, b.ids[r] as u32)?;
-            s.chain[slot] = mix(s.chain[slot], b.ids[r] as u64);
-        }
-        s.len[slot] += b.rows;
-        Ok(want.map(|r| {
-            let (ids, vals) = s.candidates_of(slot, s.chain[slot], b.positions[r] as usize);
-            Candidates { rows: 1, count: 64, ids, vals }
-        }))
+        self.chunk(b, want, &[])
     }
-    fn prefill_chunk_mm(&mut self, _: &RowBatch, _: Option<usize>, _: &[LoopSplice]) -> Result<Option<Candidates>, ModelError> {
-        Err(ModelError::Request("no images in the simulation".into()))
+    fn prefill_chunk_mm(&mut self, b: &RowBatch, want: Option<usize>, splices: &[LoopSplice]) -> Result<Option<Candidates>, ModelError> {
+        let ids: Vec<u32> = b.ids.iter().map(|&t| t as u32).collect();
+        for s in splices {
+            s.check_ids(&ids)?;
+        }
+        // an image row's "token" is a hash of its feature row: a wrong source offset or the wrong image changes the state
+        let h = 2304;
+        let over: Vec<(usize, u32)> = splices
+            .iter()
+            .flat_map(|s| {
+                (0..s.n).map(move |j| {
+                    let row = &s.rows()[j * h..(j + 1) * h];
+                    (s.dst + j, 20_000 + (row.iter().fold(0u64, |a, &x| mix(a, x as u64)) % 100_000) as u32)
+                })
+            })
+            .collect();
+        self.chunk(b, want, &over)
     }
     fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
         let mut s = self.0.borrow_mut();
@@ -246,6 +269,118 @@ impl LoopRank for SimRank {
     }
     fn flush(&mut self) -> Result<(), ModelError> {
         Ok(())
+    }
+}
+
+// ---- images: a prompt with image rows through the same engine and cache (the generic key and cut rules, the backend's splices)
+
+use crate::families::inkling2_loop::config::IMAGE_PAD_ID;
+use crate::families::inkling2_loop::vision::LoopImageFeatures;
+use gb_engine::ImageSpan;
+
+/// An image of `merged.0 x merged.1` placeholder rows starting at prompt row `start`; its feature rows and key follow from `seed`.
+fn image(seed: u64, start: usize, merged: (usize, usize)) -> ImageSpan {
+    let tokens = merged.0 * merged.1;
+    let rows: Vec<u16> = (0..tokens * 2304).map(|i| (mix(seed, i as u64) & 0xffff) as u16).collect();
+    let key = mix(seed, 0x1CE) | 1;
+    let f = LoopImageFeatures::from_rows(rows, merged, 2304, key).unwrap();
+    ImageSpan { start, tokens, merged, features: std::sync::Arc::new(f), key }
+}
+
+/// `runs[0]`, image 0, `runs[1]`, image 1, ...: the prompt (placeholders where the images go) and the spans.
+fn with_images(runs: &[Vec<u32>], imgs: &[(u64, (usize, usize))]) -> (Vec<u32>, Vec<ImageSpan>) {
+    let (mut prompt, mut spans) = (runs[0].clone(), Vec::new());
+    for (i, &(seed, merged)) in imgs.iter().enumerate() {
+        let sp = image(seed, prompt.len(), merged);
+        prompt.extend(std::iter::repeat(IMAGE_PAD_ID).take(sp.tokens));
+        spans.push(sp);
+        prompt.extend(&runs[i + 1]);
+    }
+    (prompt, spans)
+}
+
+fn img_request(prompt: &[u32], images: &[ImageSpan], cache: bool) -> Request {
+    Request { images: images.to_vec(), ..request(prompt.to_vec(), cache, 0.0) }
+}
+
+fn img_reference(prompt: &[u32], images: &[ImageSpan], chunk: usize) -> Output {
+    let (mut e, _) = engine(Mutant::None, 0, chunk, false);
+    run(&mut e, vec![img_request(prompt, images, false)]).remove(0)
+}
+
+#[test]
+fn an_image_prompt_is_cached_and_exact_with_the_image_before_the_cut() {
+    let (a, imgs) = with_images(&[toks(1, 500), toks(2, 700)], &[(11, (8, 8))]);
+    let mut b = a[..a.len() - TAIL].to_vec();
+    b.extend(toks(3, 20));
+    let (mut e, _) = engine(Mutant::None, 4, 300, true);
+    let cold = run(&mut e, vec![img_request(&a, &imgs, true)]).remove(0);
+    assert!(same(&cold, &img_reference(&a, &imgs, 300)) && cold.cached_tokens == 0);
+    let hit = run(&mut e, vec![img_request(&b, &imgs, true)]).remove(0);
+    assert_eq!(hit.cached_tokens, a.len() - TAIL, "the second prompt resumes after the image, from the end cut");
+    assert!(same(&hit, &img_reference(&b, &imgs, 300)), "the cached reply differs");
+    let warm = run(&mut e, vec![img_request(&a, &imgs, true)]).remove(0);
+    assert!(same(&warm, &cold) && warm.cached_tokens > 0);
+}
+
+#[test]
+fn a_cut_inside_an_image_moves_to_the_image_start() {
+    // the end cut (404 - 8 = 396) falls inside the image's rows 300..400: it moves to 300, and no entry ends inside the image
+    let (a, imgs) = with_images(&[toks(4, 300), toks(5, 4)], &[(15, (10, 10))]);
+    let (mut e, _) = engine(Mutant::None, 4, 128, true);
+    run(&mut e, vec![img_request(&a, &imgs, true)]);
+    let warm = run(&mut e, vec![img_request(&a, &imgs, true)]).remove(0);
+    assert_eq!(warm.cached_tokens, 300, "the entry ends where the image starts");
+    assert!(same(&warm, &img_reference(&a, &imgs, 128)));
+}
+
+#[test]
+fn the_same_text_with_another_image_does_not_share_the_image_and_equals_its_own_reply() {
+    let runs = [toks(6, 600), toks(7, 300)];
+    let (a, ia) = with_images(&runs, &[(21, (8, 8))]);
+    let (b, ib) = with_images(&runs, &[(22, (8, 8))]);
+    assert_ne!(ia[0].key, ib[0].key);
+    let (mut e, _) = engine(Mutant::None, 4, 300, true);
+    let ra = run(&mut e, vec![img_request(&a, &ia, true)]).remove(0);
+    let rb = run(&mut e, vec![img_request(&b, &ib, true)]).remove(0);
+    assert!(rb.cached_tokens <= 600, "only the text before the image can be shared: {}", rb.cached_tokens);
+    assert!(same(&rb, &img_reference(&b, &ib, 300)), "the other image's reply differs from its own uncached one");
+    assert!(!same(&ra, &rb), "another image under the same text must change the reply");
+}
+
+#[test]
+fn an_image_prompt_after_a_cached_text_only_prefix_restores_the_text() {
+    let t = toks(8, 1000);
+    let (mut e, _) = engine(Mutant::None, 4, 300, true);
+    run(&mut e, vec![request(t.clone(), true, 0.0)]);
+    let (p, imgs) = with_images(&[t[..1000 - TAIL].to_vec(), toks(9, 30)], &[(31, (8, 8))]);
+    let hit = run(&mut e, vec![img_request(&p, &imgs, true)]).remove(0);
+    assert_eq!(hit.cached_tokens, 1000 - TAIL);
+    assert!(same(&hit, &img_reference(&p, &imgs, 300)));
+}
+
+#[test]
+fn a_restore_off_the_chunk_grid_skips_the_earlier_image_and_splices_the_later_one_at_the_right_rows() {
+    // chunks of 128: the first prompt leaves its end cut at 856 (856 = 6 x 128 + 88: off the grid), image 1 (rows 100..164) is before
+    // it; the second prompt shares those 856 rows and brings image 2 at rows 856..920, which meets chunks [768, 896) from row 88 on
+    let (a, ia) = with_images(&[toks(10, 100), toks(11, 700)], &[(41, (8, 8))]);
+    assert_eq!(a.len(), 864);
+    let mut b = a[..a.len() - TAIL].to_vec();
+    let sp = image(42, b.len(), (8, 8));
+    b.extend(std::iter::repeat(IMAGE_PAD_ID).take(sp.tokens));
+    b.extend(toks(12, 30));
+    let ib = vec![ia[0].clone(), sp];
+    let (mut e, _) = engine(Mutant::None, 4, 128, true);
+    run(&mut e, vec![img_request(&a, &ia, true)]);
+    let hit = run(&mut e, vec![img_request(&b, &ib, true)]).remove(0);
+    assert_eq!(hit.cached_tokens, 856);
+    assert!(same(&hit, &img_reference(&b, &ib, 128)), "the later image was spliced at the wrong rows after the restore");
+    // and on every grid
+    for chunk in [7usize, 129, 300, 4096] {
+        let (mut e, _) = engine(Mutant::None, 4, chunk, true);
+        run(&mut e, vec![img_request(&a, &ia, true)]);
+        let hit = run(&mut e, vec![img_request(&b, &ib, true)]).remove(0);
+        assert!(hit.cached_tokens > 0 && same(&hit, &img_reference(&b, &ib, 4096)), "chunk {chunk}");
     }
 }
 
@@ -284,7 +419,7 @@ fn engine(mutant: Mutant, units: usize, chunk: usize, cache: bool) -> (Engine<In
 }
 
 fn toks(seed: u64, n: usize) -> Vec<u32> {
-    (0..n).map(|i| 1 + (mix(seed, i as u64) % (VOCAB as u64 - 1)) as u32).collect()
+    (0..n).map(|i| 1 + (mix(seed, i as u64) % 150_000) as u32).collect()
 }
 
 fn request(prompt: Vec<u32>, cache: bool, temperature: f64) -> Request {
