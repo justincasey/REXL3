@@ -34,9 +34,9 @@ use crate::memory::{MemoryOptions, VisionOptions};
 use crate::plan::{choose_slots, plan_memory_cached_windowed, CacheRequest, MemoryPlan};
 use crate::rows::RowBatch;
 use crate::serve::{gib, interactive_prefix_config_from_env, FeatureBudget, PrefixCacheOption, ServeOptions};
-use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts, ServeEngine};
+use gb_engine::{boot, BudgetPolicy, Drafter, Engine, EngineConfig, NoDrafts, ServeEngine};
 use gb_spec::mode::SpecMode;
-use gb_sched::{CostModel, MemoryProfile, ModelMemory};
+use gb_sched::{CostModel, DraftCost, MemoryProfile, ModelMemory, RoundCost, StepCost};
 use std::sync::Arc;
 
 /// The widest prefill chunk (the MoE prefill path's and the attention plan's limit).
@@ -58,6 +58,70 @@ fn spec_tokens() -> Result<usize, ModelError> {
         _ => Ok(MAX_DRAFTS),
     }
 }
+
+/// The env knob that picks how many of the offered drafts ride in the verify window: `fixed` (every offered draft rides, the engine's legacy
+/// budget over a flat cost), or one of the engine's budget policies by name (`curve`, `plan`, ...), which weigh the measured round cost
+/// ([`round_cost`]) against each stream's own acceptance. Replies are the same bytes under every policy.
+pub const ENV_SPEC_POLICY: &str = "REXL3_INKLING2_LOOP_SPEC_POLICY";
+
+/// The budget policy the environment names (`None`: fixed).
+fn spec_policy() -> Result<Option<BudgetPolicy>, ModelError> {
+    match std::env::var(ENV_SPEC_POLICY) {
+        Ok(v) if !v.is_empty() && v != "fixed" => BudgetPolicy::parse(&v)
+            .map(Some)
+            .ok_or_else(|| ModelError::Config(format!("{ENV_SPEC_POLICY}={v:?}: fixed, curve, plan, margin or scored"))),
+        _ => Ok(None),
+    }
+}
+
+/// The decode round priced for the draft budget: the milliseconds of a verify window by streams and rows a stream (rank time of
+/// `window_candidates` and the commits, graphs on, a 4,096-token context), the proposal's by requests, what each context token costs a
+/// stream, and what the drafter's commit adds to every round. Measured on node-2 at the 2,200 MHz lock by
+/// `crates/model/tests/inkling2_loop_spec_timing.rs` (`bench/records/*-spec-speed`); the proposal costs the same whatever depth is asked
+/// of it (the block runs whole), so its head table is flat. Without the block drafter (the copy drafter alone) the draft is free.
+fn round_cost(block_drafter: bool) -> RoundCost {
+    // (streams, rows a stream, ms)
+    const WINDOW_MS: [(usize, usize, f64); 24] = [
+        (1, 1, 19.050),
+        (1, 2, 21.508),
+        (1, 3, 23.392),
+        (1, 4, 25.026),
+        (1, 5, 25.774),
+        (1, 6, 27.434),
+        (1, 7, 27.641),
+        (1, 8, 29.544),
+        (2, 1, 23.096),
+        (2, 2, 25.921),
+        (2, 3, 28.438),
+        (2, 4, 30.208),
+        (2, 5, 32.527),
+        (2, 6, 34.282),
+        (2, 7, 35.263),
+        (2, 8, 37.681),
+        (4, 1, 29.038),
+        (4, 2, 32.999),
+        (4, 3, 37.301),
+        (4, 4, 41.613),
+        (4, 5, 45.448),
+        (4, 6, 47.878),
+        (4, 7, 50.462),
+        (4, 8, 53.014),
+    ];
+    // past 4 streams the planner extends the line by its slope (`StepCost`)
+    let grid: Vec<(usize, usize, f64)> = WINDOW_MS.iter().map(|&(s, r, ms)| (s, s * r, ms)).collect();
+    RoundCost {
+        verify: StepCost::from_grid(grid),
+        tree_verify: None,
+        draft: block_drafter
+            .then(|| DraftCost::new(vec![(1, 8.3), (2, 8.9), (4, 9.9)], vec![(1, 0.01), (DRAFTS_FLAT_ROWS, 0.01)], 0.0)),
+        kv_ms_per_token: 7.6e-5,
+        kv_pass_ms_per_token: 0.0,
+        fixed_ms: if block_drafter { 0.2 } else { 0.0 },
+    }
+}
+
+/// Head rows the flat draft table spans (one a drafted position of a stream: 7, the table is flat).
+const DRAFTS_FLAT_ROWS: usize = 64;
 
 /// The plan of the rank.
 #[derive(Clone, Debug)]
@@ -501,7 +565,19 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     };
     let engine = Engine::new(backend, admission, EngineConfig { max_rows: window, max_drafts, cost, drafting }, make);
     let engine = if cache.enabled() { engine.with_prefix_cache(interactive_prefix_config_from_env()?) } else { engine };
-    boot::fact("spec_budget", if drafting { format!("fixed, {max_drafts} drafts") } else { "none".to_string() });
+    let policy = spec_policy()?;
+    let engine = match policy {
+        Some(p) if drafting => engine.with_budget(p, round_cost(sp.drafter)),
+        _ => engine,
+    };
+    boot::fact(
+        "spec_budget",
+        match (drafting, policy) {
+            (false, _) => "none".to_string(),
+            (true, None) => format!("fixed, {max_drafts} drafts"),
+            (true, Some(p)) => format!("{p:?}, {max_drafts} drafts"),
+        },
+    );
     // the encoder is published only now that the engine exists: a request that carries an image cannot arrive before
     if let (Some((enc, v)), Some(slot)) = (tower, o.vision.as_ref()) {
         let _ = slot.set(Arc::new(crate::serve::VisionService::new(Box::new(enc), v.max_image_tokens)));
