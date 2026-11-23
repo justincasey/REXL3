@@ -1,0 +1,47 @@
+{
+ "name": "tool_result_parts",
+ "description": "a tool result given as content parts: text, a bare string, a part without type, and an image",
+ "messages": [
+  {
+   "role": "user",
+   "content": "img"
+  },
+  {
+   "role": "assistant",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "arguments": {
+       "query": "cat"
+      }
+     },
+     "id": "k"
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "k",
+   "content": [
+    {
+     "type": "text",
+     "text": "found"
+    },
+    "plain",
+    {
+     "text": "no type"
+    },
+    {
+     "type": "image_url",
+     "image_url": {
+      "url": "data:image/png;base64,iVBORw0KGgo="
+     }
+    }
+   ]
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>img<|end_message|><|message_model|>search<|content_invoke_tool_json|>{\"name\":\"search\",\"args\":{\"query\":\"cat\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>search<|content_text|>found<|end_message|><|message_tool|>search<|content_text|>plain<|end_message|><|message_tool|>search<|content_text|>no type<|end_message|><|message_tool|>search<|content_image|><|unused_200054|><|end_message|>"
+}

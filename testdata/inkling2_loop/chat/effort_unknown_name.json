@@ -1,0 +1,17 @@
+{
+ "name": "effort_unknown_name",
+ "description": "an unknown level is refused",
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": "extreme"
+ },
+ "error": {
+  "kind": "raised",
+  "message": "Unknown reasoning_effort: extreme"
+ }
+}

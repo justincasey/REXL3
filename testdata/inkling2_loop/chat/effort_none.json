@@ -1,0 +1,14 @@
+{
+ "name": "effort_none",
+ "description": "reasoning_effort named none",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Think."
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": "none"
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Think.<|end_message|>"
+}

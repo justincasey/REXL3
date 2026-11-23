@@ -1,0 +1,23 @@
+{
+ "name": "call_name_not_string",
+ "description": "a call whose function name is not a string is refused",
+ "messages": [
+  {
+   "role": "assistant",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": 7,
+      "arguments": {}
+     }
+    }
+   ]
+  }
+ ],
+ "kwargs": {},
+ "error": {
+  "kind": "raised",
+  "message": "tool call function name must be a string"
+ }
+}

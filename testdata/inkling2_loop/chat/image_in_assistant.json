@@ -1,0 +1,22 @@
+{
+ "name": "image_in_assistant",
+ "description": "an image in an assistant message is refused",
+ "messages": [
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "image_url",
+     "image_url": {
+      "url": "data:image/png;base64,iVBORw0KGgo="
+     }
+    }
+   ]
+  }
+ ],
+ "kwargs": {},
+ "error": {
+  "kind": "raised",
+  "message": "Image content is only supported for user and tool messages"
+ }
+}

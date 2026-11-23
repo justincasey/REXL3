@@ -1,0 +1,14 @@
+{
+ "name": "effort_medium",
+ "description": "reasoning_effort named medium",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Think."
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": "medium"
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>Think.<|end_message|>"
+}

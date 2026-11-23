@@ -1,0 +1,19 @@
+{
+ "name": "unknown_part_type",
+ "description": "an unknown part type is refused by name",
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "video_url"
+    }
+   ]
+  }
+ ],
+ "kwargs": {},
+ "error": {
+  "kind": "raised",
+  "message": "Unsupported content part type: video_url"
+ }
+}

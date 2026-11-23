@@ -1,0 +1,33 @@
+{
+ "name": "tools_bare_and_sparse",
+ "description": "a tool without the function wrapper, without description or parameters, and with an explicit type",
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  }
+ ],
+ "kwargs": {
+  "tools": [
+   {
+    "name": "noop"
+   },
+   {
+    "name": "typed",
+    "description": "Typed",
+    "parameters": {
+     "b": 1,
+     "a": 2
+    },
+    "type": "custom"
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bare"
+    }
+   }
+  ]
+ },
+ "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"noop\",\"parameters\":{},\"type\":\"function\"},{\"description\":\"Typed\",\"name\":\"typed\",\"parameters\":{\"a\":2,\"b\":1},\"type\":\"custom\"},{\"description\":\"\",\"name\":\"bare\",\"parameters\":{},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+}

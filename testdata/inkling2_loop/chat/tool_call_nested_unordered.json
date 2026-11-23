@@ -1,0 +1,84 @@
+{
+ "name": "tool_call_nested_unordered",
+ "description": "arguments: only the top level is sorted (case-sensitive), nested objects keep their order",
+ "messages": [
+  {
+   "role": "user",
+   "content": "go"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "arguments": {
+       "zeta": [
+        3,
+        2,
+        {
+         "y": 1,
+         "x": 2
+        }
+       ],
+       "Alpha": {
+        "b": 1,
+        "a": [
+         true,
+         null,
+         "x"
+        ],
+        "C": {
+         "z": 0,
+         "A": 1
+        }
+       },
+       "mid": 1.5,
+       "_u": null,
+       "été": "ünï \"quoted\" \\ back\nline\ttab",
+       "big": 12345678901234567890,
+       "tiny": 1e-07,
+       "huge": 1e+22,
+       "whole": 1.0,
+       "neg": -0.0,
+       "flag": false,
+       "empty_obj": {},
+       "empty_list": [],
+       "B": "upper"
+      }
+     },
+     "id": "call_1"
+    }
+   ]
+  }
+ ],
+ "kwargs": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "search",
+     "description": "Search the web",
+     "parameters": {
+      "required": [
+       "query"
+      ],
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       },
+       "limit": {
+        "type": "integer",
+        "default": 10
+       }
+      }
+     }
+    }
+   }
+  ]
+ },
+ "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Search the web\",\"name\":\"search\",\"parameters\":{\"properties\":{\"limit\":{\"default\":10,\"type\":\"integer\"},\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>go<|end_message|><|message_model|>search<|content_invoke_tool_json|>{\"name\":\"search\",\"args\":{\"Alpha\":{\"b\":1,\"a\":[true,null,\"x\"],\"C\":{\"z\":0,\"A\":1}},\"B\":\"upper\",\"_u\":null,\"big\":12345678901234567890,\"empty_list\":[],\"empty_obj\":{},\"flag\":false,\"huge\":1e+22,\"mid\":1.5,\"neg\":-0.0,\"tiny\":1e-07,\"whole\":1.0,\"zeta\":[3,2,{\"y\":1,\"x\":2}],\"été\":\"ünï \\\"quoted\\\" \\\\ back\\nline\\ttab\"}}<|end_message|><|content_model_end_sampling|>"
+}

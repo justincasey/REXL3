@@ -1,0 +1,16 @@
+{
+ "name": "system_user",
+ "description": "system then user: the effort goes between them",
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are terse."
+  },
+  {
+   "role": "user",
+   "content": "Hi"
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>You are terse.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+}

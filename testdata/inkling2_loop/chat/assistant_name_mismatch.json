@@ -1,0 +1,25 @@
+{
+ "name": "assistant_name_mismatch",
+ "description": "an assistant name that differs from its call is refused",
+ "messages": [
+  {
+   "role": "assistant",
+   "name": "a",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "b",
+      "arguments": {}
+     }
+    }
+   ]
+  }
+ ],
+ "kwargs": {},
+ "error": {
+  "kind": "raised",
+  "message": "assistant name a does not match its tool call b"
+ }
+}

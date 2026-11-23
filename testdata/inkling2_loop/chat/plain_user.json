@@ -1,0 +1,12 @@
+{
+ "name": "plain_user",
+ "description": "one user message",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hello"
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello<|end_message|>"
+}

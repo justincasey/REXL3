@@ -1,0 +1,14 @@
+{
+ "name": "effort_number_odd",
+ "description": "a long fraction",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Think."
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": 0.123456789
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.123456789<|end_message|><|message_user|><|content_text|>Think.<|end_message|>"
+}

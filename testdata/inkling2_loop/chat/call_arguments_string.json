@@ -1,0 +1,23 @@
+{
+ "name": "call_arguments_string",
+ "description": "a JSON-string arguments value is refused (the server parses it before rendering)",
+ "messages": [
+  {
+   "role": "assistant",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": "{\"a\": 1}"
+     }
+    }
+   ]
+  }
+ ],
+ "kwargs": {},
+ "error": {
+  "kind": "raised",
+  "message": "tool call arguments must be a parsed object, not a JSON string; canonicalize upstream"
+ }
+}

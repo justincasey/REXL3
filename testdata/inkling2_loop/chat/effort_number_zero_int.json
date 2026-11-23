@@ -1,0 +1,14 @@
+{
+ "name": "effort_number_zero_int",
+ "description": "integer 0 is 0.0 and prints 0",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Think."
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": 0
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Think.<|end_message|>"
+}

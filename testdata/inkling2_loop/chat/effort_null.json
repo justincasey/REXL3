@@ -1,0 +1,14 @@
+{
+ "name": "effort_null",
+ "description": "null falls back to the default 0.9",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Think."
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": null
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Think.<|end_message|>"
+}

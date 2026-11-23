@@ -7,6 +7,8 @@ Fixtures of the Inkling 2 Mini family (`families::inkling2_loop`).
 | `config.json` | The model's public `config.json`, byte for byte (sha256 `d8a196f4...f473`), from the pack `vcruz305/Inkling-2-Mini-SAGE-REXL3-4.23bpw` at revision `44c78c9d229b43dd45e41506071b9f5f939bed44` (file 4 of the pack manifest). Tests parse it as is. |
 | `tensor_inventory.tsv` | A compact header fixture: tensor names, dtypes and shapes only, no weights (`PackInventory::from_table`'s format). |
 | `gpu/` | Compact goldens of the dense GPU ops (`crates/cuda/tests/inkling2_ops.rs`, tests named `mini_*`), at most 130 KB each except `controllers.bin` (1.3 MB) and `msgmix.bin` (0.9 MB): the reference forward's values on REAL tensors of the pack (dense EXL3 over a few 128-column strips, the 48 loop controllers, the message mix) for inputs that a seeded recipe regenerates in the test. `gpu/gen_goldens.py` makes them (the pack by HTTP range reads; the oracle of the lab notes); its header documents the layouts. |
+| `chat_template.jinja` | The pack's own chat template, byte for byte (sha256 `53a9035f...16dc`). |
+| `chat/` | Goldens of that template rendered by Hugging Face's chat-template environment, their generator and how they were made (`chat/README.md`). |
 
 ## How `tensor_inventory.tsv` was derived
 

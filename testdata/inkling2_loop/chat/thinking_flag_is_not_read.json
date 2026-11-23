@@ -1,0 +1,14 @@
+{
+ "name": "thinking_flag_is_not_read",
+ "description": "enable_thinking and add_generation_prompt change nothing: the template has no such switch",
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  }
+ ],
+ "kwargs": {
+  "enable_thinking": false
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+}

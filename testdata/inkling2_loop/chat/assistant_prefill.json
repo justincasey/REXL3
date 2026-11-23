@@ -1,0 +1,16 @@
+{
+ "name": "assistant_prefill",
+ "description": "a final assistant message is a closed turn (the template has no continue-final-message branch)",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write a haiku."
+  },
+  {
+   "role": "assistant",
+   "content": "Autumn moonlight"
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Write a haiku.<|end_message|><|message_model|><|content_text|>Autumn moonlight<|end_message|><|content_model_end_sampling|>"
+}
