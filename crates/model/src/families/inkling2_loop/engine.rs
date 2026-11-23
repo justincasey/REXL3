@@ -1081,14 +1081,14 @@ mod tests {
         assert!(!plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap().drafter);
     }
 
-    /// The settings the plan clamps: a prefill chunk to 1..=4,096 rows and the window to the config's `model_max_length`.
+    /// The settings the plan clamps: a prefill chunk to 1..=8,192 rows and the window to the config's `model_max_length`.
     #[test]
     fn the_plan_clamps_the_prefill_chunk_and_the_window() {
         let mut o = options(1, 10_000_000);
         o.kv_tokens = Some(262_144);
         o.prefill_chunk = 100_000;
         let sp = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
-        assert_eq!((sp.model.prefill_rows, sp.model.max_context), (4096, cfg().model_max_length));
+        assert_eq!((sp.model.prefill_rows, sp.model.max_context), (PREFILL_ROWS_MAX, cfg().model_max_length));
         o.prefill_chunk = 0;
         assert_eq!(plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap().model.prefill_rows, 1);
         assert_eq!(prefill_rows(&o), 1);
