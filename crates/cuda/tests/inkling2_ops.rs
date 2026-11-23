@@ -15,17 +15,22 @@ mod inkling2_support;
 use inkling2_support as pk;
 
 use common::*;
+use gb_cuda::exl3_linear::Exl3Weights;
 use gb_cuda::graph::Graph;
 use gb_cuda::inkling2::conv::{commit, commit_layers, layer_table, row_descs, CommitDesc, ConvIn, Residual, RowDesc, ShortConv};
-use gb_cuda::inkling2::linear::{linear, linear_with, segments, LinKernel, LinOut};
-use gb_cuda::inkling2::mix::{mix, prescale_query};
+use gb_cuda::inkling2::linear::{exl3_project, exl3_workspace_bytes, linear, linear_with, segments, Exl3Out, LinKernel, LinOut};
+use gb_cuda::inkling2::loop_ctl::{Controller, Scratch, RANK, STREAMS};
+use gb_cuda::inkling2::mix::{mix, mix_raw, prescale_query};
 use gb_cuda::inkling2::reference as rf;
 use gb_cuda::inkling2::router::Router;
-use gb_cuda::inkling2::vocab::{exch_bytes, topk_local, topk_merge, unembed, Shard};
-use gb_cuda::inkling2::{EXPERTS, HIDDEN, ROUTE_SCALE, TOPK, VOCAB_VALID};
+use gb_cuda::inkling2::vocab::{exch_bytes, logit_epilogue, topk_local, topk_merge, unembed, unembed_exl3, Shard, EXL3_COLUMNS};
+use gb_cuda::inkling2::{mini, EXPERTS, HIDDEN, ROUTE_SCALE, TOPK, VOCAB_VALID};
 use gb_cuda::moe::EventTimer;
 use gb_cuda::num::{bf16_to_f32, f32_to_bf16};
 use gb_cuda::{device_available, DevBuf, Stream};
+use gb_exl3::checkpoint::{Group, LoadedGroup};
+use gb_exl3::f16::{f16_to_f64, f64_to_f16};
+use gb_exl3::{Bits, Codebook};
 
 macro_rules! gpu {
     () => {
@@ -148,9 +153,22 @@ fn linear_equals_the_float64_reference() {
     gpu!();
     let st = Stream::new().unwrap();
     let mut r = Rng(11);
-    for &(m, k, n) in
-        &[(1usize, 4608usize, 1536usize), (8, 4608, 192), (13, 4608, 12), (70, 1536, 4608), (130, 4608, 384), (3, 96, 40)]
-    {
+    for &(m, k, n) in &[
+        (1usize, 4608usize, 1536usize),
+        (8, 4608, 192),
+        (13, 4608, 12),
+        (70, 1536, 4608),
+        (130, 4608, 384),
+        (3, 96, 40),
+        // the Mini's bf16 linears: the sink (24 x 2,304), the dynamic-conv weight projection (32 x 2,304), a controller's `gain`
+        // (2,304 x 64) and `down` (64 x 4,608)
+        (1, 2304, 24),
+        (8, 2304, 32),
+        (70, 2304, 24),
+        (130, 2304, 32),
+        (8, 64, 2304),
+        (3, 4608, 64),
+    ] {
         let x = rand_bf16(&mut r, m * k, 1.0);
         let w = rand_bf16(&mut r, n * k, 0.02);
         let (want, abs) = lin_ref(&x, &w, m, k, n);
@@ -309,7 +327,7 @@ fn route_gpu(rt: &Router, x: &DevBuf, rows: usize, st: &Stream) -> Routed {
 /// Compare a GPU routing with the float64 reference on the GPU's own logits: the picks are equal on every row whose selection margin
 /// (8th - 9th score) exceeds 1e-6 (fp32 vs float64 sigmoid + bias), the weights within 4 fp32 ulps.
 fn check_route(what: &str, g: &Routed, bias: &[f64], rows: usize) -> usize {
-    let (idx, w, margin) = rf::route(&g.logits, bias, rows, EXPERTS, TOPK, ROUTE_SCALE as f64);
+    let (idx, w, margin) = rf::route(&g.logits, bias, rows, bias.len(), TOPK, ROUTE_SCALE as f64);
     let mut near = 0;
     for r in 0..rows {
         if margin[r] <= 1e-6 {
@@ -423,9 +441,15 @@ fn mix_gpu(src: &[DevBuf], ad: Option<&DevBuf>, q: &DevBuf, gam: &[DevBuf], rows
 #[test]
 fn mix_equals_the_float64_reference_and_rows_are_invariant() {
     gpu!();
+    for h in [HIDDEN, MINI_HIDDEN_] {
+        mix_case_at(h);
+    }
+}
+
+fn mix_case_at(h: usize) {
     let st = Stream::new().unwrap();
     let mut r = Rng(31);
-    let (rows, h) = (9usize, HIDDEN);
+    let rows = 9usize;
     for case in [
         MixCase { n: 1, nq: 1, addend: false },
         MixCase { n: 2, nq: 3, addend: true },
@@ -509,7 +533,7 @@ fn conv_equals_the_float64_reference() {
     gpu!();
     let st = Stream::new().unwrap();
     let mut r = Rng(41);
-    for c in [HIDDEN, 256] {
+    for c in [HIDDEN, MINI_HIDDEN_, 1024, 256] {
         let rig = ConvRig::new(&mut r, c);
         let windows = [(2usize, 1usize), (0, 8), (1, 5)];
         let states: Vec<f64> = rand_bf16(&mut r, 3 * 3 * c, 1.0);
@@ -544,9 +568,14 @@ fn conv_equals_the_float64_reference() {
 #[test]
 fn conv_streams_like_a_batch_and_rolls_back_through_the_window_record() {
     gpu!();
+    for c in [HIDDEN, MINI_HIDDEN_] {
+        conv_streams_at(c);
+    }
+}
+
+fn conv_streams_at(c: usize) {
     let st = Stream::new().unwrap();
     let mut r = Rng(42);
-    let c = HIDDEN;
     let rig = ConvRig::new(&mut r, c);
     let x = rand_bf16(&mut r, 13 * c, 1.5);
     let xd = up_bf16(&x);
@@ -608,9 +637,14 @@ fn conv_streams_like_a_batch_and_rolls_back_through_the_window_record() {
 #[test]
 fn conv_residual_is_the_spec_order_exactly() {
     gpu!();
+    for c in [HIDDEN, MINI_HIDDEN_] {
+        conv_residual_at(c);
+    }
+}
+
+fn conv_residual_at(c: usize) {
     let st = Stream::new().unwrap();
     let mut r = Rng(43);
-    let c = HIDDEN;
     let rig = ConvRig::new(&mut r, c);
     let t = 6;
     let x = rand_bf16(&mut r, t * c, 1.0);
@@ -1456,4 +1490,891 @@ fn conv_commit_layers_equals_per_conv_commits() {
         // and it moved something (the state is not the initial one) for the slots that accepted rows
         assert!(dl_raw::<u8>(&batched[i], n, &st) != dl_raw::<u8>(&up_bf16(&init[i]), n, &st), "conv {i}: nothing committed");
     }
+}
+
+// =================================================================================================================================
+// The Mini (`inkling2_loop`): dense EXL3 for the 6-bit attention, unembed and vision tensors, the message mix at 4 queries, the loop
+// controllers, and the Small's ops re-checked at the Mini's widths. Real-tensor tests need `REXL3_INKLING2_LOOP_DIR` (the pack; the lab test script
+// exports it) and the goldens of `testdata/inkling2_loop/gpu/` (`gen_goldens.py`: the oracle's values on the same tensors).
+
+/// The Mini's model width.
+const MINI_HIDDEN_: usize = mini::HIDDEN;
+
+/// Rows `n` elements of `b` from byte `off`, after the stream has finished.
+fn dl_range(b: &DevBuf, off: usize, bytes: usize, st: &Stream) -> Vec<u8> {
+    st.sync().unwrap();
+    let mut v = vec![0u8; bytes];
+    b.download_range(off, &mut v).unwrap();
+    v
+}
+
+fn scale_vec(r: &mut Rng, n: usize, mag: f64) -> Vec<f64> {
+    (0..n)
+        .map(|_| {
+            f16_to_f64(f64_to_f16(
+                (if r.next_u64() & 1 == 1 { -1.0 } else { 1.0 }) * mag * (0.5 + (r.next_u64() >> 40) as f64 / 16777216.0),
+            ))
+        })
+        .collect()
+}
+
+/// A random 6-bit `mul1` EXL3 tensor of the given shape (random trellis words, random fp16 scales).
+fn synth_exl3(k: usize, n: usize, bias: bool, seed: u64) -> Exl3Weights {
+    let bits = 6usize;
+    let mut r = Rng(seed);
+    let words = (k / 16) * (n / 16) * 16 * bits;
+    let trellis: Vec<i16> = (0..words).map(|_| r.next_u64() as i16).collect();
+    let group = Group {
+        prefix: "synthetic".into(),
+        bits: Bits::from_twice(2 * bits as u8).unwrap(),
+        codebook: Codebook::Mul1,
+        k,
+        n,
+        in_scales: "suh",
+        out_scales: "svh",
+        bias,
+        files: vec![],
+        bytes: 0,
+    };
+    let svh = scale_vec(&mut r, n, 1.0 / (k as f64).sqrt());
+    let b = bias.then(|| scale_vec(&mut r, n, 0.5));
+    let g = LoadedGroup { group, trellis, kt: k / 16, nt: n / 16, suh: scale_vec(&mut r, k, 1.0), svh, bias: b };
+    Exl3Weights::from_loaded(&g).unwrap()
+}
+
+/// Every Mini dense EXL3 shape the plan names (audit section 4): K, N, whether the tensor has a bias.
+const MINI_DENSE_SHAPES: &[(&str, usize, usize, bool)] = &[
+    ("q_gate", 2304, 3072, false),
+    ("k_v", 2304, 1024, false),
+    ("r", 2304, 384, false),
+    ("o", 3072, 2304, false),
+    ("unembed", 2304, 201_088, false),
+    ("vis_1024x1024", 1024, 1024, true),
+    ("vis_1024x4096", 1024, 4096, true),
+    ("vis_4096x1024", 4096, 1024, true),
+    ("vis_4096x4096", 4096, 4096, false),
+    ("vis_4096x2304", 4096, 2304, false),
+];
+
+/// The contract of `exl3_project` on one tensor: decode windows of 1..=8 rows give the first rows of the 8-row window bit for bit, and the
+/// large-row path at 4,096 rows gives rows 0..8, a lone row (decode, m = 1) and the last window the same bits.
+fn check_dense_invariance(w: &Exl3Weights, what: &str, out: Exl3Out, st: &Stream) {
+    let (k, n) = (w.k, w.n);
+    let esz = if out == Exl3Out::Bf16 { 2 } else { 4 };
+    let big = 4096usize;
+    let xb = pk::recipe_bf16(&format!("inv_x_{what}"), big * k, 2.0);
+    let x_big = up(&xb);
+    let x8 = up(&xb[..8 * k]);
+    let mut ws = DevBuf::zeroed(exl3_workspace_bytes(w, big)).unwrap();
+    let mut y8 = DevBuf::zeroed(8 * n * esz).unwrap();
+    exl3_project(w, &x8, &mut y8, 8, out, &mut ws, st).unwrap();
+    let ref8 = dl_range(&y8, 0, 8 * n * esz, st);
+    for m in 1..=7usize {
+        let mut y = DevBuf::zeroed(m * n * esz).unwrap();
+        exl3_project(w, &x8, &mut y, m, out, &mut ws, st).unwrap();
+        same_bits(
+            &format!("{what}: window of {m} rows == the first {m} of 8"),
+            &dl_range(&y, 0, m * n * esz, st),
+            &ref8[..m * n * esz],
+        );
+    }
+    let mut yb = DevBuf::zeroed(big * n * esz).unwrap();
+    exl3_project(w, &x_big, &mut yb, big, out, &mut ws, st).unwrap();
+    same_bits(&format!("{what}: rows 0..8 of {big} == the 8-row window"), &dl_range(&yb, 0, 8 * n * esz, st), &ref8);
+    for r in [8usize, 127, 128, 1000, 2047, big - 9] {
+        let xr = up(&xb[r * k..(r + 1) * k]);
+        let mut y1 = DevBuf::zeroed(n * esz).unwrap();
+        exl3_project(w, &xr, &mut y1, 1, out, &mut ws, st).unwrap();
+        same_bits(
+            &format!("{what}: row {r} of {big} == the row alone"),
+            &dl_range(&yb, r * n * esz, n * esz, st),
+            &dl_range(&y1, 0, n * esz, st),
+        );
+    }
+    let x_tail = up(&xb[(big - 8) * k..]);
+    let mut yt = DevBuf::zeroed(8 * n * esz).unwrap();
+    exl3_project(w, &x_tail, &mut yt, 8, out, &mut ws, st).unwrap();
+    same_bits(
+        &format!("{what}: the last 8 rows of {big} == the 8-row window of them"),
+        &dl_range(&yb, (big - 8) * n * esz, 8 * n * esz, st),
+        &dl_range(&yt, 0, 8 * n * esz, st),
+    );
+}
+
+/// Row invariance of the dense EXL3 path at every Mini shape, on random 6-bit `mul1` tensors (no pack needed).
+#[test]
+fn mini_dense_exl3_rows_are_invariant_at_every_shape() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    for (i, &(what, k, n, bias)) in MINI_DENSE_SHAPES.iter().enumerate() {
+        let w = synth_exl3(k, n, bias, 0x1D00 + i as u64);
+        check_dense_invariance(&w, what, if what == "unembed" { Exl3Out::F32 } else { Exl3Out::Bf16 }, &st);
+        eprintln!("{what} {k}x{n}: windows 1..8, 4,096 rows and lone rows are bit-identical");
+    }
+}
+
+/// One real tensor of the golden table: (tag, prefix, k, n, bias). The attention tensors are layer 11's.
+const DENSE_CASES: &[(&str, &str, usize, usize, bool)] = &[
+    ("attn_wq_du", "model.llm.layers.11.attn.wq_du", 2304, 3072, false),
+    ("attn_wk_dv", "model.llm.layers.11.attn.wk_dv", 2304, 1024, false),
+    ("attn_wv_dv", "model.llm.layers.11.attn.wv_dv", 2304, 1024, false),
+    ("attn_wo_ud", "model.llm.layers.11.attn.wo_ud", 3072, 2304, false),
+    ("attn_gate_attn", "model.llm.layers.11.attn.gate_attn", 2304, 3072, false),
+    ("attn_wr_du", "model.llm.layers.11.attn.wr_du", 2304, 384, false),
+    ("unembed", "model.llm.unembed", 2304, 201_088, false),
+    ("vis_q_proj", "model.visual.backbone.layers.0.self_attn.q_proj", 1024, 1024, true),
+    ("vis_c_fc", "model.visual.backbone.layers.0.mlp.c_fc", 1024, 4096, true),
+    ("vis_c_proj", "model.visual.backbone.layers.0.mlp.c_proj", 4096, 1024, true),
+    ("vis_proj_in", "model.visual.proj_in", 4096, 4096, false),
+    ("vis_proj_out", "model.visual.proj_out", 4096, 2304, false),
+];
+
+/// Each real dense tensor of the pack (6-bit `mul1`) on the GPU against the oracle's `x . W_eff` over a few 128-column strips (8 input rows):
+/// the fp32 output within 2e-4 of the row's rms of the oracle's value that rounds the rotated input to fp16 as the kernels do (`exl3_fp16`),
+/// the bf16 output equal to the rounding of that fp32 output and within one bf16 step of the oracle's bf16, and the exact float64 oracle
+/// within the fp16 rotation's own error (4e-3 of the rms); then the row-invariance contract on the real tensor. The 2e-4 is the scatter of that
+/// emulation, not of the sums: the kernel rotates in fp32 and the oracle in float64, so a rotated input that lies within ~1e-7 of an fp16
+/// rounding tie rounds the other way (about 4e-4 of the 2,304 inputs of a row, about one a row), moving every output of that row by
+/// ~2e-5 of the rms (a flipped input's step, 2^-10 of its size, over the sqrt(K) of the sum); the largest of thousands of columns of a
+/// few flips is 4e-5 to 1e-4. Without the fp16 emulation the difference is 8e-4 (the generator prints it, `gen_goldens.py`).
+#[test]
+fn mini_dense_exl3_real_tensors_equal_the_oracle() {
+    gpu!();
+    let Some(ck) = pk::mini_pack() else {
+        eprintln!("REXL3_INKLING2_LOOP_DIR is not set: not run");
+        return;
+    };
+    let st = Stream::new().unwrap();
+    for &(tag, prefix, k, n, bias) in DENSE_CASES {
+        let g = pk::dense_golden(tag);
+        assert_eq!((g.k, g.n, g.has_bias), (k, n, bias), "{tag}: golden shape");
+        let lg = ck.load_group(prefix).unwrap_or_else(|e| panic!("{prefix}: {e}"));
+        assert_eq!(
+            (lg.group.k, lg.group.n, lg.group.bits.twice(), lg.group.codebook),
+            (k, n, 12, Codebook::Mul1),
+            "{tag}: tensor"
+        );
+        if let Some(b) = &lg.bias {
+            let inexact = b.iter().filter(|&&v| f16_to_f64(f64_to_f16(v)) != v).count();
+            eprintln!("{tag}: bias of {} values, {inexact} not exact in fp16", b.len());
+            assert_eq!(inexact, 0, "{tag}: a bf16 bias value changes in the fp16 upload");
+        }
+        let w = Exl3Weights::from_loaded(&lg).unwrap();
+        let m = g.m;
+        let x = up(&pk::recipe_bf16(&format!("dense_x_{tag}"), m * k, 2.0));
+        let mut ws = DevBuf::zeroed(exl3_workspace_bytes(&w, m)).unwrap();
+        let mut y32 = DevBuf::zeroed(m * n * 4).unwrap();
+        exl3_project(&w, &x, &mut y32, m, Exl3Out::F32, &mut ws, &st).unwrap();
+        let mut y16 = DevBuf::zeroed(m * n * 2).unwrap();
+        exl3_project(&w, &x, &mut y16, m, Exl3Out::Bf16, &mut ws, &st).unwrap();
+        let f: Vec<f32> = dl_raw(&y32, m * n, &st);
+        let b: Vec<u16> = dl_raw(&y16, m * n, &st);
+        let cols = g.strips.len() * 128;
+        let (mut worst_emul, mut worst_exact) = (0f64, 0f64);
+        let (mut got_b, mut want_b, mut floor) = (Vec::new(), Vec::new(), Vec::new());
+        for r in 0..m {
+            let row = &g.emul[r * cols..(r + 1) * cols];
+            let rms = (row.iter().map(|v| v * v).sum::<f64>() / cols as f64).sqrt();
+            for (si, &s) in g.strips.iter().enumerate() {
+                for j in 0..128 {
+                    let (gi, wi) = (r * n + s * 128 + j, r * cols + si * 128 + j);
+                    let v = f[gi] as f64;
+                    worst_emul = worst_emul.max((v - g.emul[wi]).abs() / rms);
+                    worst_exact = worst_exact.max((v - g.exact[wi]).abs() / rms);
+                    assert_eq!(
+                        b[gi],
+                        f32_to_bf16(f[gi]),
+                        "{tag}: bf16 output is not the rounding of the f32 output at row {r} col {}",
+                        s * 128 + j
+                    );
+                    got_b.push(bf16_to_f32(b[gi]) as f64);
+                    want_b.push(bf16_to_f32(g.bf16_emul[wi]) as f64);
+                    floor.push(2e-4 * rms);
+                }
+            }
+        }
+        let (steps, frac) = bf16_steps(&got_b, &want_b, |i| floor[i]);
+        eprintln!(
+            "{tag} {k}x{n}: fp32 vs oracle(fp16 rotation) {worst_emul:.2e} of rms, vs exact oracle {worst_exact:.2e}; bf16 vs oracle {steps} steps beyond the floor, {:.3}% differ",
+            frac * 100.0
+        );
+        assert!(worst_emul < 2e-4, "{tag}: fp32 differs from the oracle by {worst_emul:e} of the rms");
+        assert!(worst_exact < 4e-3, "{tag}: fp32 differs from the exact oracle by {worst_exact:e} of the rms");
+        assert!(steps <= 1.0, "{tag}: bf16 output {steps} steps from the oracle");
+        drop((y32, y16, x, ws));
+        let out = if tag == "unembed" { Exl3Out::F32 } else { Exl3Out::Bf16 };
+        check_dense_invariance(&w, tag, out, &st);
+        eprintln!("{tag}: windows 1..8, 4,096 rows and lone rows are bit-identical on the real tensor");
+    }
+}
+
+/// The unembed epilogue is the bf16 linear's mode 3 on the same logits: raw fp32 logits finished by `logit_epilogue` equal `F32Softcap`
+/// bit for bit (`cap * tanh(z / cap)`, `-inf` from column 200,058), at n = 201,088 with the 64 padding columns, and with a nonzero `col_base`.
+#[test]
+fn mini_unembed_epilogue_equals_the_bf16_linear_softcap_mode() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut r = Rng(61);
+    let (rows, k, n) = (5usize, 256usize, EXL3_COLUMNS);
+    let x = up_bf16(&rand_bf16(&mut r, rows * k, 3.0));
+    let w = up_bf16(&rand_bf16(&mut r, n * k, 0.6));
+    for (col_base, valid) in [(0usize, VOCAB_VALID), (1000, VOCAB_VALID), (0, n)] {
+        let mut mode3 = DevBuf::zeroed(rows * n * 4).unwrap();
+        linear(&x, k, &w, &mut mode3, n, rows, k, n, LinOut::F32Softcap { cap: 30.0, col_base, valid }, &st).unwrap();
+        let mut raw = DevBuf::zeroed(rows * n * 4).unwrap();
+        linear(&x, k, &w, &mut raw, n, rows, k, n, LinOut::F32, &st).unwrap();
+        let z: Vec<u32> = dl_raw::<f32>(&raw, rows * n, &st).iter().map(|v| v.to_bits()).collect();
+        logit_epilogue(&mut raw, n, n, rows, 30.0, col_base, valid, &st).unwrap();
+        let (a, b): (Vec<u32>, Vec<u32>) = (
+            dl_raw::<f32>(&raw, rows * n, &st).iter().map(|v| v.to_bits()).collect(),
+            dl_raw::<f32>(&mode3, rows * n, &st).iter().map(|v| v.to_bits()).collect(),
+        );
+        same_bits(&format!("epilogue == mode 3 (col_base {col_base}, valid {valid})"), &a, &b);
+        let lg: Vec<f32> = a.iter().map(|&v| f32::from_bits(v)).collect();
+        let (mut sat, mut masked) = (0usize, 0usize);
+        for row in 0..rows {
+            for c in 0..n {
+                let (v, zz) = (lg[row * n + c], f32::from_bits(z[row * n + c]));
+                if col_base + c >= valid {
+                    assert!(v == f32::NEG_INFINITY, "row {row} col {c}: {v}");
+                    masked += 1;
+                } else {
+                    assert!(
+                        v.abs() <= 30.0 && (v as f64 - rf::logit_softcap(zz as f64, 30.0)).abs() <= 4e-6 * 30.0,
+                        "row {row} col {c}: {v} for z {zz}"
+                    );
+                    sat += (zz.abs() > 60.0) as usize;
+                }
+            }
+        }
+        eprintln!(
+            "col_base {col_base} valid {valid}: epilogue == mode 3 bit for bit; {masked} masked columns, {sat} saturated logits"
+        );
+        assert!(sat > 0, "the test never reached the cap");
+    }
+}
+
+/// The EXL3 unembed end to end on a random 6-bit head at the real shape (2,304 x 201,088): finished logits are the cap of the raw logits to
+/// within 3 fp32 ulps, columns from 200,058 are `-inf` (200,057 is finite), and the vocabulary argmax is the first maximum of the unpadded
+/// columns.
+#[test]
+fn mini_exl3_unembed_masks_caps_and_feeds_the_argmax() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let w = synth_exl3(2304, EXL3_COLUMNS, false, 0x0E3B);
+    let rows = 3usize;
+    let n = w.n;
+    let h = up(&pk::recipe_bf16("mini_unembed_h", rows * w.k, 2.0));
+    let mut ws = DevBuf::zeroed(exl3_workspace_bytes(&w, rows)).unwrap();
+    let mut raw = DevBuf::zeroed(rows * n * 4).unwrap();
+    exl3_project(&w, &h, &mut raw, rows, Exl3Out::F32, &mut ws, &st).unwrap();
+    let z: Vec<f32> = dl_raw(&raw, rows * n, &st);
+    let mut lg = DevBuf::zeroed(rows * n * 4).unwrap();
+    unembed_exl3(&w, &h, &mut lg, rows, &mut ws, &st).unwrap();
+    let l: Vec<f32> = dl_raw(&lg, rows * n, &st);
+    let mut want_best = Vec::new();
+    for r in 0..rows {
+        let mut best = (f32::NEG_INFINITY, usize::MAX);
+        for c in 0..n {
+            let (v, zz) = (l[r * n + c], z[r * n + c]);
+            if c >= VOCAB_VALID {
+                assert!(v == f32::NEG_INFINITY, "row {r} col {c}: {v}");
+            } else {
+                let want = rf::logit_softcap(zz as f64, 30.0);
+                assert!(
+                    (v as f64 - want).abs() <= 3.0 * f32::EPSILON as f64 * want.abs().max(1e-30),
+                    "row {r} col {c}: {v} vs {want} (z {zz})"
+                );
+                if v > best.0 {
+                    best = (v, c);
+                }
+            }
+        }
+        want_best.push(best.1 as i32);
+    }
+    assert!(l[VOCAB_VALID - 1].is_finite());
+    let sh = Shard { base: 0, n };
+    let mut exch = DevBuf::zeroed(exch_bytes(1, rows, 1)).unwrap();
+    topk_local(&lg, n, sh, 1, 0, 1, rows, false, &mut exch, &st).unwrap();
+    let (mut vals, mut ids) = (DevBuf::zeroed(rows * 4).unwrap(), DevBuf::zeroed(rows * 4).unwrap());
+    topk_merge(&exch, 1, rows, 1, &mut vals, &mut ids, &st).unwrap();
+    assert_eq!(dl_raw::<i32>(&ids, rows, &st), want_best);
+    eprintln!("argmax over the EXL3 logits {want_best:?}: first maximum of the 200,058 unpadded columns");
+}
+
+// ---- the message mix at 4 queries and the raw mix -------------------------------------------------------------------------------------
+
+/// Largest `|got - want| / max(1, |want|)` of two fp32 vectors (the mixed values are normalized sources: unit scale).
+fn worst_abs(got: &[f32], want: &[f64]) -> f64 {
+    got.iter().zip(want).map(|(&g, &w)| (g as f64 - w).abs() / w.abs().max(1.0)).fold(0f64, f64::max)
+}
+
+fn raw_mix_gpu(src: &[DevBuf], ad: Option<&DevBuf>, q: &DevBuf, nq: usize, rows: usize, h: usize, st: &Stream) -> Vec<Vec<f32>> {
+    let mut outs: Vec<DevBuf> = (0..nq).map(|_| DevBuf::zeroed(rows * h * 4).unwrap()).collect();
+    let sr: Vec<&DevBuf> = src.iter().collect();
+    let mut or: Vec<&mut DevBuf> = outs.iter_mut().collect();
+    mix_raw(&sr, ad, q, &mut or, rows, h, h, h, st).unwrap();
+    outs.iter().map(|o| dl_raw::<f32>(o, rows * h, st)).collect()
+}
+
+/// The raw mix (fp32, no norm, no gamma) equals the float64 mix within 4e-6 of unit scale at 1..5 sources and 1..4 queries (the message mix is
+/// 2 sources and 4 queries) at the Mini's width, with and without the fp32 addend; a row alone and a reversed batch give the same bits; and the
+/// normed mix's answer is this one's RMSNorm.
+#[test]
+fn mini_message_mix_at_four_queries_equals_the_float64_reference_and_rows_are_invariant() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut r = Rng(71);
+    let (rows, h) = (9usize, MINI_HIDDEN_);
+    for case in [
+        MixCase { n: 1, nq: 1, addend: false },
+        MixCase { n: 2, nq: 4, addend: false },
+        MixCase { n: 2, nq: 4, addend: true },
+        MixCase { n: 3, nq: 2, addend: true },
+        MixCase { n: 5, nq: 4, addend: true },
+        MixCase { n: 5, nq: 3, addend: false },
+    ] {
+        let src: Vec<Vec<f64>> = (0..case.n).map(|i| rand_bf16(&mut r, rows * h, 0.5 + i as f64)).collect();
+        let ad = case.addend.then(|| rand_bf16(&mut r, rows * h, 0.7));
+        let qraw: Vec<f32> = (0..case.nq * h).map(|_| normal(&mut r) as f32).collect();
+        let q: Vec<f64> = prescale_query(&qraw, h).iter().map(|&v| v as f64).collect();
+        let sd: Vec<DevBuf> = src.iter().map(|s| up_bf16(s)).collect();
+        let add = ad.as_ref().map(|a| up_bf16(a));
+        let qd = up_f32(&q);
+        let got = raw_mix_gpu(&sd, add.as_ref(), &qd, case.nq, rows, h, &st);
+        let mut worst = 0f64;
+        for t in 0..rows {
+            let mut last: Vec<f64> = src[case.n - 1][t * h..(t + 1) * h].to_vec();
+            if let Some(a) = &ad {
+                last.iter_mut().zip(&a[t * h..(t + 1) * h]).for_each(|(p, a)| *p = rf::f32r(*p + a));
+            }
+            let mut s: Vec<&[f64]> = src[..case.n - 1].iter().map(|v| &v[t * h..(t + 1) * h]).collect();
+            s.push(&last);
+            let qs: Vec<&[f64]> = (0..case.nq).map(|j| &q[j * h..(j + 1) * h]).collect();
+            for (j, want) in rf::mix_raw_row(&s, &qs).into_iter().enumerate() {
+                worst = worst.max(worst_abs(&got[j][t * h..(t + 1) * h], &want));
+            }
+        }
+        eprintln!("n={} nq={} addend={}: worst error {worst:.2e} of unit scale", case.n, case.nq, case.addend);
+        assert!(worst < 4e-6, "n={} nq={}: {worst:e}", case.n, case.nq);
+        for t in [0usize, 4, rows - 1] {
+            let one: Vec<DevBuf> = src.iter().map(|s| up_bf16(&s[t * h..(t + 1) * h])).collect();
+            let a1 = ad.as_ref().map(|a| up_bf16(&a[t * h..(t + 1) * h]));
+            let g1 = raw_mix_gpu(&one, a1.as_ref(), &qd, case.nq, 1, h, &st);
+            for j in 0..case.nq {
+                same_bits(
+                    "raw mix row alone",
+                    &g1[j].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    &got[j][t * h..(t + 1) * h].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                );
+            }
+        }
+        let rev = |v: &[f64]| -> Vec<f64> { (0..rows).rev().flat_map(|t| v[t * h..(t + 1) * h].to_vec()).collect() };
+        let sr: Vec<DevBuf> = src.iter().map(|s| up_bf16(&rev(s))).collect();
+        let ar = ad.as_ref().map(|a| up_bf16(&rev(a)));
+        let gr = raw_mix_gpu(&sr, ar.as_ref(), &qd, case.nq, rows, h, &st);
+        for j in 0..case.nq {
+            for t in 0..rows {
+                same_bits(
+                    "raw mix reversed batch",
+                    &gr[j][(rows - 1 - t) * h..(rows - t) * h].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    &got[j][t * h..(t + 1) * h].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                );
+            }
+        }
+    }
+}
+
+/// The message mix on the pack's real queries (merged q, k, v, mlp as the spec says) of every core layer against the oracle's `mix_raw`.
+#[test]
+fn mini_message_mix_equals_the_oracle_on_the_real_queries() {
+    gpu!();
+    if pk::mini_pack().is_none() {
+        eprintln!("REXL3_INKLING2_LOOP_DIR is not set: not run");
+        return;
+    }
+    let st = Stream::new().unwrap();
+    let (h, rows, cases) = pk::msgmix_golden();
+    let qa = pk::mini_tensor("model.llm.middle_cycle_cross_pass_queries");
+    let kv = pk::mini_tensor("model.llm.middle_cycle_cross_pass_kv_queries");
+    assert_eq!((qa.len(), kv.len()), (24 * h, 24 * h));
+    let mut worst_all = 0f64;
+    for (layer, want) in cases {
+        let j = layer - 6;
+        // Q_j = (queries[j, 0], kv[j, 0], kv[j, 1], queries[j, 1])
+        let rowv = |t: &[f64], i: usize| t[i * h..(i + 1) * h].iter().map(|&v| v as f32).collect::<Vec<f32>>();
+        let raw: Vec<f32> = [rowv(&qa, 2 * j), rowv(&kv, 2 * j), rowv(&kv, 2 * j + 1), rowv(&qa, 2 * j + 1)].concat();
+        let q = up(&prescale_query(&raw, h));
+        let s0 = up(&pk::recipe_bf16(&format!("msg_src0_l{layer}"), rows * h, 2.0));
+        let s1 = up(&pk::recipe_bf16(&format!("msg_src1_l{layer}"), rows * h, 1.5));
+        let got = raw_mix_gpu(&[s0, s1], None, &q, 4, rows, h, &st);
+        let mut worst = 0f64;
+        for i in 0..4 {
+            let w64: Vec<f64> = want[i * rows * h..(i + 1) * rows * h].iter().map(|&v| v as f64).collect();
+            worst = worst.max(worst_abs(&got[i], &w64));
+        }
+        worst_all = worst_all.max(worst);
+        assert!(worst < 4e-6, "layer {layer}: {worst:e} against the oracle");
+    }
+    eprintln!("message mix, 12 core layers, real queries: worst error {worst_all:.2e} of unit scale against the oracle");
+}
+
+// ---- the loop controllers -------------------------------------------------------------------------------------------------------------
+
+struct CtrlOut {
+    out: Vec<u16>,
+    blend: Vec<f32>,
+    pair: Vec<u16>,
+    hdn: Vec<u16>,
+    gain: Vec<f32>,
+    forget: Vec<f32>,
+}
+
+fn run_ctrl(
+    c: &Controller,
+    sc: &mut Scratch,
+    dest: &[f32],
+    msg: &[f32],
+    gamma: &[u16],
+    rows: usize,
+    h: usize,
+    st: &Stream,
+) -> CtrlOut {
+    let (d, m, g) = (up(dest), up(msg), up(gamma));
+    let mut out = DevBuf::zeroed(rows * h * 2).unwrap();
+    let mut blend = DevBuf::zeroed(rows * h * 4).unwrap();
+    c.forward(&d, &m, &g, &mut out, Some(&mut blend), rows, h, sc, st).unwrap();
+    let (pair, hdn, gain, forget) = sc.parts();
+    CtrlOut {
+        out: dl_raw(&out, rows * h, st),
+        blend: dl_raw(&blend, rows * h, st),
+        pair: dl_raw(pair, rows * 2 * h, st),
+        hdn: dl_raw(hdn, rows * RANK, st),
+        gain: dl_raw(gain, rows * h, st),
+        forget: dl_raw(forget, rows * h, st),
+    }
+}
+
+/// Every stage of a controller against the float64 reference fed the GPU's own previous stage (teacher forcing): the pair-norm and `hdn` within
+/// one bf16 step, `gain` and `forget` within 1e-6 of the sum of |x w|, the blend within 5e-7 of |dest| + |msg|, the normed output within one bf16
+/// step of the RMSNorm of the GPU's blend.
+fn check_ctrl_stages(
+    what: &str,
+    dest: &[f32],
+    msg: &[f32],
+    wts: (&[u16], &[u16], &[u16]),
+    gamma: &[u16],
+    rows: usize,
+    h: usize,
+    g: &CtrlOut,
+) {
+    let (down, gain, forget) = (pk::bf16_to_f64(wts.0), pk::bf16_to_f64(wts.1), pk::bf16_to_f64(wts.2));
+    let (d64, m64): (Vec<f64>, Vec<f64>) = (dest.iter().map(|&v| v as f64).collect(), msg.iter().map(|&v| v as f64).collect());
+    // pair
+    let mut want_pair = Vec::new();
+    for r in 0..rows {
+        want_pair.extend(rf::rms_plain(&d64[r * h..(r + 1) * h], 1e-6).into_iter().map(rf::bf16));
+        want_pair.extend(rf::rms_plain(&m64[r * h..(r + 1) * h], 1e-6).into_iter().map(rf::bf16));
+    }
+    let (steps, frac) = bf16_steps(&pk::bf16_to_f64(&g.pair), &want_pair, no_floor);
+    assert!(steps <= 1.0 && frac < 0.01, "{what}: pair {steps} steps, {frac} differ");
+    // hdn from the GPU pair
+    let (y, abs) = lin_ref(&pk::bf16_to_f64(&g.pair), &down, rows, 2 * h, RANK);
+    let (steps2, frac2) =
+        bf16_steps(&pk::bf16_to_f64(&g.hdn), &y.iter().map(|&v| rf::bf16(v)).collect::<Vec<_>>(), |i| 1e-6 * abs[i]);
+    assert!(steps2 <= 1.0 && frac2 < 0.02, "{what}: hdn {steps2} steps, {frac2} differ");
+    // gain and forget from the GPU hdn
+    let hdn = pk::bf16_to_f64(&g.hdn);
+    for (name, w, got) in [("gain", &gain, &g.gain), ("forget", &forget, &g.forget)] {
+        let (y, abs) = lin_ref(&hdn, w, rows, RANK, h);
+        let worst = got.iter().zip(&y).zip(&abs).map(|((g, w), a)| (*g as f64 - w).abs() / a.max(1e-30)).fold(0f64, f64::max);
+        assert!(worst < 1e-6, "{what}: {name} error {worst:e} of sum |x w|");
+    }
+    // blend from the GPU gain and forget
+    let mut worst_blend = 0f64;
+    let mut blend64 = vec![0f64; rows * h];
+    for i in 0..rows * h {
+        let (gn, fg) = (g.gain[i] as f64, g.forget[i] as f64);
+        blend64[i] = rf::f32r((1.0 - rf::f32r(fg.tanh())) * d64[i] + rf::f32r(gn.tanh()) * m64[i]);
+        let err = (g.blend[i] as f64 - blend64[i]).abs() / (d64[i].abs() + m64[i].abs()).max(1e-30);
+        worst_blend = worst_blend.max(err);
+    }
+    assert!(worst_blend < 5e-7, "{what}: blend error {worst_blend:e} of |dest| + |msg|");
+    // the layer norm of the GPU's own blend
+    let gam = pk::bf16_to_f64(gamma);
+    let mut want_out = Vec::new();
+    for r in 0..rows {
+        let b: Vec<f64> = g.blend[r * h..(r + 1) * h].iter().map(|&v| v as f64).collect();
+        want_out.extend(rf::rmsnorm_w(&b, &gam, 1e-6));
+    }
+    let (steps3, frac3) = bf16_steps(&pk::bf16_to_f64(&g.out), &want_out, no_floor);
+    assert!(steps3 <= 1.0 && frac3 < 0.01, "{what}: out {steps3} steps, {frac3} differ");
+}
+
+fn bits32(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+fn ctrl_same(what: &str, a: &CtrlOut, b: &CtrlOut) {
+    same_bits(&format!("{what}: out"), &a.out, &b.out);
+    same_bits(&format!("{what}: blend"), &bits32(&a.blend), &bits32(&b.blend));
+    same_bits(&format!("{what}: pair"), &a.pair, &b.pair);
+    same_bits(&format!("{what}: hdn"), &a.hdn, &b.hdn);
+    same_bits(&format!("{what}: gain"), &bits32(&a.gain), &bits32(&b.gain));
+    same_bits(&format!("{what}: forget"), &bits32(&a.forget), &bits32(&b.forget));
+}
+
+/// A controller on random weights: every stage against the reference (teacher forced) at 1, 8 and 70 rows, and each row's bits at every row
+/// count (alone, in a window, in the batch) the same.
+#[test]
+fn mini_loop_controller_stages_equal_the_float64_reference_and_rows_are_invariant() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut r = Rng(81);
+    let h = MINI_HIDDEN_;
+    let (down, gain, forget) = (
+        bits(&rand_bf16(&mut r, RANK * 2 * h, 0.03)),
+        bits(&rand_bf16(&mut r, h * RANK, 0.12)),
+        bits(&rand_bf16(&mut r, h * RANK, 0.12)),
+    );
+    let c = Controller::new(&down, &gain, &forget, h).unwrap();
+    let gamma = bits(&(0..h).map(|_| rf::bf16(1.0 + 0.2 * normal(&mut r))).collect::<Vec<_>>());
+    let mut sc = Scratch::new(70, h).unwrap();
+    let all_rows = 70usize;
+    let dest: Vec<f32> = (0..all_rows * h).map(|_| (3.0 * normal(&mut r)) as f32).collect();
+    let msg: Vec<f32> = (0..all_rows * h).map(|_| normal(&mut r) as f32).collect();
+    let full = run_ctrl(&c, &mut sc, &dest, &msg, &gamma, all_rows, h, &st);
+    for rows in [1usize, 8, 70] {
+        let part = run_ctrl(&c, &mut sc, &dest[..rows * h], &msg[..rows * h], &gamma, rows, h, &st);
+        check_ctrl_stages(
+            &format!("{rows} rows"),
+            &dest[..rows * h],
+            &msg[..rows * h],
+            (&down, &gain, &forget),
+            &gamma,
+            rows,
+            h,
+            &part,
+        );
+        // the first `rows` rows of the batch of 70 are bit-equal to this call
+        same_bits("out vs batch", &part.out, &full.out[..rows * h]);
+        same_bits("blend vs batch", &bits32(&part.blend), &bits32(&full.blend[..rows * h]));
+        same_bits("pair vs batch", &part.pair, &full.pair[..rows * 2 * h]);
+        same_bits("hdn vs batch", &part.hdn, &full.hdn[..rows * RANK]);
+        same_bits("gain vs batch", &bits32(&part.gain), &bits32(&full.gain[..rows * h]));
+        same_bits("forget vs batch", &bits32(&part.forget), &bits32(&full.forget[..rows * h]));
+    }
+    for t in [3usize, 40, 69] {
+        let one = run_ctrl(&c, &mut sc, &dest[t * h..(t + 1) * h], &msg[t * h..(t + 1) * h], &gamma, 1, h, &st);
+        same_bits("row alone: out", &one.out, &full.out[t * h..(t + 1) * h]);
+        same_bits("row alone: blend", &bits32(&one.blend), &bits32(&full.blend[t * h..(t + 1) * h]));
+        same_bits("row alone: gain", &bits32(&one.gain), &bits32(&full.gain[t * h..(t + 1) * h]));
+    }
+    let again = run_ctrl(&c, &mut sc, &dest, &msg, &gamma, all_rows, h, &st);
+    ctrl_same("repeat", &full, &again);
+    // the gate arithmetic: dest (and the blend) are not rounded to bf16 anywhere before the norm
+    let some = full.blend.iter().filter(|&&v| (f32::to_bits(v) & 0xFFFF) != 0).count();
+    assert!(some > full.blend.len() / 2, "the blend looks bf16-rounded");
+}
+
+/// Every real controller of layers 6-17 (4 streams): the stages against the reference on the pack's weights (teacher forced), and the blend and
+/// the normed output against the oracle's own `blend` and `rmsnorm_w` on the same recipe inputs. The oracle feeds its float64 sums through the
+/// bf16 roundings of the pair and of `hdn`; the kernel's fp32 sums differ from them by ~1e-6, so now and then (a rounding tie of one of a case's
+/// 64 `hdn` values) one value rounds the other way and moves `gain` or `forget`, and the blend, by the size of one bf16 step of it. A case
+/// either agrees with the oracle to 1e-5 of the blend's rms (no flip) or differs by less than 5e-3 of it (a flip); the normed output is within
+/// one bf16 step of the oracle's beyond 5e-3 of its own rms.
+#[test]
+fn mini_loop_controllers_equal_the_oracle_on_the_real_weights() {
+    gpu!();
+    if pk::mini_pack().is_none() {
+        eprintln!("REXL3_INKLING2_LOOP_DIR is not set: not run");
+        return;
+    }
+    let st = Stream::new().unwrap();
+    let (h, rows, cases) = pk::controller_golden();
+    assert_eq!(h, MINI_HIDDEN_);
+    let gamma = pk::recipe_gamma("ctrl_gamma", h);
+    let mut sc = Scratch::new(rows, h).unwrap();
+    let (mut worst_blend, mut worst_steps, mut worst_frac, mut flips) = (0f64, 0f64, 0f64, 0usize);
+    for case in &cases {
+        let stream = STREAMS[case.stream];
+        let p = format!("model.llm.layers.{}.controllers.{stream}.", case.layer);
+        let (down, gain, forget) = (
+            pk::mini_bf16_bits(&format!("{p}down_weight")),
+            pk::mini_bf16_bits(&format!("{p}gain_weight")),
+            pk::mini_bf16_bits(&format!("{p}forget_weight")),
+        );
+        let c = Controller::new(&down, &gain, &forget, h).unwrap();
+        let tag = format!("l{}_{stream}", case.layer);
+        let dest = pk::recipe_f32(&format!("ctrl_dest_{tag}"), rows * h, 3.0);
+        let msg = pk::recipe_f32(&format!("ctrl_msg_{tag}"), rows * h, 1.0);
+        let g = run_ctrl(&c, &mut sc, &dest, &msg, &gamma, rows, h, &st);
+        check_ctrl_stages(&tag, &dest, &msg, (&down, &gain, &forget), &gamma, rows, h, &g);
+        let rms = (case.blend.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / case.blend.len() as f64).sqrt();
+        let wb = g.blend.iter().zip(&case.blend).map(|(a, b)| (*a as f64 - *b as f64).abs() / rms).fold(0f64, f64::max);
+        let rms_out = (case.out.iter().map(|&b| (bf16_to_f32(b) as f64).powi(2)).sum::<f64>() / case.out.len() as f64).sqrt();
+        let (steps, frac) = bf16_steps(&pk::bf16_to_f64(&g.out), &pk::bf16_to_f64(&case.out), |_| 5e-3 * rms_out);
+        eprintln!(
+            "{tag}: blend vs oracle {wb:.2e} of rms, normed output {steps} bf16 steps beyond the floor, {:.3}% differ",
+            frac * 100.0
+        );
+        worst_blend = worst_blend.max(wb);
+        worst_steps = worst_steps.max(steps);
+        worst_frac = worst_frac.max(frac);
+        flips += (wb >= 1e-5) as usize;
+        assert!(wb < 5e-3, "{tag}: blend differs from the oracle by {wb:e} of its rms");
+        assert!(steps <= 1.0, "{tag}: normed output {steps} bf16 steps beyond the floor from the oracle");
+    }
+    eprintln!(
+        "{} controllers (layers 6-17 x q, k, v, mlp): {flips} with a bf16 flip against the oracle; blend vs oracle worst {worst_blend:.2e} of rms; normed output worst {worst_steps} bf16 steps beyond the floor, {:.3}% of elements differ at most",
+        cases.len(),
+        worst_frac * 100.0
+    );
+}
+
+// ---- the Small's ops at the Mini's widths ---------------------------------------------------------------------------------------------
+
+/// The router at the Mini's 128 experts and width 2,304 (top 8, scale 8): the reference picks and weights, the tie rule and NaN logits, and row
+/// invariance.
+#[test]
+fn mini_router_equals_the_reference_ties_to_the_lower_index_and_rows_are_invariant() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut r = Rng(91);
+    let (e, h) = (128usize, MINI_HIDDEN_);
+    let gate = rand_bf16(&mut r, e * h, 0.02);
+    let bias: Vec<f64> = (0..e).map(|_| (0.05 * normal(&mut r)) as f32 as f64).collect();
+    let rt = Router::new(&bits(&gate), &bias.iter().map(|&b| b as f32).collect::<Vec<_>>(), h, TOPK, ROUTE_SCALE).unwrap();
+    let rows = 150usize;
+    let xs = rand_bf16(&mut r, rows * h, 1.0);
+    let x = up_bf16(&xs);
+    let all = route_gpu(&rt, &x, rows, &st);
+    let near = check_route("mini random", &all, &bias, rows);
+    eprintln!("{rows} rows at E = {e}, k = {TOPK}: {near} near-ties skipped");
+    for (a, b) in [(0usize, 1usize), (5, 13), (64, 65), (100, 150)] {
+        let part = route_gpu(&rt, &x.subview(a * h * 2, (b - a) * h * 2), b - a, &st);
+        same_bits("pick", &part.pick, &all.pick[a * TOPK..b * TOPK]);
+        same_bits(
+            "wts",
+            &part.wts.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+            &all.wts[a * TOPK..b * TOPK].iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+        );
+    }
+    let flat = Router::new(&vec![0u16; e * h], &vec![0.0f32; e], h, TOPK, ROUTE_SCALE).unwrap();
+    let tie = route_gpu(&flat, &up_bf16(&vec![1.0; h]), 1, &st);
+    assert_eq!(tie.pick, (0..TOPK as i32).collect::<Vec<_>>());
+    assert!(tie.wts.iter().all(|&w| w == 1.0), "{:?}", tie.wts);
+    let mut lg = vec![0.0f32; e];
+    lg[5] = f32::NAN;
+    lg[100] = 3.0;
+    lg[101] = 3.0;
+    let mut pick = DevBuf::zeroed(TOPK * 4).unwrap();
+    let mut wts = DevBuf::zeroed(TOPK * 4).unwrap();
+    flat.select(&up(&lg), 1, &mut pick, &mut wts, None, &st).unwrap();
+    assert_eq!(dl_raw::<i32>(&pick, TOPK, &st), vec![100, 101, 0, 1, 2, 3, 4, 6]);
+}
+
+/// The softcaps the dense ops use are the Mini's config values (`final_logit_softcapping` 30, `mlp_gate_softcap` 4, `mlp_up_softcap` 25,
+/// `route_scale` 8) and the unpadded vocabulary is the config's (`unpadded_vocab_size` 200,058; the EXL3 head has 201,088 columns).
+#[test]
+fn mini_softcap_constants_are_the_configs() {
+    let cfg = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/inkling2_loop/config.json"),
+    )
+    .unwrap();
+    let num = |key: &str| -> f64 {
+        let at = cfg.find(&format!("\"{key}\"")).unwrap_or_else(|| panic!("{key} is not in the config"));
+        let rest = &cfg[at + key.len() + 2..];
+        let rest = rest.trim_start_matches([' ', ':']);
+        rest.split([',', '\n', '}']).next().unwrap().trim().parse().unwrap()
+    };
+    assert_eq!(num("final_logit_softcapping"), gb_cuda::inkling2::LOGIT_CAP as f64);
+    assert_eq!(num("mlp_gate_softcap"), gb_cuda::inkling2::GATE_CAP as f64);
+    assert_eq!(num("mlp_up_softcap"), gb_cuda::inkling2::UP_CAP as f64);
+    assert_eq!(num("route_scale"), ROUTE_SCALE as f64);
+    assert_eq!(num("unpadded_vocab_size"), VOCAB_VALID as f64);
+    assert_eq!(num("hidden_size"), MINI_HIDDEN_ as f64);
+    assert_eq!(EXL3_COLUMNS, mini::VOCAB_EXL3);
+    assert_eq!(EXL3_COLUMNS % 128, 0);
+}
+
+/// The Mini's dense ops under graph capture (the decode loop replays a graph): a dense EXL3 projection, the raw message mix, a controller and
+/// the EXL3 unembed with its epilogue, captured as one graph, give the eager call's bits. The launches carry the programmatic-dependent-launch
+/// attribute when the mask is on, so the graph is also run with it.
+#[test]
+fn mini_dense_ops_graph_replay_equals_eager() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    for mask in [0, gb_cuda::inkling2::linear::PDL_DECODE_CHAIN | 3] {
+        gb_cuda::exl3_linear::set_pdl_mask(mask).unwrap();
+        let mut r = Rng(0xA11);
+        let (h, rows) = (MINI_HIDDEN_, 4usize);
+        let wq = synth_exl3(h, 3072, false, 5);
+        let head = synth_exl3(h, EXL3_COLUMNS, false, 6);
+        let x = up(&pk::recipe_bf16("graph_x", rows * h, 1.5));
+        let mut ws = DevBuf::zeroed(exl3_workspace_bytes(&wq, rows).max(exl3_workspace_bytes(&head, rows))).unwrap();
+        let srcs: Vec<DevBuf> =
+            (0..2).map(|i| up(&pk::recipe_bf16(&format!("graph_src{i}"), rows * h, 1.0 + i as f32))).collect();
+        let q = up_f32(
+            &prescale_query(&(0..4 * h).map(|_| normal(&mut r) as f32).collect::<Vec<_>>(), h)
+                .iter()
+                .map(|&v| v as f64)
+                .collect::<Vec<_>>(),
+        );
+        let ctrl = Controller::new(
+            &bits(&rand_bf16(&mut r, RANK * 2 * h, 0.03)),
+            &bits(&rand_bf16(&mut r, h * RANK, 0.12)),
+            &bits(&rand_bf16(&mut r, h * RANK, 0.12)),
+            h,
+        )
+        .unwrap();
+        let gamma = up(&pk::recipe_gamma("graph_gamma", h));
+        let dest = up(&pk::recipe_f32("graph_dest", rows * h, 3.0));
+        let mut bufs = || {
+            (
+                DevBuf::zeroed(rows * 3072 * 2).unwrap(),
+                (0..4).map(|_| DevBuf::zeroed(rows * h * 4).unwrap()).collect::<Vec<_>>(),
+                DevBuf::zeroed(rows * h * 2).unwrap(),
+                DevBuf::zeroed(rows * EXL3_COLUMNS * 4).unwrap(),
+                Scratch::new(rows, h).unwrap(),
+            )
+        };
+        let mut chain = |(proj, msgs, out, logits, sc): &mut (DevBuf, Vec<DevBuf>, DevBuf, DevBuf, Scratch)| -> Result<(), gb_cuda::CudaError> {
+            exl3_project(&wq, &x, proj, rows, Exl3Out::Bf16, &mut ws, &st)?;
+            let sr: Vec<&DevBuf> = srcs.iter().collect();
+            let mut mr: Vec<&mut DevBuf> = msgs.iter_mut().collect();
+            mix_raw(&sr, None, &q, &mut mr, rows, h, h, h, &st)?;
+            ctrl.forward(&dest, &msgs[0], &gamma, out, None, rows, h, sc, &st)?;
+            unembed_exl3(&head, &x, logits, rows, &mut ws, &st)
+        };
+        let mut eager = bufs();
+        chain(&mut eager).unwrap();
+        let mut graphed = bufs();
+        let g = Graph::capture(&st, || chain(&mut graphed)).map_err(|_| "capture").unwrap();
+        g.launch(&st).unwrap();
+        same_bits("projection", &dl_raw::<u16>(&graphed.0, rows * 3072, &st), &dl_raw::<u16>(&eager.0, rows * 3072, &st));
+        for i in 0..4 {
+            same_bits(
+                "message mix",
+                &bits32(&dl_raw::<f32>(&graphed.1[i], rows * h, &st)),
+                &bits32(&dl_raw::<f32>(&eager.1[i], rows * h, &st)),
+            );
+        }
+        same_bits("controller", &dl_raw::<u16>(&graphed.2, rows * h, &st), &dl_raw::<u16>(&eager.2, rows * h, &st));
+        same_bits(
+            "unembed",
+            &bits32(&dl_raw::<f32>(&graphed.3, rows * EXL3_COLUMNS, &st)),
+            &bits32(&dl_raw::<f32>(&eager.3, rows * EXL3_COLUMNS, &st)),
+        );
+        eprintln!("pdl mask {mask}: graph replay == eager for the projection, the message mix, the controller and the unembed");
+    }
+    gb_cuda::exl3_linear::set_pdl_mask(0).unwrap();
+}
+
+/// Timings of the Mini's dense ops on this GPU (a measurement, asserted only to be finite): microseconds a call and, for the EXL3
+/// projections, the weight bytes a microsecond (GB/s). Decode rows (1 and 8), the 128-row decode limit and a 4,096-row prefill chunk.
+#[test]
+fn mini_dense_ops_timings() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    for (i, &(what, k, n, bias)) in MINI_DENSE_SHAPES.iter().enumerate() {
+        let w = synth_exl3(k, n, bias, 0x7100 + i as u64);
+        let out = if what == "unembed" { Exl3Out::F32 } else { Exl3Out::Bf16 };
+        let esz = if out == Exl3Out::F32 { 4 } else { 2 };
+        for rows in [1usize, 8, 128, 4096] {
+            if rows == 4096 && n * 4096 * esz > (1 << 30) {
+                continue; // the unembed is never run on a 4,096-row chunk
+            }
+            let x = up(&pk::recipe_bf16("timing_x", rows * k, 1.0));
+            let mut ws = DevBuf::zeroed(exl3_workspace_bytes(&w, rows)).unwrap();
+            let mut y = DevBuf::zeroed(rows * n * esz).unwrap();
+            let us = time_us(&st, if rows == 4096 { 5 } else { 50 }, || {
+                exl3_project(&w, &x, &mut y, rows, out, &mut ws, &st).unwrap()
+            });
+            assert!(us.is_finite() && us > 0.0);
+            eprintln!(
+                "timing {what} {k}x{n} rows {rows}: {us:.1} us, {:.0} GB/s of weights",
+                w.weight_bytes() as f64 / (us * 1e-6) / 1e9
+            );
+        }
+    }
+    // the epilogue and the controller and the message mix at decode rows
+    let h = MINI_HIDDEN_;
+    for rows in [1usize, 8] {
+        let mut lg = DevBuf::zeroed(rows * EXL3_COLUMNS * 4).unwrap();
+        let us =
+            time_us(&st, 50, || logit_epilogue(&mut lg, EXL3_COLUMNS, EXL3_COLUMNS, rows, 30.0, 0, VOCAB_VALID, &st).unwrap());
+        eprintln!("timing logit epilogue rows {rows}: {us:.1} us");
+        let mut r = Rng(0x71);
+        let ctrl = Controller::new(
+            &bits(&rand_bf16(&mut r, RANK * 2 * h, 0.03)),
+            &bits(&rand_bf16(&mut r, h * RANK, 0.12)),
+            &bits(&rand_bf16(&mut r, h * RANK, 0.12)),
+            h,
+        )
+        .unwrap();
+        let (dest, msg) = (up(&pk::recipe_f32("t_dest", rows * h, 3.0)), up(&pk::recipe_f32("t_msg", rows * h, 1.0)));
+        let gamma = up(&pk::recipe_gamma("t_gamma", h));
+        let mut out = DevBuf::zeroed(rows * h * 2).unwrap();
+        let mut sc = Scratch::new(rows, h).unwrap();
+        let us = time_us(&st, 50, || ctrl.forward(&dest, &msg, &gamma, &mut out, None, rows, h, &mut sc, &st).unwrap());
+        eprintln!(
+            "timing controller (5 launches) rows {rows}: {us:.1} us, {:.0} GB/s of weights",
+            ctrl.weight_bytes() as f64 / (us * 1e-6) / 1e9
+        );
+        let srcs: Vec<DevBuf> = (0..2).map(|i| up(&pk::recipe_bf16(&format!("t_src{i}"), rows * h, 1.0))).collect();
+        let q = up(&pk::recipe_f32("t_q", 4 * h, 0.05));
+        let mut outs: Vec<DevBuf> = (0..4).map(|_| DevBuf::zeroed(rows * h * 4).unwrap()).collect();
+        let us = time_us(&st, 50, || {
+            let sr: Vec<&DevBuf> = srcs.iter().collect();
+            let mut or: Vec<&mut DevBuf> = outs.iter_mut().collect();
+            mix_raw(&sr, None, &q, &mut or, rows, h, h, h, &st).unwrap()
+        });
+        eprintln!("timing message mix (2 sources, 4 queries) rows {rows}: {us:.1} us");
+    }
+}
+
+/// Every EXL3 group of the Mini pack's indexed shards that carries a bias (the 138 vision block linears; the drafter's `mtp.safetensors` is not
+/// in the index the scan reads) stores it as
+/// bf16, and the engine uploads it as fp16. A bf16 value in fp16's normal range [6.1e-5, 65504] is exact there; below it fp16 is subnormal
+/// (a fixed spacing of 2^-24) and a bf16 value can round. The pack has a few such values (a vision bias of ~1e-6), so the bias the kernels add
+/// is not always the checkpoint's: the test counts them, names the groups and bounds the error by half the subnormal spacing (3e-8 absolute,
+/// a thousandth of a bf16 step of any output of size 1e-2 or more).
+#[test]
+fn mini_pack_biases_are_within_half_a_subnormal_step_in_fp16() {
+    let Some(ck) = pk::mini_pack() else {
+        eprintln!("REXL3_INKLING2_LOOP_DIR is not set: not run");
+        return;
+    };
+    let (mut groups, mut values, mut inexact, mut zero) = (0usize, 0usize, 0usize, 0usize);
+    let (mut lo, mut hi, mut worst) = (f64::INFINITY, 0f64, 0f64);
+    for (prefix, g) in &ck.groups {
+        if !g.bias {
+            continue;
+        }
+        let e = ck.part(&format!("{prefix}.bias")).unwrap_or_else(|| panic!("{prefix}.bias"));
+        let b = ck.read_floats(e).unwrap();
+        groups += 1;
+        for (i, &v) in b.iter().enumerate() {
+            values += 1;
+            let up = f16_to_f64(f64_to_f16(v));
+            if up != v {
+                inexact += 1;
+                worst = worst.max((up - v).abs());
+                eprintln!("bias not exact in fp16: {prefix}.bias[{i}] = {v:e} uploads as {up:e}");
+            }
+            if v == 0.0 {
+                zero += 1;
+            } else {
+                lo = lo.min(v.abs());
+                hi = hi.max(v.abs());
+            }
+        }
+    }
+    eprintln!(
+        "biases: {groups} groups, {values} values ({zero} zero), |v| in [{lo:e}, {hi:e}], {inexact} not exact in fp16, worst error {worst:e}"
+    );
+    assert!(groups > 0);
+    assert!(hi <= 65504.0, "a bias overflows fp16");
+    assert!(worst <= 2f64.powi(-25), "an fp16 bias differs by more than half a subnormal step: {worst:e}");
 }
