@@ -28,4 +28,5 @@ pub static FAMILIES: &[&'static dyn ModelFamily] = &[
     &deepseek_v41::DeepseekV41Family,
     &bailing_moe_v3::BailingFamily,
     &inkling2::Inkling2Family,
+    &inkling2_loop::Inkling2LoopFamily,
 ];
