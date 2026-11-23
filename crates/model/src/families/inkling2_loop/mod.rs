@@ -7,7 +7,8 @@
 //!   sliding visit, conv state per visit, step buffers), reproducing the lab's the memory-fit notes;
 //! * [`inventory`], [`bind`]: what a pack holds, and its claim onto typed weights with the EXL3 width of every group read from its own
 //!   trellis (mixed K inside a layer and inside an expert) and reported as a census;
-//! * [`schedule`]: the 48 visits of one token over the 24 layers, each with its layer, loop pass, global ordinal or ring slot.
+//! * [`schedule`]: the 48 visits of one token over the 24 layers, each with its layer, loop pass, global ordinal or ring slot;
+//! * [`vision`]: the image path (preprocessing, the EXL3 vision tower as the image encoder, the splice of its rows into a prefill chunk).
 //!
 //! * [`engine`], [`backend`]: the boot (the TP1 memory plan, the capacity line, the rank, the engine) and the backend over the one
 //!   rank. Text only, no drafts, no prefix cache: each is refused by name when asked for.
@@ -26,6 +27,7 @@ pub mod inventory;
 pub mod memory;
 pub mod model;
 pub mod schedule;
+pub mod vision;
 pub mod weights;
 
 use crate::error::ModelError;
