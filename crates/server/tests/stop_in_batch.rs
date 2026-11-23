@@ -178,6 +178,7 @@ struct Reply {
     reasoning: String,
     finish: String,
     completion_tokens: u64,
+    reasoning_tokens: u64,
     ids: Vec<u64>,
 }
 
@@ -195,6 +196,7 @@ fn ask(s: &common::Server, stop: Option<&str>) -> Reply {
         reasoning: c["message"]["reasoning_content"].as_str().unwrap_or("").to_string(),
         finish: c["finish_reason"].as_str().unwrap().to_string(),
         completion_tokens: v["usage"]["completion_tokens"].as_u64().unwrap(),
+        reasoning_tokens: v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap(),
         ids: ids_of(&c["token_ids"]),
     }
 }
@@ -203,7 +205,7 @@ fn ask(s: &common::Server, stop: Option<&str>) -> Reply {
 fn ask_streamed(s: &common::Server, stop: Option<&str>) -> Reply {
     let (code, text) = http(s.port, "POST", "/v1/chat/completions", Some(&body(true, stop)));
     assert_eq!(code, 200, "{text}");
-    let mut r = Reply { content: String::new(), reasoning: String::new(), finish: String::new(), completion_tokens: 0, ids: vec![] };
+    let mut r = Reply { content: String::new(), reasoning: String::new(), finish: String::new(), completion_tokens: 0, reasoning_tokens: 0, ids: vec![] };
     for chunk in sse(&text) {
         if let Some(c) = chunk["choices"].get(0) {
             r.content.push_str(c["delta"]["content"].as_str().unwrap_or(""));
@@ -215,6 +217,7 @@ fn ask_streamed(s: &common::Server, stop: Option<&str>) -> Reply {
         }
         if let Some(n) = chunk["usage"]["completion_tokens"].as_u64() {
             r.completion_tokens = n;
+            r.reasoning_tokens = chunk["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0);
         }
     }
     r
@@ -242,6 +245,32 @@ fn a_stop_string_completed_by_the_second_token_of_a_round_ends_the_reply_at_that
     let streamed = ask_streamed(&drafted, Some("o"));
     assert_eq!((streamed.content.as_str(), streamed.finish.as_str(), streamed.completion_tokens), ("A", "stop", 3), "{streamed:?}");
     assert_eq!(streamed.ids, script_ids(3));
+}
+
+/// The case the second-token test cannot tell from the old behaviour: the stop completes at the THIRD token of a four-token round. The
+/// reply and its counts are the serial reply's, not the round's: `completion_tokens` and the ids stop at the completing token, and the
+/// reasoning count is of what was generated before the stop, not of the whole batch.
+#[test]
+fn a_stop_string_completed_by_the_third_token_of_a_round_counts_only_what_was_generated_up_to_it() {
+    // the plain script: token 3 is `B` (tokens 1..=4 are `A o B C`)
+    let (serial, drafted) = (server(1), server(4));
+    let want = ask(&serial, Some("B"));
+    assert_eq!((want.content.as_str(), want.finish.as_str(), want.completion_tokens), ("Ao", "stop", 4), "{want:?}");
+    assert_eq!(want.ids, script_ids(4));
+    assert_eq!(ask(&drafted, Some("B")), want, "a 4-token round must report the serial reply");
+    assert_eq!(ask_streamed(&drafted, Some("B")), want);
+    // with a thought in front the tokens are `t h </think> A o B C D ...`: `A` is the THIRD token of the first round (tokens 1..=4 are
+    // `h </think> A o`); the thought is `t h` and the `</think>` that closes it (3 tokens, the serial reply's count), whatever the round
+    // committed after the stop's text
+    let (serial, drafted) = (server_of(1, script_with_reasoning()), server_of(4, script_with_reasoning()));
+    let want = ask(&serial, Some("A"));
+    assert_eq!((want.reasoning.as_str(), want.content.as_str(), want.finish.as_str()), ("th", "", "stop"), "{want:?}");
+    assert_eq!(want.completion_tokens, 4);
+    assert_eq!(want.reasoning_tokens, 3, "{want:?}");
+    let got = ask(&drafted, Some("A"));
+    assert_eq!((got.completion_tokens, got.reasoning_tokens), (4, 3), "{got:?}");
+    assert_eq!(got, want);
+    assert_eq!(ask_streamed(&drafted, Some("A")), want);
 }
 
 #[test]
