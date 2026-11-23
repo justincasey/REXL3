@@ -1701,7 +1701,15 @@ mod mini_drafter {
         let taps = synth_taps(SYN, 41);
         let toks = synth_tokens(SYN + 1, 42);
         let tables = interleaved(1, (SYN + BLOCK).div_ceil(PAGE_TOKENS));
+        let t0 = std::time::Instant::now();
         let mut r = Run::new(host, &w, PlaneFmt::Int8, &tables, 1, SYN + BLOCK, &taps);
+        let upload_s = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "weights on the device {} bytes (the fold's fold_w + fold_b {} of them); state and scratch {} bytes; upload with the fold {upload_s:.2} s",
+            r.d.w.bytes(),
+            VOCAB_COLS * (MARKOV_RANK + 1) * 2,
+            r.d.bytes()
+        );
         r.commit(&[CommitSeg { slot: 0, pos0: 0, rows: SYN, tap_row0: 0 }]);
         let req = [ProposeReq { slot: 0, anchor: toks[SYN] }];
         let t = Run::t(&w);
