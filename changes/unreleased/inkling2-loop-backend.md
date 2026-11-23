@@ -28,3 +28,8 @@
   pool and rings, the slot state, the step buffers, the scratches, the tower, the cache arena, each graph capture), so the memory plan can
   be priced from measured figures. The server raises the Mini's request, prefill, decision and queue timeouts to 14,400 s at a window above
   524,288 tokens, as it does for the Small.
+- The Inkling 2 Mini memory plan now prices what the boot measured: the weights' allocation padding (every routed expert tensor is its own
+  2 MiB-granular allocation: 6.7 GiB), the loop's, the attention's and the MoE's step buffers (the attention partials grow with the
+  window), and a 2 GiB variable part for graph captures and the first requests, instead of a 5 GiB blanket over everything unpriced.
+  The capacity line prints the fixed overhead and the MemAvailable the plan predicts at ready (within 1 GiB of the measured at three
+  profiles), `--prefix-cache auto` leaves at least the floor plus that variable part, and a plan that would leave less is refused by name.

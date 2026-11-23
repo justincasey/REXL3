@@ -146,6 +146,8 @@ pub struct ServePlan {
     /// Whether the block drafter is loaded and runs (`--spec dspark|auto`): its weights, state, taps and plane are priced.
     pub drafter: bool,
     pub free_after_weights: u64,
+    /// What the device holds for the weights beyond their bytes: the experts' 2 MiB allocations ([`memory::weight_allocation_padding`]).
+    pub weight_padding_bytes: u64,
     /// Serving images: the tower's weights and one image's encode buffers (0 without images).
     pub tower_bytes: u64,
     /// Serving images: the features of the images in flight (0 without images).
@@ -273,7 +275,9 @@ pub fn plan_with_free(
     let mem = MemoryOptions { vision, ..mem };
     let profile = memory::memory_profile(cfg, bits, &mem).map_err(|e| ModelError::Config(e.to_string()))?;
     let tower = profile.vision().map_or(0, |v| v.weight_bytes.unwrap_or(0) + v.encoder_scratch_bytes);
-    let free = hostmem::planning_free(cuda_free, host).saturating_sub(weight_bytes + tower);
+    let weight_padding_bytes = memory::weight_allocation_padding(cfg, bits);
+    let planning_free = hostmem::planning_free(cuda_free, host);
+    let free = planning_free.saturating_sub(weight_bytes + weight_padding_bytes + tower);
     let reserve = |slots: usize| -> Result<u64, gb_sched::MemoryError> {
         vision.map_or(Ok(0), |v| profile.vision_reserve_bytes(0, v.concurrent_images(slots)))
     };
@@ -329,6 +333,7 @@ pub fn plan_with_free(
         weight_bytes,
         drafter,
         free_after_weights: free,
+        weight_padding_bytes,
         tower_bytes: tower,
         vision_reserve,
     })
@@ -343,6 +348,44 @@ pub fn plan_rank(cfg: &Inkling2LoopConfig, bits: &PackBits, o: &ServeOptions) ->
     plan_with_free(cfg, bits, o, cuda_free as u64, host.as_ref())
 }
 
+/// What the box is predicted to have as MemAvailable once the engine is ready: the floor, the variable part the plan holds back
+/// ([`memory::ACTIVATION_RESERVE`]: graph captures and the pages the first requests touch), the vision features not yet held, and what
+/// the plan left spare after the cache. Every fixed item (the weights and their allocation padding, the tower, the KV pool, the slot state,
+/// the cache, the step buffers) is already out of it.
+pub fn predicted_ready_bytes(sp: &ServePlan, o: &ServeOptions) -> u64 {
+    let p = &sp.plan;
+    o.floor_bytes + memory::ACTIVATION_RESERVE + p.vision_reserve_bytes + p.spare_bytes.saturating_sub(p.cache.bytes())
+}
+
+/// The fixed overhead beyond the weights' bytes, the KV pool, the slot state and the cache: the weights' allocation padding, the priced
+/// step buffers (the loop's, the attention's, the MoE's, the lanes') and a full window of per-row history.
+pub fn fixed_overhead_bytes(sp: &ServePlan) -> u64 {
+    sp.weight_padding_bytes + sp.profile.scratch_bytes() + sp.profile.window_record_bytes()
+}
+
+/// The plan, refused by name when it would leave the box under its own floor.
+pub fn refuse_below_floor(sp: &ServePlan, o: &ServeOptions) -> Result<(), ModelError> {
+    let p = &sp.plan;
+    // signed: a cache larger than the spare the plan had is a plan over its means
+    let predicted = o.floor_bytes as i128
+        + memory::ACTIVATION_RESERVE as i128
+        + p.vision_reserve_bytes as i128
+        + p.spare_bytes as i128
+        - p.cache.bytes() as i128;
+    let need = (o.floor_bytes + memory::ACTIVATION_RESERVE) as i128;
+    if predicted < need {
+        return Err(ModelError::Config(format!(
+            "inkling2_loop memory plan: the engine would be ready with {:.2} GiB of MemAvailable, under the floor {:.1} GiB plus the {:.1} GiB \
+             the plan holds for graph captures and the first requests; lower --max-model-len, --slots or --prefix-cache, or the floor \
+             (REXL3_MEMORY_FLOOR_GIB)",
+            predicted as f64 / (1u64 << 30) as f64,
+            gib(o.floor_bytes),
+            gib(memory::ACTIVATION_RESERVE)
+        )));
+    }
+    Ok(())
+}
+
 /// The capacity line of a plan.
 pub fn capacity_line(sp: &ServePlan, o: &ServeOptions) -> String {
     let p = &sp.plan;
@@ -350,7 +393,8 @@ pub fn capacity_line(sp: &ServePlan, o: &ServeOptions) -> String {
         "rexl3 event=inkling2_loop_plan slots={} max_context={} kv_pages={} kv_tokens={} kv_gib={:.2} lanes_at_max_context={} \
          weights_gib={:.2} free_after_gib={:.2} floor_gib={:.2} reserve_gib={:.2} state_mib_per_slot={:.1} kv_bytes_per_token={} \
          kv_dtype=int8 drafter={} prefix_cache={} prefix_entries={} prefix_pages={} prefix_gib={:.2} prefix_reach_tokens={} \
-         spare_gib={:.2} tower_gib={:.2} vision_reserve_gib={:.2}",
+         spare_gib={:.2} tower_gib={:.2} vision_reserve_gib={:.2} weights_alloc_padding_gib={:.2} \
+         step_buffers_gib={:.2} fixed_overhead_gib={:.2} predicted_ready_available_gib={:.2}",
         sp.model.slots,
         sp.model.max_context,
         p.kv_blocks,
@@ -372,6 +416,10 @@ pub fn capacity_line(sp: &ServePlan, o: &ServeOptions) -> String {
         gib(p.spare_bytes),
         gib(sp.tower_bytes),
         gib(sp.vision_reserve),
+        gib(sp.weight_padding_bytes),
+        gib(sp.profile.scratch_bytes()),
+        gib(fixed_overhead_bytes(sp)),
+        gib(predicted_ready_bytes(sp, o)),
     )
 }
 
@@ -445,6 +493,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
         super::draft::DraftGeometry::from_config(cfg).map_err(ModelError::Config)?;
     }
     let sp = plan_rank(cfg, &bits, o)?;
+    refuse_below_floor(&sp, o)?;
     super::bootmem::stage("planned");
     if sp.model.slots < sp.requested_slots {
         eprintln!("rexl3 event=slots_shrunk requested={} granted={}", sp.requested_slots, sp.model.slots);
@@ -605,6 +654,10 @@ mod tests {
         o
     }
 
+    fn host_mib(mib: u64) -> MemInfo {
+        MemInfo { total: 121 << 30, free: mib << 20, available: mib << 20, cached: 0 }
+    }
+
     fn host(avail_gib: f64) -> MemInfo {
         let bytes = (avail_gib * (1u64 << 30) as f64) as u64;
         MemInfo { total: 121 << 30, free: bytes, available: bytes, cached: 0 }
@@ -667,8 +720,8 @@ mod tests {
         let o = options(1, LANE);
         let e = plan_with_free(&cfg(), &shipped_bits(), &o, 20 << 30, Some(&host(20.0))).unwrap_err().to_string();
         assert!(e.contains("memory plan"), "{e}");
-        // the pool of a one-lane window is 16.1 GiB, so 50 GiB holds it
-        assert!(plan_with_free(&cfg(), &shipped_bits(), &o, 50 << 30, Some(&host(50.0))).is_ok());
+        // 20.3 GiB of weights as allocated, a 16.1 GiB pool, 3.7 GiB of buffers, the 2 GiB variable part and the 8 GiB floor: 60 GiB holds it
+        assert!(plan_with_free(&cfg(), &shipped_bits(), &o, 60 << 30, Some(&host(60.0))).is_ok());
     }
 
     /// A pool that cannot hold every lane's whole window is allowed to hold fewer tokens than `slots x max_context`, never less
@@ -728,6 +781,77 @@ mod tests {
         assert_eq!(a.request_limit(), Some(262_144));
         assert!(a.check(262_144).is_ok());
         assert_eq!(a.check(262_145), Err(gb_sched::AdmitError::ContextTooLong { tokens: 262_145, max: 262_144 }));
+    }
+
+    /// The plan against three boots on one GB10 (node-1, vision off, cache off, `--spec none`; recipe record `memory-plan`, engine
+    /// `91c05af`..`04d4d60` with this plan's items priced from their `mem_stage` lines): MemAvailable the box offered at `boot_start`, the
+    /// profile, and MemAvailable the controller read once the server was ready. The plan predicts all three within 1 GiB (it was 9 GiB
+    /// high before the weights' allocation padding and the step buffers were priced).
+    #[test]
+    fn the_plan_predicts_memavailable_at_ready_within_a_gib_at_three_profiles() {
+        const MEASURED: [(&str, usize, usize, u64, u64); 3] = [
+            // (profile, slots, window, MemAvailable at boot_start MiB, MemAvailable at ready MiB)
+            ("bootstrap", 4, 262_144, 106_508, 65_072),
+            ("long", 2, 1_048_576, 106_166, 47_309),
+            ("max", 4, 1_048_576, 106_755, 15_997),
+        ];
+        for (name, slots, win, avail, ready) in MEASURED {
+            let mut o = options(slots, win);
+            o.kv_tokens = Some(slots * win);
+            let sp = plan_with_free(&cfg(), &shipped_bits(), &o, avail << 20, Some(&host_mib(avail))).unwrap();
+            let predicted = predicted_ready_bytes(&sp, &o) as f64 / 1048576.0;
+            assert!((predicted - ready as f64).abs() < 1024.0, "{name}: predicted {predicted:.0} MiB, measured {ready} MiB");
+            let line = capacity_line(&sp, &o);
+            assert!(line.contains("fixed_overhead_gib=") && line.contains("predicted_ready_available_gib="), "{line}");
+            refuse_below_floor(&sp, &o).unwrap();
+        }
+    }
+
+    /// The fixed overhead the capacity line prints, from the same boots: the weights' padding 6.70 GiB (the experts' 2 MiB allocations and
+    /// the residual) and the step buffers 2.6 GiB (bootstrap) to 3.7 GiB (a 1,048,576-token window: the attention partials grow with it).
+    #[test]
+    fn the_fixed_overhead_is_priced_and_grows_with_the_window() {
+        let at = |win: usize| {
+            let mut o = options(1, win);
+            o.kv_tokens = Some(win);
+            plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap()
+        };
+        let (b, m) = (at(262_144), at(1_048_576));
+        let g = |x: u64| x as f64 / (1u64 << 30) as f64;
+        assert_eq!(format!("{:.2}", g(b.weight_padding_bytes)), "6.70");
+        assert!((2.4..2.8).contains(&g(b.profile.scratch_bytes())), "{}", g(b.profile.scratch_bytes()));
+        assert!((3.5..3.9).contains(&g(m.profile.scratch_bytes())), "{}", g(m.profile.scratch_bytes()));
+        // the reserve is the priced buffers and a full window of history plus the variable part, never less
+        assert_eq!(
+            b.plan.engine_reserve_bytes,
+            b.profile.scratch_bytes() + b.profile.window_record_bytes() + memory::ACTIVATION_RESERVE
+        );
+        assert_eq!(memory::ACTIVATION_RESERVE, 2 << 30);
+    }
+
+    /// `--prefix-cache auto` never takes the memory the floor and the variable part need: with the cache on, the plan predicts at least
+    /// the floor plus the variable part at ready, at every profile, and a box too small for that is refused by name.
+    #[test]
+    fn the_cache_never_leaves_less_than_the_floor_and_the_margin() {
+        for (slots, win, avail) in [(4usize, 262_144usize, 106_508u64), (2, 1_048_576, 106_166), (4, 1_048_576, 106_755)] {
+            let mut o = options(slots, win);
+            o.kv_tokens = Some(slots * win);
+            o.prefix_cache = PrefixCacheOption::Auto;
+            let sp = plan_with_free(&cfg(), &shipped_bits(), &o, avail << 20, Some(&host_mib(avail))).unwrap();
+            let need = o.floor_bytes + memory::ACTIVATION_RESERVE;
+            assert!(predicted_ready_bytes(&sp, &o) >= need, "{slots}x{win}: {}", gib(predicted_ready_bytes(&sp, &o)));
+            refuse_below_floor(&sp, &o).unwrap();
+        }
+        // a plan that would leave the box under the floor is refused by name
+        let mut o = options(4, 1_048_576);
+        o.kv_tokens = Some(4 * 1_048_576);
+        // a cache one byte past the spare the plan had
+        o.prefix_cache = PrefixCacheOption::Auto;
+        let mut sp = plan_with_free(&cfg(), &shipped_bits(), &o, 106_166 << 20, Some(&host_mib(106_166))).unwrap();
+        assert!(sp.plan.cache.enabled());
+        sp.plan.spare_bytes = sp.plan.cache.bytes() - 1;
+        let e = refuse_below_floor(&sp, &o).unwrap_err().to_string();
+        assert!(e.contains("under the floor 8.0 GiB") && e.contains("MemAvailable"), "{e}");
     }
 
     #[test]
@@ -821,13 +945,16 @@ mod tests {
     fn a_box_with_no_room_for_two_entries_refuses_on_and_gives_auto_none() {
         let mut o = options(1, 262_144);
         let roomy = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
-        let need = roomy.weight_bytes + roomy.plan.planned_bytes(1) + o.floor_bytes;
-        let tight = need + (300 << 20);
+        let need = roomy.weight_bytes + roomy.weight_padding_bytes + roomy.plan.planned_bytes(1) + o.floor_bytes;
+        // the planner reads the box in whole GiB: round the box up and spend the difference on a larger pool, leaving a 300 MiB sliver
+        let tight = need.div_ceil(1 << 30) << 30;
+        let extra_tokens = ((tight - need - (300 << 20)) / roomy.profile.kv_bytes_per_token()) as usize;
+        o.kv_tokens = Some(262_144 + extra_tokens);
         let seen = host(tight as f64 / (1u64 << 30) as f64);
         o.prefix_cache = PrefixCacheOption::Auto;
         let auto = plan_with_free(&cfg(), &shipped_bits(), &o, tight, Some(&seen)).unwrap();
         assert!(!auto.plan.cache.enabled(), "{:?}", auto.plan.cache);
-        assert_eq!(auto.plan.kv_blocks, roomy.plan.kv_blocks);
+        assert!(auto.plan.kv_tokens >= 262_144 + extra_tokens as u64 - 512, "the pool is not shrunk: {}", auto.plan.kv_tokens);
         o.prefix_cache = PrefixCacheOption::On;
         let e = plan_with_free(&cfg(), &shipped_bits(), &o, tight, Some(&seen)).unwrap_err().to_string();
         assert!(e.contains("--prefix-cache on") && e.contains("not enough for a cache") && e.contains("163 MiB"), "{e}");

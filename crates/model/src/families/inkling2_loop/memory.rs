@@ -26,9 +26,12 @@ use gb_sched::{KvLayerClass, KvLayout, KvPlane, MemoryError, MemoryModel, Memory
 
 /// Tokens of a KV page (the paged cache every family shares).
 pub const PAGE_TOKENS: u64 = 256;
-/// What the engine holds back for allocations made after the plan that are not listed here: the memory-fit notes's "activations, graphs,
-/// scratch" line (about 5 GiB, the CYBERFROST reserve). Raised, never lowered, by the listed buffers.
-pub const ACTIVATION_RESERVE: u64 = 5 << 30;
+/// What the engine holds back for what the boot does not fix: the variable part (CUDA graph captures and the pages the first requests
+/// touch; the measured swing from ready to after the first requests is 1.5 GiB at the `max` profile and under 0.1 GiB at the others),
+/// plus the driver's and cuBLAS's own context. Every fixed item is priced ([`step_items`], [`weight_allocation_padding`]), so this is
+/// no longer a blanket over them: 2 GiB is the measured swing plus a margin. It is also the margin `--prefix-cache auto` leaves above
+/// the engine's floor.
+pub const ACTIVATION_RESERVE: u64 = 2 << 30;
 /// Most rows one slot carries in a window: the anchor and the 7 drafts of a block (`mtp.draft_tokens() + 1`).
 pub const SLOT_WINDOW_ROWS: usize = 8;
 /// Candidates a row returns at most (the vocabulary top-k's limit).
@@ -45,14 +48,52 @@ pub const RESIDUAL_EXTRA: u64 = 5;
 const BF16: u64 = 2;
 const F32: u64 = 4;
 
-/// Buffers a step will need that the kernels that own them do not size yet: the plan neither lists nor guesses them, and the blanket
-/// [`ACTIVATION_RESERVE`] holds the room. Each moves into [`step_items`] with its kernel (plan == allocation).
+/// The driver's allocation granularity for a `cudaMalloc` (2 MiB on GB10): each expert trellis is its own allocation
+/// (`MoeExperts::from_groups` uploads one `DevBuf` per tensor), so a 1.27 MiB 4-bit tensor holds 2 MiB of the device. Inferred from the
+/// boot's `mem_stage` lines, which show a layer of 384 expert tensors taking about 295 MiB more than its trellis bytes
+/// (recipe record `memory-plan`); the loader's own accounting (`DevWeights::bytes`) counts the bytes, not the allocations.
+pub const ALLOC_GRANULARITY: u64 = 2 << 20;
+
+/// What the loader's allocations hold beyond the expert padding, measured: `weights_loaded` took 20,745 MiB of the device at the bootstrap
+/// profile (cache off, vision off, node-1, `bench/records/<date>-memory-plan`), the loaded bytes are 13,879 MiB and the 2 MiB rounding
+/// of the experts' trellises 6,366 MiB, which leaves this: the 145 dense groups' trellises, the stacked scale vectors, the small tensors.
+pub const WEIGHTS_ALLOC_RESIDUAL: u64 = 500 << 20;
+
+/// What the device holds for the weights beyond their bytes: every routed expert tensor rounded up to [`ALLOC_GRANULARITY`] (it is its
+/// own allocation) plus [`WEIGHTS_ALLOC_RESIDUAL`].
+pub fn weight_allocation_padding(cfg: &Inkling2LoopConfig, bits: &super::weights::PackBits) -> u64 {
+    let elems = cfg.hidden as u64 * cfg.moe_intermediate as u64;
+    let padding: u64 = bits
+        .routed
+        .iter()
+        .map(|(&k, &n)| {
+            let trellis = elems * k as u64 / 8;
+            n * (trellis.div_ceil(ALLOC_GRANULARITY) * ALLOC_GRANULARITY - trellis)
+        })
+        .sum();
+    padding + WEIGHTS_ALLOC_RESIDUAL
+}
+
+/// Width bands a layer's experts split into at most (4 and 5 bit gate/up and down: layer 12 has three, `kernels-moe` record); the rank
+/// allocates one decode scratch per band.
+pub const MAX_BANDS: u64 = 3;
+
+/// The device's allocation slack of the visit state (the pools' and rings' many allocations rounded to the granularity), measured at the
+/// bootstrap profile: `visit_state_kv_pool_rings` took 17,569 MiB against 17,187 MiB of requested bytes (`VisitState::bytes_for`).
+pub const VISIT_STATE_SLACK: u64 = 382 << 20;
+
+/// Dense EXL3 workspaces (the main one and the two lanes'), the router and descriptor tables and the other small buffers the step
+/// allocates, measured: the `lane_scratch`, `step_buffers`, `attention_and_controller_scratch` and `moe_scratch_...` stages together took
+/// 2,267 MiB at the bootstrap profile against 2,219 MiB of the items listed here.
+pub const SMALL_STEP_BUFFERS: u64 = 48 << 20;
+
+/// Buffers the plan does not price, and why: the drafter's per-proposal scratch (no drafter is served), and the CUDA graphs of the decode
+/// windows, which are captured as windows are first seen and move the device's free memory by a few hundred MiB either way (measured:
+/// +275 MiB and -393 MiB at the first capture, and 1.5 GiB less MemAvailable after the first requests at the `max` profile): both are held
+/// by [`ACTIVATION_RESERVE`], the variable part.
 pub const UNPRICED: &[&str] = &[
-    "the attention kernel's partials and row plans (csrc/inkling2_attn.cu at 24 / 8 / 3 heads)",
-    "the short-convolution row descriptors",
-    "the loop controllers' per-pass message buffers (PORT-SPEC 3.4, UNKNOWN-12)",
-    "the dense EXL3 linears' input-rotation workspace",
-    "the drafter's per-proposal scratch",
+    "the drafter's per-proposal scratch (no drafter is served)",
+    "CUDA graph capture workspaces and the pages the first requests touch (variable: held by the reserve)",
 ];
 
 /// Rounds up to a multiple of 8 elements (a 16-byte row boundary in bf16).
@@ -156,7 +197,7 @@ pub fn step_items(cfg: &Inkling2LoopConfig, opts: &MemoryOptions) -> Result<Vec<
     let moe = d.moe_dims(cfg.route_scale);
     let err = |what: &str, e: gb_cuda::CudaError| MemoryError::Inconsistent(format!("inkling2_loop: {what}: {e}"));
     let moe_decode =
-        gb_cuda::moe::MoeScratch::bytes_for(&moe, w.min(128) as usize).map_err(|e| err("the MoE decode scratch", e))?;
+        gb_cuda::moe::MoeScratch::bytes_for(&moe, w.min(128) as usize).map_err(|e| err("the MoE decode scratch", e))? as u64 * MAX_BANDS;
     let moe_prefill =
         gb_cuda::moe_prefill::PrefillScratch::bytes_for(&moe, p as usize).map_err(|e| err("the MoE prefill scratch", e))?;
     let mut items = vec![
@@ -176,12 +217,28 @@ pub fn step_items(cfg: &Inkling2LoopConfig, opts: &MemoryOptions) -> Result<Vec<
         ("branch_out", rows * h * BF16),
         ("conv_out", rows * h * BF16),
         ("router", rows * d.experts as u64 * F32 + 2 * rows * d.topk as u64 * 4),
-        ("moe_decode", moe_decode as u64),
+        ("moe_decode", moe_decode),
         ("moe_prefill", moe_prefill as u64),
         // the vocabulary tail of a window (and of a prefill's wanted rows, gathered): no vocabulary sharding
         ("h_rows", w * h * BF16),
         ("logits", w * d.vocab as u64 * F32),
         ("topk_out", 2 * w * MAX_CANDIDATES as u64 * 4),
+        // the loop's AttnRes destinations (3) and message buffers (4), fp32, and the fp32 partial of a branch
+        ("loop_dest", 3 * rows * h * F32),
+        ("loop_msg", 4 * rows * h * F32),
+        ("branch_partial", rows * h * F32),
+        // the attention's partials and row plans: the split-K partials grow with the context
+        ("attention_scratch", gb_cuda::inkling2_attn::Scratch::bytes_for_shape(
+            gb_cuda::inkling2_attn::Shape::MINI,
+            rows as usize,
+            gb_cuda::inkling2_attn::Scratch::partials_for(w.min(128) as usize, opts.max_context),
+        ) as u64),
+        // the loop controllers' scratch at the widest step and the two side lanes' at a window
+        ("controller_scratch", (gb_cuda::inkling2::loop_ctl::Scratch::bytes(rows as usize, d.hidden)
+            + 2 * gb_cuda::inkling2::loop_ctl::Scratch::bytes(w as usize, d.hidden)) as u64),
+        ("row_descriptors", rows * (8 + 16)),
+        ("visit_state_slack", VISIT_STATE_SLACK),
+        ("exl3_workspaces_and_small_buffers", SMALL_STEP_BUFFERS),
     ];
     if opts.mtp {
         // every row of the widest step leaves its target features for the drafter's commit
@@ -279,8 +336,12 @@ impl MemoryModel for Inkling2LoopMemory<'_> {
         step_items(self.cfg, &self.opts).map_or(0, |v| sum(&v))
     }
 
+    /// The priced step buffers and a full window of per-row history, plus [`ACTIVATION_RESERVE`], the variable part: the planner holds
+    /// back the larger of this and the modelled buffers, so the reserve is the buffers and the variable part, never less.
     fn activation_reserve(&self) -> u64 {
-        ACTIVATION_RESERVE
+        step_items(self.cfg, &self.opts).map_or(0, |v| sum(&v))
+            + self.opts.window_rows as u64 * sum(&window_record_items(self.cfg))
+            + ACTIVATION_RESERVE
     }
 
     fn drafter_state_bytes_per_slot(&self) -> u64 {
@@ -444,9 +505,9 @@ mod tests {
             planned_buffer_bytes(&c, &o, 4).unwrap(),
             4 * p.state_bytes_per_slot() + p.window_record_bytes() + p.scratch_bytes()
         );
-        // the listed buffers stay inside the memory-fit notes's 5 GiB blanket, so the reserve is the blanket
-        assert!(step + p.window_record_bytes() < ACTIVATION_RESERVE, "{}", step as f64 / GIB);
-        assert_eq!(p.engine_reserve_bytes(), ACTIVATION_RESERVE);
+        // every fixed item is priced, so the reserve is the priced buffers and a full window of history plus the variable part
+        assert_eq!(p.engine_reserve_bytes(), step + p.window_record_bytes() + ACTIVATION_RESERVE);
+        assert!((3.5..4.2).contains(&(step as f64 / GIB)), "{}", step as f64 / GIB);
         // the taps of the widest step: 4 features of 2,304 per row
         let taps = step_items(&c, &o).unwrap().iter().find(|x| x.0 == "draft_taps").unwrap().1;
         assert_eq!(taps, 4096 * 4 * 2304 * 2);
