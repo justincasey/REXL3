@@ -482,8 +482,9 @@ fn a_snapshot_restores_the_drafters_proposals() {
         let (drafts, acc, next) = verify_round(&mut rank, 0, 1, n, anchor, &format!("cut {cut} verify round"));
         assert_eq!(drafts, first);
         let after = n + acc + 1;
-        assert_eq!(rank.draft_len(0), Some(after), "cut {cut}: slot 0's drafter length after the commit");
+        // the commit reaches the drafter when the next call applies it (a proposal here)
         let again = equal_proposals(&mut rank, 0, 1, after, next, &format!("cut {cut} after the commit"));
+        assert_eq!(rank.draft_len(0), Some(after), "cut {cut}: slot 0's drafter length after the commit");
         assert_eq!(rank.draft_len(1), Some(after), "cut {cut}: slot 1's drafter length after the commit");
         println!("LOOP_SPEC_snapshot cut {cut} pages {} drafts {first:?} accepted {acc} next_drafts {again:?}", pages.len());
         rank.release_prefix(snap, &pages);
