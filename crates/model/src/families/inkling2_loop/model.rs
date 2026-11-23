@@ -813,7 +813,6 @@ impl Inkling2LoopRank {
                         mix(&srcs, None, q, &gam, &mut [&mut b.xq], n, h, h, h, st)?;
                     }
                 } else {
-                    let lp = lw.looped.as_ref().expect("a core layer has its controllers");
                     if vis.global {
                         let [d0, d1, d2] = &mut b.dest[..] else { unreachable!("three destinations") };
                         mix_raw(&srcs, None, q, &mut [d0, d1, d2], n, h, h, h, st)?;
