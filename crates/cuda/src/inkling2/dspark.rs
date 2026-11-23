@@ -93,6 +93,7 @@ mod ffi {
             row_pos: *const c_void, k_norm: *const c_void, local: i32, dst: *mut c_void, ring_rows: i32, table: *const c_void,
             max_blocks: i32, plane8: i32, stream: *mut c_void) -> i32;
         pub fn gb_i2d_attn_parts(local: i32, p: i32) -> i32;
+        pub fn gb_i2d_attn_parts_mini(local: i32, p: i32) -> i32;
         pub fn gb_i2d_attention(q_hat: *const c_void, kv_blk: *const c_void, req_slot: *const c_void, req_p: *const c_void,
             reqs: i32, ring: *const c_void, ring_rows: i32, plane: *const c_void, plane8: i32, table: *const c_void,
             max_blocks: i32, local: i32, nkv: i32, gqa: i32, max_parts: i32, part_ml: *mut c_void, part_o: *mut c_void,
@@ -113,6 +114,10 @@ mod ffi {
         pub fn gb_i2d_markov_logits_ld(step: i32, latent: *const c_void, reqs: i32, fold_w: *const c_void,
             fold_b: *const c_void, base: *const c_void, ld_base: i64, n: i32, col_base: i32, valid: i32,
             logits: *mut c_void, stream: *mut c_void) -> i32;
+        pub fn gb_i2d_markov_slim(step: i32, latent: *const c_void, reqs: i32, vr: *const c_void, proxy: *const c_void,
+            fold_b: *const c_void, fold_w: *const c_void, base: *const c_void, ld_base: i64, n: i32, valid: i32,
+            scores: *mut c_void, pmax: *mut c_void, gkey: *mut c_void, gdone: *mut c_void, dst: *mut c_void, dst_ld: i32,
+            stream: *mut c_void) -> i32;
         pub fn gb_i2d_markov_logits_delta(step: i32, delta: *const c_void, reqs: i32, base: *const c_void, ld_base: i64,
             n: i32, col_base: i32, valid: i32, logits: *mut c_void, stream: *mut c_void) -> i32;
         pub fn gb_i2d_bias_bf16(y: *const c_void, bias: *const c_void, rows: i32, n: i32, out: *mut c_void,

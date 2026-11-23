@@ -1687,8 +1687,13 @@ mod mini_drafter {
         let Some((host, w)) = world() else { return };
         let lens = [4095usize, 4096, 4097, 5000];
         let n = 5000;
-        assert!(attn_parts(false, 4097) >= 3, "the global layer at 4,097 merges 3 or more partials: {}", attn_parts(false, 4097));
-        assert!(attn_parts(false, 4096) < attn_parts(false, 4097), "4,097 is where the second group starts");
+        assert!(mini_attn_parts(false, 4097) >= 3, "the global layer at 4,097 merges 3 or more partials: {}", mini_attn_parts(false, 4097));
+        assert!(mini_attn_parts(false, 4096) < mini_attn_parts(false, 4097), "4,097 is where the next tile starts");
+        for local in [false, true] {
+            for p in [0usize, 1, 255, 256, 257, 1024, 1025, 4095, 4097, 8192, 16385, 16640, 32769, 100_000, 1_048_576] {
+                assert_eq!(mini_attn_parts_device(local, p), mini_attn_parts(local, p), "local {local} p {p}");
+            }
+        }
         let taps = synth_taps(n, 81);
         let toks = synth_tokens(n + 1, 82);
         let tables = interleaved(lens.len(), (n + BLOCK).div_ceil(PAGE_TOKENS));
@@ -1765,15 +1770,15 @@ mod mini_drafter {
         }
     }
 
-    /// A million positions: the global layer's context in 256 groups of 4,096 keys plus the block (`max_parts` 257), one slot filled by 256
+    /// A million positions: the global layer's 4,096 tiles in 32 partials of 128 tiles plus the block (`max_parts` 33), one slot filled by 256
     /// commits of 4,096 rows over one reused feature buffer. The proposal is deterministic, sane, and its partial count is the host twin's.
     #[test]
-    fn mini_a_million_positions_use_257_partials() {
+    fn mini_a_million_positions_use_33_partials() {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let Some((host, w)) = world() else { return };
         const CTX: usize = 1_048_576;
-        assert_eq!(attn_parts(false, CTX), 257, "the host twin's partial count at a million positions");
-        assert_eq!(gb_cuda::inkling2::dspark::attn_parts_device(false, CTX), 257, "the kernel's own count");
+        assert_eq!(mini_attn_parts(false, CTX), 33, "the host twin's partial count at a million positions");
+        assert_eq!(mini_attn_parts_device(false, CTX), 33, "the kernel's own count");
         let taps = synth_taps(4096, 101);
         let toks = synth_tokens(64, 102);
         let tables = interleaved(1, (CTX + BLOCK).div_ceil(PAGE_TOKENS));
@@ -2117,6 +2122,118 @@ mod mini_drafter {
                 med[1] - med[0]
             );
             assert!(med[0].is_finite() && med[1].is_finite());
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------ DraftSlim
+
+    fn first_max(l: &[f32]) -> usize {
+        let mut b = 0;
+        for (i, &x) in l.iter().enumerate() {
+            if x > l[b] {
+                b = i;
+            }
+        }
+        b
+    }
+
+    /// DraftSlim against the full head on the real-feature cases of `REXL3_INKLING2_LOOP_DSPARK_ORACLE`: every `SLIM_STRIDE`th anchor (default 1)
+    /// from position 16, the drafts DraftSlim picks, step by step, against the first maximum of the full logits of the same run (the trace
+    /// still computes them), and the 7-token draft against a second run with DraftSlim off. Prints the counts (`SLIM_AGREE`).
+    #[test]
+    fn slim_picks_the_full_heads_winner() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some((host, w)), Some(dir)) = (world(), oracle_dir()) else {
+            eprintln!("REXL3_INKLING2_LOOP_DIR / REXL3_INKLING2_LOOP_DSPARK_ORACLE unset: not run");
+            return;
+        };
+        let stride: usize = std::env::var("SLIM_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix("_meta.json").map(String::from))
+            .collect();
+        names.sort();
+        let (mut anchors, mut steps, mut step_miss, mut seq_diff, mut slim_vs_full_step) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for name in names.iter().filter(|n| n.starts_with("real_")) {
+            let c = load_case(&dir, name);
+            if c.n < 40 {
+                continue;
+            }
+            let max_ctx = c.n + BLOCK;
+            let tables = interleaved(1, max_ctx.div_ceil(PAGE_TOKENS));
+            let mut r = Run::new(host, &w, PlaneFmt::Int8, &tables, 1, max_ctx, &c.feats);
+            assert!(r.d.slim(), "DraftSlim is not on (REXL3_INKLING2_LOOP_DRAFT_SLIM=0?)");
+            let (mut done, mut case_anchors, mut case_miss) = (0, 0usize, 0usize);
+            for p in (16..c.n - 1).step_by(stride) {
+                if p > done {
+                    r.commit(&[CommitSeg { slot: 0, pos0: done, rows: p - done, tap_row0: done }]);
+                    done = p;
+                }
+                let req = [ProposeReq { slot: 0, anchor: c.tokens[p] as u32 }];
+                let slim = r.propose(&w, &req, &TRACE);
+                let tr = &slim.trace.as_ref().unwrap()[0];
+                for s in 0..DRAFTS {
+                    let want = first_max(&tr.logits[s * VOCAB_COLS..(s + 1) * VOCAB_COLS]) as u32;
+                    steps += 1;
+                    if want != slim.tokens[0][s] {
+                        step_miss += 1;
+                        case_miss += 1;
+                    }
+                }
+                r.d.set_slim(false).unwrap();
+                let full = r.propose(&w, &req, &ProposeOpts { force: None, trace: false });
+                r.d.set_slim(true).unwrap();
+                if full.tokens[0] != slim.tokens[0] {
+                    seq_diff += 1;
+                    slim_vs_full_step += (0..DRAFTS).filter(|&s| full.tokens[0][s] != slim.tokens[0][s]).count();
+                }
+                anchors += 1;
+                case_anchors += 1;
+            }
+            eprintln!("SLIM_AGREE {name}: {case_anchors} anchors, {case_miss} steps where the pick is not the full argmax");
+        }
+        eprintln!(
+            "SLIM_AGREE real cases (stride {stride}): {anchors} anchors, {steps} steps; steps whose pick is not the full argmax {step_miss}; drafts that differ \
+             from DraftSlim off {seq_diff} ({slim_vs_full_step} tokens)"
+        );
+        assert!(anchors > 0);
+        assert!(step_miss * 500 <= steps, "DraftSlim missed the full argmax at {step_miss} of {steps} steps");
+    }
+
+    /// Proposal time with DraftSlim off and on at 1, 2 and 4 requests (median of 20 `propose` calls, synthetic features, int8 plane) at
+    /// `SLIM_CTX` positions (default 4,096).
+    #[test]
+    fn slim_proposal_timing() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, w)) = world() else { return };
+        let ctx: usize = std::env::var("SLIM_CTX").ok().and_then(|s| s.parse().ok()).unwrap_or(4096);
+        let taps = synth_taps(ctx, 91);
+        let toks = synth_tokens(ctx + 1, 92);
+        let tables = interleaved(4, (ctx + BLOCK).div_ceil(PAGE_TOKENS));
+        let mut r = Run::new(host, &w, PlaneFmt::Int8, &tables, 4, ctx + BLOCK, &taps);
+        let segs: Vec<CommitSeg> = (0..4).map(|s| CommitSeg { slot: s, pos0: 0, rows: ctx, tap_row0: 0 }).collect();
+        r.commit(&segs);
+        let t = Run::t(&w);
+        let opts = ProposeOpts { force: None, trace: false };
+        for b in [1usize, 2, 4] {
+            let reqs: Vec<ProposeReq> = (0..b).map(|s| ProposeReq { slot: s, anchor: toks[ctx - s] }).collect();
+            let mut med = [0f64; 2];
+            for (k, on) in [false, true].into_iter().enumerate() {
+                r.d.set_slim(on).unwrap();
+                for _ in 0..3 {
+                    r.d.propose(&reqs, &t, &r.table, &opts, &r.st).unwrap();
+                }
+                let mut ms: Vec<f64> = (0..20)
+                    .map(|_| {
+                        let t0 = std::time::Instant::now();
+                        r.d.propose(&reqs, &t, &r.table, &opts, &r.st).unwrap();
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    })
+                    .collect();
+                ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                med[k] = ms[ms.len() / 2];
+            }
+            eprintln!("SLIM_TIMING ctx {ctx} b={b}: DraftSlim off {:.3} ms, on {:.3} ms, saved {:.3} ms", med[0], med[1], med[0] - med[1]);
         }
     }
 

@@ -34,7 +34,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::{
-    attn_parts, ffi, refused, CommitSeg, DraftError, DrafterOptions, PlaneFmt, ProposeOpts, ProposeOut, ProposeReq, SlotBook, Trace, BLOCK,
+    ffi, refused, CommitSeg, DraftError, DrafterOptions, PlaneFmt, ProposeOpts, ProposeOut, ProposeReq, SlotBook, Trace, BLOCK,
     COMMIT_CHUNK, DRAFTS, HEAD_DIM, MARKOV_RANK, PAGE_TOKENS, RING_ROWS, WINDOW,
 };
 use crate::attention::BlockTable;
@@ -255,6 +255,8 @@ pub struct MiniDraftWeights {
     /// `hidden_out` `[256 -> 2304]` and its bf16 bias `[2304]`, kept for variant (c) (no fold; [`MarkovVariant::Unfolded`])
     hidden_out: Exl3Weights,
     hidden_out_bias: DevBuf,
+    /// DraftSlim's proxy of `fold_w` (None when `REXL3_INKLING2_LOOP_DRAFT_SLIM=0`)
+    slim: Option<SlimProxy>,
 }
 
 fn cat(parts: &[&[u16]]) -> Vec<u16> {
@@ -297,7 +299,7 @@ impl MiniDraftWeights {
         let mix: Vec<&[u16]> =
             host.layers.iter().map(|l| l.dflare_norm.as_slice()).chain([host.markov.dflare_norm.as_slice()]).collect();
         let m = &host.markov;
-        let w = MiniDraftWeights {
+        let mut w = MiniDraftWeights {
             layers,
             mask_embed: up(&host.mask_embed)?,
             norm: up(&host.norm)?,
@@ -310,8 +312,12 @@ impl MiniDraftWeights {
             fold_b: DevBuf::alloc(VOCAB_COLS * 2)?,
             hidden_out: exl3_no_bias(&m.hidden_out)?,
             hidden_out_bias: up(&bias_bits(&m.hidden_out))?,
+            slim: None,
         };
         w.fold(&m.hidden_out, unembed, st)?;
+        if slim_from_env()? {
+            w.slim = Some(SlimProxy::build(&w.fold_w, st)?);
+        }
         Ok(w)
     }
 
@@ -384,7 +390,8 @@ impl MiniDraftWeights {
         .map(|b| b.bytes())
         .sum::<usize>()
             + ex(&self.rnn)
-            + ex(&self.hidden_out);
+            + ex(&self.hidden_out)
+            + self.slim.as_ref().map_or(0, |s| s.vr.bytes() + s.proxy.bytes());
         (layers + rest) as u64
     }
 
@@ -539,10 +546,34 @@ pub fn scratch_fixed_bytes() -> u64 {
     (LAYERS * COMMIT_CHUNK * H * 2 + 2 * COMMIT_CHUNK * KV_W * 2 + 3 * COMMIT_CHUNK * 4) as u64
 }
 
+/// Partials the attention of a request at block start `p` uses in draft layer `local` (the Mini's partition: the local layers' context groups of
+/// a tile a partial, the global layer's of `max(2, ceil(tiles / 32))` tiles, plus the block): the host twin of the kernel's split
+/// ([`mini_attn_parts_device`]).
+pub fn mini_attn_parts(local: bool, p: usize) -> usize {
+    let lo = if local { p.saturating_sub(WINDOW) } else { 0 };
+    if p <= lo {
+        return 1;
+    }
+    let tiles = (p - 1) / PAGE_TOKENS - lo / PAGE_TOKENS + 1;
+    let group = if local { 1 } else { (((p - 1) / PAGE_TOKENS + 1).div_ceil(32)).max(2) };
+    tiles.div_ceil(group) + 1
+}
+
+/// The kernel's own count (tests compare it with [`mini_attn_parts`]).
+pub fn mini_attn_parts_device(local: bool, p: usize) -> usize {
+    unsafe { ffi::gb_i2d_attn_parts_mini(local as i32, p as i32).max(0) as usize }
+}
+
+/// The most partials any request of a context up to `max_context` positions has in any layer (the global layer's count is not monotone in `p`:
+/// the group grows with the context), at least 2: the partial buffers' size.
+pub fn mini_max_parts(max_context: usize) -> usize {
+    (1..=max_context.max(1)).step_by(PAGE_TOKENS).map(|p| mini_attn_parts(false, p).max(mini_attn_parts(true, p))).max().unwrap_or(1).max(2)
+}
+
 /// Scratch bytes a proposal slot of `max_reqs` adds (partials sized for `max_context`); the EXL3 workspace is counted separately
 /// ([`MiniDrafter::workspace_bytes`]).
 pub fn scratch_bytes_per_req(max_context: usize) -> u64 {
-    let mp = attn_parts(false, max_context).max(2);
+    let mp = mini_max_parts(max_context);
     let rows = BLOCK;
     let b = rows * H * 2 * 2 // h, x
         + rows * (QKV_Q + 2 * KV_W) * 2 // q, k, v
@@ -561,6 +592,7 @@ pub fn scratch_bytes_per_req(max_context: usize) -> u64 {
         + RNN_OUT * 4 // y_step
         + 2 * MARKOV_RANK * 2 // state, latent
         + 2 * BLOCK * 4 // drafts, picked
+        + VOCAB_COLS * 4 + SLIM_BLOCKS * 8 + 8 + 4 // slim: scores, pmax (two a block), key, done
         + 4 * 4; // req_slot, req_p, seg_last, seg_slot
     b as u64
 }
@@ -624,6 +656,173 @@ impl MarkovC {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------- DraftSlim
+//
+// The Markov head's winner of a step is the argmax over 200,058 rows of `bf16(30 tanh(bf16(base + bf16(latent . fold_w[v] + fold_b[v])) / 30))`: a
+// read of the whole 103 MB folded table every step, seven times a proposal. The slim path scores every row with a rank-16 PCA proxy of `fold_w`
+// (6.4 MB, read from the L2 after the first step), takes the rows near the top, and evaluates only those exactly (the full kernel's arithmetic, so a
+// candidate's logit is the same bits). `docs/DECODE-SPEED.md` ("Draft slim") has the design, the proof of what is exact and the measurements.
+
+/// Columns of the proxy table (`SL_RANK` in `inkling2_dspark.cu`).
+pub const SLIM_RANK: usize = 16;
+/// Vocabulary rows one scan block covers (`SL_ROWS`) and the blocks a request's scan has.
+pub const SLIM_ROWS: usize = 1024;
+pub const SLIM_BLOCKS: usize = VOCAB_COLS.div_ceil(SLIM_ROWS);
+
+/// `REXL3_INKLING2_LOOP_DRAFT_SLIM`: unset, empty or `1` on, `0` off, anything else refused.
+fn slim_from_env() -> Result<bool, DraftError> {
+    match std::env::var("REXL3_INKLING2_LOOP_DRAFT_SLIM").as_deref() {
+        Err(_) | Ok("") | Ok("1") => Ok(true),
+        Ok("0") => Ok(false),
+        Ok(other) => refused(format!("REXL3_INKLING2_LOOP_DRAFT_SLIM={other:?}: expected 0 or 1")),
+    }
+}
+
+/// The proxy of the folded table: `vr` f32 `[16][256]` (the top principal axes of `fold_w`'s rows) and `proxy` bf16 `[VOCAB_COLS][16]`
+/// (`proxy[v][j] = fold_w[v] . vr[j]`; zero past the valid vocabulary, which never competes). Host side, a function of `fold_w` alone: the
+/// Gram matrix of the valid rows in 16 fixed row chunks (so the bits do not depend on the machine's core count), a cyclic Jacobi
+/// eigendecomposition, the eigenvectors of the 16 largest eigenvalues with the sign that makes their largest component positive.
+pub fn slim_proxy(fold_w: &[u16]) -> (Vec<f32>, Vec<u16>) {
+    const CHUNKS: usize = 16;
+    let r = MARKOV_RANK;
+    let rows = VOCAB_VALID;
+    let f = |x: u16| f32::from_bits((x as u32) << 16);
+    let per = rows.div_ceil(CHUNKS);
+    let parts: Vec<Vec<f64>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..CHUNKS)
+            .map(|c| {
+                sc.spawn(move || {
+                    let mut g = vec![0f64; r * r];
+                    let mut x = vec![0f64; r];
+                    for v in (c * per)..((c + 1) * per).min(rows) {
+                        for k in 0..r {
+                            x[k] = f(fold_w[v * r + k]) as f64;
+                        }
+                        for i in 0..r {
+                            let xi = x[i];
+                            let gi = &mut g[i * r..(i + 1) * r];
+                            for j in i..r {
+                                gi[j] += xi * x[j];
+                            }
+                        }
+                    }
+                    g
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut a = vec![0f64; r * r];
+    for p in &parts {
+        for i in 0..r {
+            for j in i..r {
+                a[i * r + j] += p[i * r + j];
+            }
+        }
+    }
+    for i in 0..r {
+        for j in 0..i {
+            a[i * r + j] = a[j * r + i];
+        }
+    }
+    let (vals, vecs) = jacobi_eigen(a, r);
+    let mut order: Vec<usize> = (0..r).collect();
+    order.sort_by(|&x, &y| vals[y].partial_cmp(&vals[x]).unwrap().then(x.cmp(&y)));
+    let mut vr = vec![0f32; SLIM_RANK * r];
+    for (j, &c) in order.iter().take(SLIM_RANK).enumerate() {
+        let big = (0..r).max_by(|&x, &y| vecs[x * r + c].abs().partial_cmp(&vecs[y * r + c].abs()).unwrap().then(y.cmp(&x))).unwrap();
+        let sign = if vecs[big * r + c] < 0.0 { -1.0 } else { 1.0 };
+        for k in 0..r {
+            vr[j * r + k] = (sign * vecs[k * r + c]) as f32;
+        }
+    }
+    let mut proxy = vec![0u16; VOCAB_COLS * SLIM_RANK];
+    std::thread::scope(|sc| {
+        for (c, out) in proxy.chunks_mut(per * SLIM_RANK).enumerate() {
+            let vr = &vr;
+            sc.spawn(move || {
+                for (i, o) in out.chunks_mut(SLIM_RANK).enumerate() {
+                    let v = c * per + i;
+                    if v >= rows {
+                        break;
+                    }
+                    for j in 0..SLIM_RANK {
+                        let mut s = 0f32;
+                        for k in 0..r {
+                            s += f(fold_w[v * r + k]) * vr[j * r + k];
+                        }
+                        o[j] = crate::num::f32_to_bf16(s);
+                    }
+                }
+            });
+        }
+    });
+    (vr, proxy)
+}
+
+/// Cyclic Jacobi eigendecomposition of the symmetric `n x n` matrix `a` (row-major): the eigenvalues and the eigenvectors as columns of a row-major
+/// `n x n` matrix.
+fn jacobi_eigen(mut a: Vec<f64>, n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut v = vec![0f64; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+    for _ in 0..60 {
+        let off: f64 = (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))).map(|(i, j)| a[i * n + j] * a[i * n + j]).sum();
+        let diag: f64 = (0..n).map(|i| a[i * n + i] * a[i * n + i]).sum();
+        if off <= 1e-26 * diag {
+            break;
+        }
+        for p in 0..n - 1 {
+            for q in p + 1..n {
+                let apq = a[p * n + q];
+                if apq == 0.0 {
+                    continue;
+                }
+                let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
+                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let s = t * c;
+                for k in 0..n {
+                    let (akp, akq) = (a[k * n + p], a[k * n + q]);
+                    a[k * n + p] = c * akp - s * akq;
+                    a[k * n + q] = s * akp + c * akq;
+                }
+                for k in 0..n {
+                    let (apk, aqk) = (a[p * n + k], a[q * n + k]);
+                    a[p * n + k] = c * apk - s * aqk;
+                    a[q * n + k] = s * apk + c * aqk;
+                }
+                for k in 0..n {
+                    let (vkp, vkq) = (v[k * n + p], v[k * n + q]);
+                    v[k * n + p] = c * vkp - s * vkq;
+                    v[k * n + q] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    ((0..n).map(|i| a[i * n + i]).collect(), v)
+}
+
+/// DraftSlim's weights: see [`slim_proxy`].
+struct SlimProxy {
+    /// f32 `[16][256]`
+    vr: DevBuf,
+    /// bf16 `[VOCAB_COLS][16]`
+    proxy: DevBuf,
+}
+
+impl SlimProxy {
+    /// Builds the proxy of the device's `fold_w` (bf16 `[VOCAB_COLS][256]`). Synchronises `st`.
+    fn build(fold_w: &DevBuf, st: &Stream) -> Result<Self, DraftError> {
+        st.sync()?;
+        let mut fw = vec![0u16; VOCAB_COLS * MARKOV_RANK];
+        fold_w.download_range(0, &mut fw)?;
+        let (vr, proxy) = slim_proxy(&fw);
+        Ok(SlimProxy { vr: DevBuf::from_slice(&vr)?, proxy: DevBuf::from_slice(&proxy)? })
+    }
+}
+
 struct Scratch {
     max_reqs: usize,
     max_parts: usize,
@@ -671,6 +870,12 @@ struct Scratch {
     row_pos: DevBuf,
     seg_last: DevBuf,
     seg_slot: DevBuf,
+    /// DraftSlim's scan scores f32 `[max_reqs][VOCAB_COLS]` and block maxima f32 `[max_reqs][SLIM_BLOCKS]`, and the pick's cross-block key
+    /// (u64) and arrival counter (u32) a request, zero between steps
+    slim_scores: DevBuf,
+    slim_pmax: DevBuf,
+    slim_key: DevBuf,
+    slim_done: DevBuf,
     /// variant (c)'s scratch (allocated only when the variant is [`MarkovVariant::Unfolded`])
     mc: Option<MarkovC>,
 }
@@ -679,7 +884,7 @@ impl Scratch {
     fn new(w: &MiniDraftWeights, o: &DrafterOptions, variant: MarkovVariant) -> Result<Self, CudaError> {
         let r = o.max_reqs;
         let rows = r * BLOCK;
-        let max_parts = attn_parts(false, o.max_context).max(2);
+        let max_parts = mini_max_parts(o.max_context);
         let total = std::cell::Cell::new(0u64);
         let al = |bytes: usize| {
             total.set(total.get() + bytes as u64);
@@ -734,6 +939,10 @@ impl Scratch {
             row_pos: al(COMMIT_CHUNK * 4)?,
             seg_last: al(r * 4)?,
             seg_slot: al(r * 4)?,
+            slim_scores: al(r * VOCAB_COLS * 4)?,
+            slim_pmax: al(r * SLIM_BLOCKS * 2 * 4)?,
+            slim_key: zeroed(r * 8)?,
+            slim_done: zeroed(r * 4)?,
             mc: if variant == MarkovVariant::Unfolded { Some(MarkovC::new(r)?) } else { None },
         };
         s.bytes = total.get() + ctx_block.bytes() as u64 + if s.mc.is_some() { markov_c_bytes(r) } else { 0 };
@@ -749,6 +958,8 @@ pub struct MiniDrafter {
     s: Scratch,
     stage: HostStage,
     variant: MarkovVariant,
+    /// whether the proposal picks the Markov steps' winners through DraftSlim's proxy (needs the weights' proxy)
+    slim: bool,
 }
 
 impl MiniDrafter {
@@ -757,6 +968,7 @@ impl MiniDrafter {
             return refused(format!("drafter options {opts:?}"));
         }
         let variant = markov_variant_from_env()?;
+        let slim = w.slim.is_some();
         Ok(MiniDrafter {
             kv: MiniKv::new(opts.slots, opts.pages, opts.plane)?,
             s: Scratch::new(&w, &opts, variant)?,
@@ -764,6 +976,7 @@ impl MiniDrafter {
             opts,
             stage: HostStage::new(),
             variant,
+            slim,
         })
     }
 
@@ -799,6 +1012,21 @@ impl MiniDrafter {
 
     pub fn markov_variant(&self) -> MarkovVariant {
         self.variant
+    }
+
+    /// Whether the Markov steps' winners come through DraftSlim's proxy (default: yes unless `REXL3_INKLING2_LOOP_DRAFT_SLIM=0`; the folded variant only).
+    pub fn slim(&self) -> bool {
+        self.slim && self.variant == MarkovVariant::Folded
+    }
+
+    /// Switches DraftSlim (lab and tests): off picks every step's winner over the full folded table. Not while a launch is in flight or
+    /// captured. Refused when the weights hold no proxy.
+    pub fn set_slim(&mut self, on: bool) -> Result<(), DraftError> {
+        if on && self.w.slim.is_none() {
+            return refused("DraftSlim needs the proxy table (REXL3_INKLING2_LOOP_DRAFT_SLIM=0 at upload built none)");
+        }
+        self.slim = on;
+        Ok(())
     }
 
     /// Switches the Markov head variant (lab and tests): allocates variant (c)'s scratch and regrows the EXL3 workspace, or frees them and
@@ -1021,7 +1249,7 @@ impl MiniDrafter {
         if let Some(why) = b.refuse_propose() {
             return Some(why);
         }
-        if attn_parts(false, b.len) > self.s.max_parts {
+        if b.len.div_ceil(PAGE_TOKENS * 16) > self.opts.max_context.div_ceil(PAGE_TOKENS * 16).max(1) {
             return Some(format!("context {} past the drafter's {}", b.len, self.opts.max_context));
         }
         None
@@ -1276,6 +1504,7 @@ impl MiniDrafter {
                 kv.frnn.download_range(slots[i] * H * 2, &mut tr.frnn)?;
             }
         }
+        let slim = if self.slim && s.mc.is_none() { w.slim.as_ref() } else { None };
         for step in 1..BLOCK {
             unsafe {
                 check(ffi::gb_i2d_markov_in(
@@ -1301,7 +1530,31 @@ impl MiniDrafter {
                     s.latent.ptr(),
                     st.raw(),
                 ))?;
-                if s.mc.is_none() {
+                if let Some(sl) = slim {
+                    let dst = if forced { &s.picked } else { &s.drafts };
+                    check(ffi::gb_i2d_markov_slim(
+                        step as i32,
+                        s.latent.ptr(),
+                        b as i32,
+                        sl.vr.ptr(),
+                        sl.proxy.ptr(),
+                        w.fold_b.ptr(),
+                        w.fold_w.ptr(),
+                        s.base.ptr(),
+                        VOCAB_COLS as i64,
+                        VOCAB_COLS as i32,
+                        VOCAB_VALID as i32,
+                        s.slim_scores.ptr(),
+                        s.slim_pmax.ptr(),
+                        s.slim_key.ptr(),
+                        s.slim_done.ptr(),
+                        dst.ptr(),
+                        BLOCK as i32,
+                        st.raw(),
+                    ))?;
+                }
+                // the full logits: the winner's source without DraftSlim, the trace's record with it
+                if s.mc.is_none() && (slim.is_none() || trace.is_some()) {
                     check(ffi::gb_i2d_markov_logits_ld(
                         step as i32,
                         s.latent.ptr(),
@@ -1340,9 +1593,11 @@ impl MiniDrafter {
                     ))?;
                 }
             }
-            vocab::topk_split(&s.logits, VOCAB_COLS, VOCAB_COLS, 1, b, &mut s.part, &mut s.vals, &mut s.ids, st)?;
-            let dst = if forced { &mut s.picked } else { &mut s.drafts };
-            dst.copy_2d_from(step * 4, BLOCK * 4, &s.ids, 0, 4, 4, b, st)?;
+            if slim.is_none() {
+                vocab::topk_split(&s.logits, VOCAB_COLS, VOCAB_COLS, 1, b, &mut s.part, &mut s.vals, &mut s.ids, st)?;
+                let dst = if forced { &mut s.picked } else { &mut s.drafts };
+                dst.copy_2d_from(step * 4, BLOCK * 4, &s.ids, 0, 4, 4, b, st)?;
+            }
             if let Some(v) = trace.as_deref_mut() {
                 st.sync()?;
                 for (i, tr) in v.iter_mut().enumerate() {

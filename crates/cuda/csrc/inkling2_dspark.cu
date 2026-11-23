@@ -336,7 +336,21 @@ struct AttnArgs {
     bf16* out;          // [B*8][nq*128]
 };
 
-__device__ __forceinline__ void ctx_span(bool local, int p, int& lo, int& t0, int& groups) {
+// Tiles of 256 keys a partial (CTA) covers in the Mini's draft layers (the Small keeps GROUP = 16): at 16 tiles a partial the global layer's 4,096
+// keys are 2 CTAs a KV head, each walking its tiles one after the other (600 us at 4,096 positions), and a local layer's window (up to 5 tiles) one
+// CTA a head (130 us). A local layer takes a tile a partial (up to 6 partials with the block); the global layer 2 tiles a partial (9 CTAs a KV head
+// at 4,096 positions) and, for a longer context, never more than 32 partials a head (so the merge and the partial buffers stay small):
+// max(2, ceil(tiles / 32)).
+constexpr int GROUP_MINI_LOCAL = 1;
+constexpr int GROUP_MINI_GLOBAL = 2;
+__host__ __device__ __forceinline__ int mini_group(bool local, int p) {
+    if (local) return GROUP_MINI_LOCAL;
+    const int tiles = p > 1 ? (p - 1) / TILE + 1 : 1;
+    const int g = (tiles + 31) / 32;
+    return g > GROUP_MINI_GLOBAL ? g : GROUP_MINI_GLOBAL;
+}
+
+__device__ __forceinline__ void ctx_span(bool local, int p, int& lo, int& t0, int& groups, int grp = GROUP) {
     lo = local ? max(0, p - WINDOW) : 0;
     if (p <= lo) {
         t0 = 0;
@@ -345,7 +359,7 @@ __device__ __forceinline__ void ctx_span(bool local, int p, int& lo, int& t0, in
     }
     t0 = lo / TILE;
     const int tiles = (p - 1) / TILE - t0 + 1;
-    groups = (tiles + GROUP - 1) / GROUP;
+    groups = (tiles + grp - 1) / grp;
 }
 
 // grid (max_parts, nkv, B), 256 threads. Partial `part` < groups: ctx tiles t0 + 16 part ..; part == groups: the block's 8 keys.
@@ -532,7 +546,8 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_part_mini_kernel(AttnArgs a)
     const int p = a.req_p[b], slot = a.req_slot[b];
     const bool local = a.local != 0;
     int lo, t0, groups;
-    ctx_span(local, p, lo, t0, groups);
+    const int grp = mini_group(local, p);
+    ctx_span(local, p, lo, t0, groups, grp);
     if (part > groups) return;
     const int nq = 3 * a.nkv, kvrow = 2 * a.nkv * D;
     for (int idx = tid; idx < MV_QV * D; idx += ATT_THREADS) {
@@ -554,7 +569,7 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_part_mini_kernel(AttnArgs a)
     const bool q8 = !blk && !local && a.plane8 != 0;
     const bf16* base = blk ? a.kv_blk : (local ? a.ring : static_cast<const bf16*>(a.plane));
     const uint8_t* base8 = static_cast<const uint8_t*>(a.plane);
-    const int tiles = blk ? 1 : min(GROUP, (p - 1) / TILE - t0 - part * GROUP + 1);
+    const int tiles = blk ? 1 : min(grp, (p - 1) / TILE - t0 - part * grp + 1);
     const int kofs = g * D, vofs = (a.nkv + g) * D;
     const int piece = q8 ? 8 : 16, rowb = q8 ? D : MV_ROWB, per_row = rowb / piece;   // 16 pieces a staged row either way
     // requests the V rows of keys [j0, j0 + n) of the tile into stage `buf` (a cp.async group)
@@ -577,7 +592,7 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_part_mini_kernel(AttnArgs a)
             kstart = 0;
             nk = BLK;
         } else {
-            const int t = t0 + part * GROUP + ti;
+            const int t = t0 + part * grp + ti;
             kstart = max(lo, t * TILE);
             nk = min(p, (t + 1) * TILE) - kstart;
         }
@@ -718,7 +733,7 @@ __global__ void __launch_bounds__(D) attn_merge_kernel(AttnArgs a) {
     const int b = row / BLK, r = row % BLK;
     const int nq = GQA * a.nkv;
     int lo, t0, groups;
-    ctx_span(a.local != 0, a.req_p[b], lo, t0, groups);
+    ctx_span(a.local != 0, a.req_p[b], lo, t0, groups, GQA == 3 ? mini_group(a.local != 0, a.req_p[b]) : GROUP);
     const int parts = groups + 1;
     auto at = [&](int part) { return (((size_t)b * a.max_parts + part) * nq + head) * BLK + r; };
     float M = __int_as_float(0xff800000);
@@ -982,6 +997,215 @@ __global__ void __launch_bounds__(256) fold_pack_kernel(const float* __restrict_
         if (v0 + i < n) fold_w[(size_t)(v0 + i) * RANK + tid] = tobf(tile[tid][i]);
     if (tid < 32 && v0 + tid < n) fold_b[v0 + tid] = tobf(fb[v0 + tid]);
 }
+
+// ---- DraftSlim: the Markov head's argmax without the whole folded table ----------------------------------------------------------------------
+// logit[v] = bf16(30 tanh(bf16(base[v] + bf16(dot(latent, fold_w[v]) + fold_b[v])) / 30)) over 200,058 rows, each step a full read of fold_w (103 MB).
+// The winner is found in two launches instead: a scan scores every row with a rank-16 PCA proxy of fold_w (proxy [n][16] bf16, vr [16][256] f32 the
+// principal axes: dot ~ proxy[v] . (vr latent)), score = base + fold_b + proxy dot (fp32), and writes the scores and each 1,024-row block's two
+// best; a pick (SL_PICK_BLOCKS blocks) takes the SL_K-th largest of those as a threshold (they are distinct rows, so at least SL_K rows score that
+// or more and every row of proxy rank below SL_K passes), evaluates the rows at or above it EXACTLY as markov_logits_kernel does (the same fmaf
+// chain, shfl_xor tree and epilogue: a candidate's logit is the bits of the full kernel's) and keeps the best (value, then the lower index)
+// through a 64-bit atomic max; the last block writes the winner to dst[req * dst_ld + step]. The result differs from the full argmax only when
+// the true winner's proxy rank is beyond the threshold (docs/DECODE-SPEED.md, "Draft slim": none in 8,379 real steps); a draft is verified by
+// the target either way.
+constexpr int SL_RANK = 16;
+constexpr int SL_ROWS = 1024;                  // vocabulary rows a scan block
+constexpr int SL_THREADS = 256;
+constexpr int SL_PER = SL_ROWS / SL_THREADS;
+constexpr int SL_MAXB = 256;                   // scan blocks a request (n <= 262,144 rows)
+constexpr int SL_K = 128;
+constexpr int SL_PICK_BLOCKS = 48;             // pick blocks a request (the GB10 has 48 SMs)
+constexpr int SL_PICK_MAXROWS = 4352;          // rows a pick block holds candidates for: n <= 48 * 4,352
+
+__device__ __forceinline__ float warp_min_f(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = fminf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+// grid (ceil(n / SL_ROWS), reqs), 256 threads. Writes the block's two best scores (pmax [req][block][2]) next to every row's score.
+__global__ void __launch_bounds__(SL_THREADS) slim_scan_kernel(int step, const bf16* __restrict__ latent, const float* __restrict__ vr,
+                                                              const bf16* __restrict__ proxy, const bf16* __restrict__ fold_b,
+                                                              const bf16* __restrict__ base, long long ld_base, int n, int valid,
+                                                              float* __restrict__ scores, float* __restrict__ pmax) {
+    gbp_pdl::pdl_wait();  // PDL: the latent is the predecessor's output
+    gbp_pdl::pdl_trigger();
+    __shared__ float lp[SL_RANK];
+    __shared__ float w1[SL_THREADS / 32], w2[SL_THREADS / 32];
+    const int b = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int j = warp; j < SL_RANK; j += SL_THREADS / 32) {
+        float a = 0.f;
+        for (int k = lane; k < RANK; k += 32) a = __fmaf_rn(vr[j * RANK + k], bf(latent[(size_t)b * RANK + k]), a);
+        a = warp_sum_f(a);
+        if (lane == 0) lp[j] = a;
+    }
+    __syncthreads();
+    float l[SL_RANK];
+#pragma unroll
+    for (int j = 0; j < SL_RANK; ++j) l[j] = lp[j];
+    const float ninf = __int_as_float(0xff800000);
+    const bf16* brow = base + ((size_t)b * BLK + step) * ld_base;
+    float t1 = ninf, t2 = ninf;
+#pragma unroll
+    for (int i = 0; i < SL_PER; ++i) {
+        const int v = blockIdx.x * SL_ROWS + i * SL_THREADS + tid;
+        if (v < n) {
+            float s = ninf;
+            if (v < valid) {
+                const uint4 p0 = __ldg(reinterpret_cast<const uint4*>(proxy + (size_t)v * SL_RANK));
+                const uint4 p1 = __ldg(reinterpret_cast<const uint4*>(proxy + (size_t)v * SL_RANK) + 1);
+                const bf16* pa = reinterpret_cast<const bf16*>(&p0);
+                const bf16* pb = reinterpret_cast<const bf16*>(&p1);
+                float acc = __fadd_rn(bf(brow[v]), bf(fold_b[v]));
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc = __fmaf_rn(bf(pa[k]), l[k], acc);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc = __fmaf_rn(bf(pb[k]), l[8 + k], acc);
+                s = acc;
+            }
+            scores[(size_t)b * n + v] = s;
+            if (s > t1) {
+                t2 = t1;
+                t1 = s;
+            } else if (s > t2) {
+                t2 = s;
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {  // merge the lanes' (best, second best) pairs: the lists are disjoint, so the pair of the union is
+        const float o1 = __shfl_xor_sync(0xffffffffu, t1, o), o2 = __shfl_xor_sync(0xffffffffu, t2, o);
+        t2 = fmaxf(fminf(t1, o1), fmaxf(t2, o2));
+        t1 = fmaxf(t1, o1);
+    }
+    if (lane == 0) {
+        w1[warp] = t1;
+        w2[warp] = t2;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float a1 = w1[0], a2 = w2[0];
+        for (int w = 1; w < SL_THREADS / 32; ++w) {
+            const float o1 = w1[w], o2 = w2[w];
+            a2 = fmaxf(fminf(a1, o1), fmaxf(a2, o2));
+            a1 = fmaxf(a1, o1);
+        }
+        pmax[((size_t)b * gridDim.x + blockIdx.x) * 2] = a1;
+        pmax[((size_t)b * gridDim.x + blockIdx.x) * 2 + 1] = a2;
+    }
+}
+
+// grid (SL_PICK_BLOCKS, reqs), 256 threads: the block's slice of ceil(n / gridDim.x) rows. nb1 = the scan's block count. gkey u64 [reqs] and gdone
+// u32 [reqs] are zero between steps (the last block resets them).
+__global__ void __launch_bounds__(SL_THREADS) slim_pick_kernel(int step, const bf16* __restrict__ latent, const float* __restrict__ scores,
+                                                              const float* __restrict__ pmax, int nb1, const bf16* __restrict__ fold_w,
+                                                              const bf16* __restrict__ fold_b, const bf16* __restrict__ base,
+                                                              long long ld_base, int n, int valid, unsigned long long* gkey,
+                                                              unsigned* gdone, int* __restrict__ dst, int dst_ld) {
+    gbp_pdl::pdl_wait();  // PDL: the scan's scores and block maxima
+    gbp_pdl::pdl_trigger();
+    constexpr int NW = SL_THREADS / 32;
+    __shared__ int cand[SL_PICK_MAXROWS];
+    __shared__ int ncand;
+    __shared__ unsigned long long wkey[NW];
+    const int b = blockIdx.y, nblk = gridDim.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const float ninf = __int_as_float(0xff800000);
+    const int nv = 2 * nb1;
+    if (tid == 0) ncand = 0;
+    // the SL_K-th largest of the blocks' two best scores (they are distinct rows: at least SL_K rows score that or more), by bisection on the
+    // order-preserving integer image of the floats, two values a thread; absent values are 0 (below every image)
+    auto image = [](float x) {
+        const unsigned u = __float_as_uint(x);
+        return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    };
+    const unsigned ka = tid < nv ? image(pmax[(size_t)b * nv + tid]) : 0u;
+    const unsigned kb = tid + SL_THREADS < nv ? image(pmax[(size_t)b * nv + tid + SL_THREADS]) : 0u;
+    unsigned cur = 0u;
+#pragma unroll 1
+    for (int bit = 31; bit >= 0; --bit) {
+        const unsigned c = cur | (1u << bit);
+        if (__syncthreads_count(ka >= c) + __syncthreads_count(kb >= c) >= SL_K) cur = c;
+    }
+    const float thr = __uint_as_float((cur & 0x80000000u) ? (cur & 0x7fffffffu) : ~cur);
+    // the rows of this block: chunks of 32 rows dealt round-robin to the blocks (an id-clustered set of candidates spreads over the blocks), a
+    // warp a chunk, four chunks in flight
+    const int chunks = (n + 31) / 32;
+    for (int k0 = warp; blockIdx.x + k0 * nblk < chunks; k0 += 4 * NW) {
+        float s[4];
+        int v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int ch = blockIdx.x + (k0 + j * NW) * nblk;
+            v[j] = ch * 32 + lane;
+            s[j] = ch < chunks && v[j] < valid ? scores[(size_t)b * n + v[j]] : ninf;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (s[j] >= thr && v[j] < valid) cand[atomicAdd(&ncand, 1)] = v[j];
+    }
+    __syncthreads();
+    float lat[8];
+    {
+        const uint4 u = __ldg(reinterpret_cast<const uint4*>(latent + (size_t)b * RANK + lane * 8));
+        const bf16* p = reinterpret_cast<const bf16*>(&u);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) lat[k] = bf(p[k]);
+    }
+    const bf16* brow = base + ((size_t)b * BLK + step) * ld_base;
+    float bl = ninf;
+    int bv = 0x7fffffff;
+    const int nc = ncand;
+    auto dot = [&](const uint4& u) {
+        const bf16* wb = reinterpret_cast<const bf16*>(&u);
+        float part = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) part = __fmaf_rn(lat[k], bf(wb[k]), part);
+        return warp_sum_f(part);
+    };
+    auto take = [&](int v, float part) {
+        const float bias = rbf(__fadd_rn(part, bf(fold_b[v])));
+        const float x = rbf(__fadd_rn(bf(brow[v]), bias));
+        float lg = rbf((float)(30.0 * tanh((double)x / 30.0)));
+        if (!(lg == lg)) lg = ninf;
+        if (lg > bl || (lg == bl && v < bv)) {
+            bl = lg;
+            bv = v;
+        }
+    };
+    for (int c = warp; c < nc; c += 2 * NW) {  // two rows in flight a warp
+        const int c2 = c + NW;
+        const int va = cand[c], vb = c2 < nc ? cand[c2] : va;
+        const uint4 ua = __ldg(reinterpret_cast<const uint4*>(fold_w + (size_t)va * RANK + lane * 8));
+        const uint4 ub = __ldg(reinterpret_cast<const uint4*>(fold_w + (size_t)vb * RANK + lane * 8));
+        const float pa = dot(ua), pb = dot(ub);
+        if (lane == 0) {
+            take(va, pa);
+            if (c2 < nc) take(vb, pb);
+        }
+    }
+    unsigned long long key = 0;
+    if (lane == 0 && bv != 0x7fffffff) {
+        const float lg = bl == 0.f ? 0.f : bl;  // -0 and +0 are one value
+        unsigned u = __float_as_uint(lg);
+        u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+        key = ((unsigned long long)u << 32) | (0xffffffffu - (unsigned)bv);  // the higher value, then the lower index, is the larger key
+    }
+    if (lane == 0) wkey[warp] = key;
+    __syncthreads();
+    if (tid == 0) {
+        unsigned long long k = 0;
+        for (int w = 0; w < NW; ++w) k = k > wkey[w] ? k : wkey[w];
+        if (k) atomicMax(&gkey[b], k);
+        __threadfence();
+        if (atomicAdd(&gdone[b], 1u) == (unsigned)(nblk - 1)) {
+            __threadfence();
+            const unsigned long long g = atomicMax(&gkey[b], 0ull);
+            dst[(size_t)b * dst_ld + step] = (int)(0xffffffffu - (unsigned)g);
+            gkey[b] = 0ull;
+            gdone[b] = 0u;
+        }
+    }
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------- C ABI
@@ -1080,6 +1304,16 @@ GB_EXPORT int gb_i2d_attn_parts(int local, int p) {
     if (p <= lo) return 1;
     const int tiles = (p - 1) / TILE - lo / TILE + 1;
     return (tiles + GROUP - 1) / GROUP + 1;
+}
+
+// The same for the Mini (3 query heads a KV head): the global layer's partials hold GROUP_MINI_GLOBAL tiles.
+GB_EXPORT int gb_i2d_attn_parts_mini(int local, int p) {
+    if (p < 0) return -1;
+    const int lo = local ? (p - WINDOW > 0 ? p - WINDOW : 0) : 0;
+    if (p <= lo) return 1;
+    const int tiles = (p - 1) / TILE - lo / TILE + 1;
+    const int grp = mini_group(local != 0, p);
+    return (tiles + grp - 1) / grp + 1;
 }
 
 template <int GQA>
@@ -1190,6 +1424,29 @@ GB_EXPORT int gb_i2d_markov_logits_ld(int step, const void* latent, int reqs, co
 GB_EXPORT int gb_i2d_markov_logits(int step, const void* latent, int reqs, const void* fold_w, const void* fold_b, const void* base, int n,
                                    int col_base, int valid, float* logits, void* stream) {
     return gb_i2d_markov_logits_ld(step, latent, reqs, fold_w, fold_b, base, n, n, col_base, valid, logits, stream);
+}
+
+// DraftSlim's Markov step (above): scores [reqs][n] f32 and pmax [reqs][2 ceil(n / 1024)] f32 are scratch, gkey u64 [reqs] and gdone u32 [reqs] are
+// zero on entry and on exit, dst [req][dst_ld] i32 receives the step's pick at column `step`.
+GB_EXPORT int gb_i2d_markov_slim(int step, const void* latent, int reqs, const void* vr, const void* proxy, const void* fold_b,
+                                 const void* fold_w, const void* base, long long ld_base, int n, int valid, float* scores, float* pmax,
+                                 void* gkey, void* gdone, int* dst, int dst_ld, void* stream) {
+    const int nblk = (n + SL_ROWS - 1) / SL_ROWS;
+    if (step < 1 || step >= BLK || reqs < 0 || reqs > 65535 || n < 1 || ld_base < n || valid < 1 || valid > n || nblk > SL_MAXB || dst_ld <= step ||
+        ((n + 31) / 32 + SL_PICK_BLOCKS - 1) / SL_PICK_BLOCKS * 32 > SL_PICK_MAXROWS ||
+        !latent || !vr || !proxy || !fold_b || !fold_w || !base || !scores || !pmax || !gkey || !gdone || !dst)
+        I2D_BAD();
+    if (reqs == 0) return 0;
+    cudaStream_t st = gb_stream(stream);
+    const int rc = gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), slim_scan_kernel, dim3((unsigned)nblk, (unsigned)reqs), dim3(SL_THREADS), 0, st,
+                                       step, static_cast<const bf16*>(latent), static_cast<const float*>(vr), static_cast<const bf16*>(proxy),
+                                       static_cast<const bf16*>(fold_b), static_cast<const bf16*>(base), ld_base, n, valid, scores, pmax);
+    if (rc != 0) return rc;
+    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), slim_pick_kernel, dim3((unsigned)SL_PICK_BLOCKS, (unsigned)reqs), dim3(SL_THREADS), 0, st, step,
+                        static_cast<const bf16*>(latent), static_cast<const float*>(scores), static_cast<const float*>(pmax), nblk,
+                        static_cast<const bf16*>(fold_w), static_cast<const bf16*>(fold_b), static_cast<const bf16*>(base), ld_base, n, valid,
+                        static_cast<unsigned long long*>(gkey), static_cast<unsigned*>(gdone), dst, dst_ld);
+    return GB_CHECK_LAUNCH();
 }
 
 // Variant (c) of the Markov head (no fold): the logits of step `step` from the base rows and the unembed's output for the head's hidden state.
