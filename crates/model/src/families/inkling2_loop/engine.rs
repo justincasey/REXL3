@@ -107,46 +107,59 @@ fn spec_policy_from(var: &dyn Fn(&str) -> Option<String>) -> Result<Option<Budge
     }
 }
 
-/// The decode round priced for the draft budget: the milliseconds of a verify window by streams and rows a stream (rank time of
-/// `window_candidates` and the commits, graphs on, a 4,096-token context), the proposal's by requests, what each context token costs a
-/// stream, and what the drafter's commit adds to every round. Measured on node-2 at the 2,200 MHz lock by
-/// `crates/model/tests/inkling2_loop_spec_timing.rs` (`bench/records/*-spec-speed`); the proposal costs the same whatever depth is asked
-/// of it (the block runs whole), so its head table is flat. Without the block drafter (the copy drafter alone) the draft is free.
+/// The decode round priced for the draft budget: the milliseconds of a verify window by streams and TOTAL rows (rank time of
+/// `window_candidates` and its tail, graphs on, served on real text of the four `bench decode` kinds), the proposal's by streams, what
+/// each context token costs a stream, and what the drafter's commit adds to every round. Measured on node-1 at the 2,200 MHz lock by
+/// a lab bench tool on a server booted with `REXL3_ROUND_TRACE=1 REXL3_INKLING2_LOOP_CHAIN=0`
+/// (`bench/records/*-round-overhead`). The earlier table (synthetic cycled ids, `crates/model/tests/inkling2_loop_spec_timing.rs`) priced a
+/// window of real text at 60 to 70 % of its cost: real rows reach more distinct experts, so the window grows by about 3.4 ms a row at one
+/// stream (18.7 ms for 1 row, 42.5 for 8) where the table had 1.5. Points not measured (marked) are straight lines between their
+/// neighbours' measured ones. Without the block drafter (the copy drafter alone) the draft is free.
 fn round_cost(block_drafter: bool) -> RoundCost {
-    // (streams, rows a stream, ms)
-    const WINDOW_MS: [(usize, usize, f64); 24] = [
-        (1, 1, 19.050),
-        (1, 2, 21.508),
-        (1, 3, 23.392),
-        (1, 4, 25.026),
-        (1, 5, 25.774),
-        (1, 6, 27.434),
-        (1, 7, 27.641),
-        (1, 8, 29.544),
-        (2, 1, 23.096),
-        (2, 2, 25.921),
-        (2, 3, 28.438),
-        (2, 4, 30.208),
-        (2, 5, 32.527),
-        (2, 6, 34.282),
-        (2, 7, 35.263),
-        (2, 8, 37.681),
-        (4, 1, 29.038),
-        (4, 2, 32.999),
-        (4, 3, 37.301),
-        (4, 4, 41.613),
-        (4, 5, 45.448),
-        (4, 6, 47.878),
-        (4, 7, 50.462),
-        (4, 8, 53.014),
+    // (streams, total rows, ms)
+    const WINDOW_MS: [(usize, usize, f64); 33] = [
+        (1, 1, 18.7),
+        (1, 2, 22.1), // between its neighbours
+        (1, 3, 25.5),
+        (1, 4, 29.4),
+        (1, 5, 31.8),
+        (1, 6, 34.4), // between its neighbours
+        (1, 7, 37.1),
+        (1, 8, 42.5),
+        (2, 2, 25.5),
+        (2, 8, 46.9),
+        (2, 9, 48.1),
+        (2, 10, 48.8),
+        (2, 11, 52.4),
+        (2, 13, 56.0),
+        (2, 14, 58.5),
+        (2, 16, 63.0), // the slope of its last segment
+        (3, 3, 31.9),
+        (3, 14, 60.7),
+        (3, 15, 65.4),
+        (3, 16, 66.1),
+        (3, 17, 67.5),
+        (3, 18, 69.9),
+        (3, 19, 72.3),
+        (3, 20, 73.7),
+        (3, 21, 75.3),
+        (3, 24, 83.0), // the slope of its last segment
+        (4, 4, 37.7),
+        (4, 24, 84.7),
+        (4, 25, 85.7),
+        (4, 26, 87.3),
+        (4, 27, 88.0),
+        (4, 28, 89.2),
+        (4, 32, 97.0), // the slope of its last segment
     ];
     // past 4 streams the planner extends the line by its slope (`StepCost`)
-    let grid: Vec<(usize, usize, f64)> = WINDOW_MS.iter().map(|&(s, r, ms)| (s, s * r, ms)).collect();
+    let grid: Vec<(usize, usize, f64)> = WINDOW_MS.to_vec();
     RoundCost {
         verify: StepCost::from_grid(grid),
         tree_verify: None,
+        // the proposal costs the same whatever depth is asked of it (the block runs whole), so its head table is flat
         draft: block_drafter
-            .then(|| DraftCost::new(vec![(1, 8.3), (2, 8.9), (4, 9.9)], vec![(1, 0.01), (DRAFTS_FLAT_ROWS, 0.01)], 0.0)),
+            .then(|| DraftCost::new(vec![(1, 7.4), (2, 7.9), (3, 8.7), (4, 9.3)], vec![(1, 0.01), (DRAFTS_FLAT_ROWS, 0.01)], 0.0)),
         kv_ms_per_token: 7.6e-5,
         kv_pass_ms_per_token: 0.0,
         fixed_ms: if block_drafter { 0.2 } else { 0.0 },
