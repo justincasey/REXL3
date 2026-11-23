@@ -24,6 +24,9 @@ use gb_engine::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The switch of the chained drafted round: `0` runs the proposal and its window as two host-synchronised steps. Replies are the same bytes.
+pub const ENV_CHAIN: &str = "REXL3_INKLING2_LOOP_CHAIN";
+
 /// A slice that resumes at `done` ends at the next multiple of `chunk` (one absolute grid whatever the pieces).
 pub fn next_chunk_end(done: usize, total: usize, chunk: usize) -> usize {
     done.saturating_add(chunk - done % chunk).min(total)
@@ -111,6 +114,8 @@ pub struct Inkling2LoopBackend<R: LoopRank> {
     fatal: Option<BackendError>,
     /// The prefix cache the rank reserved ([`Inkling2LoopBackend::with_prefix_cache`]).
     prefix: Option<PrefixCaps>,
+    /// Whether a drafted round runs as one chain ([`Backend::chained_round`]); `REXL3_INKLING2_LOOP_CHAIN=0` turns it off (read once).
+    chain: bool,
 }
 
 impl<R: LoopRank> Inkling2LoopBackend<R> {
@@ -130,6 +135,7 @@ impl<R: LoopRank> Inkling2LoopBackend<R> {
             error: None,
             fatal: None,
             prefix: None,
+            chain: std::env::var(ENV_CHAIN).map_or(true, |v| v.is_empty() || v != "0"),
         })
     }
 
@@ -458,7 +464,7 @@ impl<R: LoopRank> Backend for Inkling2LoopBackend<R> {
     }
 
     fn chained_round(&mut self, reqs: &[RowRequest], draft_max: &[usize], candidates: usize, _greedy: &[bool]) -> Option<ChainedRound> {
-        if self.dead() || !self.rank.has_drafter() || reqs.len() != draft_max.len() || draft_max.iter().all(|&k| k == 0) {
+        if !self.chain || self.dead() || !self.rank.has_drafter() || reqs.len() != draft_max.len() || draft_max.iter().all(|&k| k == 0) {
             return None;
         }
         // the window as it will run, a placeholder token in every draft row (the chain writes the drafts into them on the device)
