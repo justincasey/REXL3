@@ -61,6 +61,7 @@
 // global, 256 local) of 64-key tiles, the online softmax per chunk with bf16 P, the left fold of the chunk states and the epilogue:
 // exactly the structure fixed above and nothing of the launch geometry, so the Mini keeps the Small's tile and chunk sizes and the
 // emulation's knobs (tile 64, chunks 512 / 256) are the Mini's too.
+#include <stddef.h>
 #include <stdint.h>
 
 #include "common.cuh"
@@ -128,6 +129,59 @@ struct Args {
     double log_floor;  // log scaling: n_floor (Small 128000, Mini 8192)
     double log_alpha;  // log scaling: alpha (0.1)
 };
+
+// The layout the Rust `Args` has (`args_layout_matches_the_kernel_struct` pins the same table): a field added on one side only breaks a build.
+static_assert(offsetof(Args, rows) == 0, "Args::rows");
+static_assert(offsetof(Args, global) == 4, "Args::global");
+static_assert(offsetof(Args, fold) == 8, "Args::fold");
+static_assert(offsetof(Args, chunk_bound) == 12, "Args::chunk_bound");
+static_assert(offsetof(Args, nkv) == 16, "Args::nkv");
+static_assert(offsetof(Args, grp) == 20, "Args::grp");
+static_assert(offsetof(Args, slot) == 24, "Args::slot");
+static_assert(offsetof(Args, pos) == 32, "Args::pos");
+static_assert(offsetof(Args, plan) == 40, "Args::plan");
+static_assert(offsetof(Args, q) == 48, "Args::q");
+static_assert(offsetof(Args, r) == 56, "Args::r");
+static_assert(offsetof(Args, gate) == 64, "Args::gate");
+static_assert(offsetof(Args, sink) == 72, "Args::sink");
+static_assert(offsetof(Args, k_raw) == 80, "Args::k_raw");
+static_assert(offsetof(Args, v_raw) == 88, "Args::v_raw");
+static_assert(offsetof(Args, dyn_k) == 96, "Args::dyn_k");
+static_assert(offsetof(Args, dyn_v) == 104, "Args::dyn_v");
+static_assert(offsetof(Args, ld_q) == 112, "Args::ld_q");
+static_assert(offsetof(Args, ld_r) == 116, "Args::ld_r");
+static_assert(offsetof(Args, ld_gate) == 120, "Args::ld_gate");
+static_assert(offsetof(Args, ld_sink) == 124, "Args::ld_sink");
+static_assert(offsetof(Args, ld_k) == 128, "Args::ld_k");
+static_assert(offsetof(Args, ld_v) == 132, "Args::ld_v");
+static_assert(offsetof(Args, ld_dk) == 136, "Args::ld_dk");
+static_assert(offsetof(Args, ld_dv) == 140, "Args::ld_dv");
+static_assert(offsetof(Args, q_scale) == 144, "Args::q_scale");
+static_assert(offsetof(Args, r_scale) == 152, "Args::r_scale");
+static_assert(offsetof(Args, rel_proj) == 160, "Args::rel_proj");
+static_assert(offsetof(Args, k_w) == 168, "Args::k_w");
+static_assert(offsetof(Args, v_w) == 176, "Args::v_w");
+static_assert(offsetof(Args, conv) == 184, "Args::conv");
+static_assert(offsetof(Args, conv_ld) == 192, "Args::conv_ld");
+static_assert(offsetof(Args, ring_rows) == 196, "Args::ring_rows");
+static_assert(offsetof(Args, ring) == 200, "Args::ring");
+static_assert(offsetof(Args, kc) == 208, "Args::kc");
+static_assert(offsetof(Args, vc) == 216, "Args::vc");
+static_assert(offsetof(Args, table) == 224, "Args::table");
+static_assert(offsetof(Args, max_blocks) == 232, "Args::max_blocks");
+static_assert(offsetof(Args, part_cap) == 236, "Args::part_cap");
+static_assert(offsetof(Args, q_hat) == 240, "Args::q_hat");
+static_assert(offsetof(Args, bias) == 248, "Args::bias");
+static_assert(offsetof(Args, kv_hat) == 256, "Args::kv_hat");
+static_assert(offsetof(Args, rec) == 264, "Args::rec");
+static_assert(offsetof(Args, part_ml) == 272, "Args::part_ml");
+static_assert(offsetof(Args, part_o) == 280, "Args::part_o");
+static_assert(offsetof(Args, out) == 288, "Args::out");
+static_assert(offsetof(Args, ld_out) == 296, "Args::ld_out");
+static_assert(offsetof(Args, keep) == 304, "Args::keep");
+static_assert(offsetof(Args, log_floor) == 312, "Args::log_floor");
+static_assert(offsetof(Args, log_alpha) == 320, "Args::log_alpha");
+static_assert(sizeof(Args) == 328, "sizeof(Args)");
 
 __device__ __forceinline__ float neg_inf() { return __int_as_float(0xff800000); }
 __device__ __forceinline__ float bf(__nv_bfloat16 x) { return __bfloat162float(x); }
@@ -1153,10 +1207,11 @@ template <int KV, int GR>
 int launch_prologue(const Args& a, cudaStream_t st) {
     using P = Pro<KV, GR>;
     const dim3 grid(a.rows, P::PARTS), block(P::THREADS);
-    if (a.global) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), prologue_kernel<KV, GR, true>, grid, block, 0, st, a);
-    else gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), prologue_kernel<KV, GR, false>, grid, block, 0, st, a);
+    const int rc = a.global ? gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), prologue_kernel<KV, GR, true>, grid, block, 0, st, a)
+                            : gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), prologue_kernel<KV, GR, false>, grid, block, 0, st, a);
     if (P::SPLIT) {
-        if (cudaGetLastError() != cudaSuccess) return (int)cudaErrorLaunchFailure;
+        // the launch's own code (a refused capture is 900-series, not a device fault): never a constant of ours
+        if (rc != 0) return rc;
         static_assert(P::NQ % BIAS_HEADS == 0 && REL % BIAS_THREADS == 0, "the bias kernel's grid covers whole tables");
         const dim3 bgrid(a.rows, P::NQ / BIAS_HEADS, REL / BIAS_THREADS);
         if (a.global) gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), bias_kernel<KV, GR, true>, bgrid, dim3(BIAS_THREADS), 0, st, a);

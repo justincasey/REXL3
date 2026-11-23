@@ -310,9 +310,9 @@ GB_EXPORT int gb_inkling2_vocab_topk_split(const void* logits, int ld, int n, in
     const int nblk = (lim + kSplitCols - 1) / kSplitCols;
     if (nblk * k > kMergeMax || rows > 65535) return (int)cudaErrorInvalidValue;
     cudaStream_t st = gb_stream(stream);
-    gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), split_local_kernel, dim3((unsigned)nblk, (unsigned)rows), dim3(kSplitThreads), 0, st,
-                        static_cast<const float*>(logits), ld, lim, k, static_cast<float*>(part));
-    if (cudaGetLastError() != cudaSuccess) return (int)cudaErrorLaunchFailure;
+    const int rc = gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), split_local_kernel, dim3((unsigned)nblk, (unsigned)rows), dim3(kSplitThreads), 0,
+                                       st, static_cast<const float*>(logits), ld, lim, k, static_cast<float*>(part));
+    if (rc != 0) return rc;   // the launch's own code: a refused capture must stay a capture refusal
     gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kInk2), split_merge_kernel, dim3((unsigned)rows), dim3(kMergeThreads), 0, st,
                         static_cast<const float*>(part), nblk * k, k, static_cast<float*>(vals), static_cast<int*>(idx));
     return GB_CHECK_LAUNCH();

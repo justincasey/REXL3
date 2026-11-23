@@ -58,10 +58,11 @@ __device__ __forceinline__ void block_sums(const float (&vals)[CNT], float (*red
         if (lane == 0) red[warp][v] = s;
     }
     __syncthreads();
-    if (threadIdx.x < CNT) {
-        float s = red[0][threadIdx.x];
-        for (int w = 1; w < nw; ++w) s += red[w][threadIdx.x];
-        tot[threadIdx.x] = s;
+    // a block narrower than CNT strides: every total is written whatever the width (the sum order over warps is the same)
+    for (int i = threadIdx.x; i < CNT; i += blockDim.x) {
+        float s = red[0][i];
+        for (int w = 1; w < nw; ++w) s += red[w][i];
+        tot[i] = s;
     }
     __syncthreads();
 }

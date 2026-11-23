@@ -85,6 +85,9 @@ pub const MAX_ROWS: usize = 8192;
 /// The most local chunks a row block's rows span (a window of 1,024 plus 15 rows over 256-key chunks).
 pub const MAX_LOCAL_CHUNKS: usize = 6;
 
+/// Chunks of 256 keys a sliding row reads at most (a window of 1,024 keys starting at any offset in a chunk touches 5; the grid's bound is 6).
+pub const LOCAL_PARTIALS: usize = 5;
+
 /// The geometry of one attention instance: its query and KV heads and the log scaling of its global layers. [`Shape::SMALL`] is one
 /// rank of the Small, [`Shape::MINI`] the Mini; the kernels are built for exactly these two.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -697,8 +700,13 @@ impl Scratch {
     }
 
     /// Partials a decode-sized call of `rows` rows at positions below `max_context` needs on a global layer (the larger kind).
+    ///
+    /// The larger kind is a global row's chunks of 512 at a context past 2,048 and a sliding row's up to 5 chunks of 256 (a window of 1,024 keys
+    /// starting anywhere in a chunk) below it: at a context of 2,048 or less a sliding row needs more than a global one, and a graph bakes the
+    /// attention mode from the positions it was captured at, so the bound must hold for every position a replay can meet.
     pub const fn partials_for(rows: usize, max_context: usize) -> usize {
-        rows * max_context.div_ceil(CHUNK_GLOBAL)
+        let global = max_context.div_ceil(CHUNK_GLOBAL);
+        rows * if global > LOCAL_PARTIALS { global } else { LOCAL_PARTIALS }
     }
 
     pub fn shape(&self) -> Shape {
@@ -1211,13 +1219,15 @@ mod tests {
 
     #[test]
     fn args_layout_matches_the_kernel_struct() {
-        // 6 ints, then pointers and ints in the order of csrc/inkling2_attn.cu's `struct Args` (C layout: 8-byte pointers; 6 ints
-        // end on an 8-byte boundary, the 8 ld_* ints likewise), the two doubles last
-        assert_eq!(core::mem::offset_of!(Args, slot), 24);
-        assert_eq!(core::mem::offset_of!(Args, ld_q), 24 + 11 * 8);
-        assert_eq!(core::mem::offset_of!(Args, q_scale), 24 + 11 * 8 + 32);
-        assert_eq!(core::mem::offset_of!(Args, log_floor) % 8, 0);
-        assert_eq!(core::mem::size_of::<Args>() % 8, 0);
+        // every field's offset: csrc/inkling2_attn.cu `static_assert`s the same table against its `struct Args`, so a field added on one side
+        // only, or reordered, fails a build of one side or this test
+        macro_rules! at { ($($f:ident = $o:expr),* $(,)?) => { $( assert_eq!(core::mem::offset_of!(Args, $f), $o, stringify!($f)); )* }; }
+        at!(rows = 0, global = 4, fold = 8, chunk_bound = 12, nkv = 16, grp = 20, slot = 24, pos = 32, plan = 40, q = 48, r = 56, gate = 64, sink = 72,
+            k_raw = 80, v_raw = 88, dyn_k = 96, dyn_v = 104, ld_q = 112, ld_r = 116, ld_gate = 120, ld_sink = 124, ld_k = 128, ld_v = 132,
+            ld_dk = 136, ld_dv = 140, q_scale = 144, r_scale = 152, rel_proj = 160, k_w = 168, v_w = 176, conv = 184, conv_ld = 192,
+            ring_rows = 196, ring = 200, kc = 208, vc = 216, table = 224, max_blocks = 232, part_cap = 236, q_hat = 240, bias = 248,
+            kv_hat = 256, rec = 264, part_ml = 272, part_o = 280, out = 288, ld_out = 296, keep = 304, log_floor = 312, log_alpha = 320);
+        assert_eq!(core::mem::size_of::<Args>(), 328);
     }
 
     #[test]

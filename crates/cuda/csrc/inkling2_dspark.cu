@@ -846,7 +846,7 @@ GB_EXPORT int gb_i2d_block_prep(const void* q, int ldq, const void* k, int ldk, 
 
 GB_EXPORT int gb_i2d_ctx_kv(const void* kvr, const void* vsrc, int nkv, int rows, const int* row_slot, const int* row_pos, const void* k_norm,
                             int local, void* dst, int ring_rows, const int* table, int max_blocks, int plane8, void* stream) {
-    if (rows < 0 || nkv < 1 || !kvr || !row_slot || !row_pos || !k_norm || !dst || (local && ring_rows < WINDOW) ||
+    if (rows < 0 || nkv < 1 || !kvr || !row_slot || !row_pos || !k_norm || !dst || (local && ring_rows < WINDOW + BLK) ||
         (!local && (!table || max_blocks < 1)))
         I2D_BAD();
     if (rows == 0) return 0;

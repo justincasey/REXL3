@@ -776,6 +776,11 @@ impl MiniDrafter {
         self.stage.sync(st)
     }
 
+    /// Host buffers the staging holds for copies that may still be queued (none right after [`MiniDrafter::sync`]).
+    pub fn staged(&self) -> usize {
+        self.stage.queued()
+    }
+
     pub fn reset_slot(&mut self, slot: usize) {
         self.kv.reset_slot(slot);
     }
@@ -1075,6 +1080,9 @@ impl MiniDrafter {
         forced: bool,
         st: &Stream,
     ) -> Result<(), DraftError> {
+        if b == 0 || b > self.s.max_reqs {
+            return Err(DraftError::Refused(format!("a proposal of {b} requests on a drafter built for 1 to {}", self.s.max_reqs)));
+        }
         self.enqueue(b, &[], t, table, forced, None, st)
     }
 

@@ -647,7 +647,13 @@ int launch_gateup_split(const GuArgs& a, cudaStream_t st) {
     constexpr int NT = 2, H = 2, RC = (8 / H) * 16;
     const size_t smem = 2 * ((size_t)kWK * 8 * RC + (size_t)NT * 16 * 128) * sizeof(float);
     auto kernel = gateup_kernel<K2, CB, NT, H, 1, kAp<K2, CB>, ACT, 2>;
-    set_smem(kernel, smem);
+    // 49,152 B is exactly the default dynamic limit: the attribute is set whatever the size, so a static `__shared__` added to the kernel
+    // (which counts against the limit) cannot turn every launch into an invalid-value error
+    static_assert(2 * ((size_t)kWK * 8 * ((8 / H) * 16) + (size_t)NT * 16 * 128) * sizeof(float) <= 99 * 1024, "the split gate/up smem fits");
+    {
+        const cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+        if (e != cudaSuccess) return (int)e;
+    }
     const dim3 grid((unsigned)(a.N / 128), (unsigned)class_grid<4>(a.gy, a.cap), 4 / NT);
     kernel<<<grid, 2 * kWK * 32, smem, st>>>(a.xs0, a.xs1, a.tp0, a.tp1, a.items, a.nitems, a.svh_g, a.svh_u, a.suh_d, a.xd, a.K, a.N, a.SK,
                                              a.limit, a.gate_cap, a.up_cap);
