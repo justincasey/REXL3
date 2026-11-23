@@ -861,6 +861,17 @@ fn apply_family_defaults(a: &mut Args) {
         if a.slots_auto {
             a.slots = 4;
         }
+        if a.max_model_len > 524_288 {
+            // a prompt of a million tokens prefills for a long time (one cold 1,048,576-token prefill ran past the 1,800 s request timeout)
+            for t in [&mut a.request_timeout_secs, &mut a.prefill_budget_secs, &mut a.decision_timeout_secs] {
+                if *t == 1800 {
+                    *t = 14_400;
+                }
+            }
+            if a.queue_timeout_secs == 300 {
+                a.queue_timeout_secs = 14_400;
+            }
+        }
         for alias in [
             "inkling2-mini",
             "inkling-2-mini",
@@ -1465,6 +1476,21 @@ mod tests {
         for alias in ["inkling2-mini", "Inkling-2-Mini-SAGE-REXL3-4.23bpw", "default"] {
             assert!(a.name == alias || a.model_aliases.iter().any(|s| s == alias), "missing alias {alias}");
         }
+        // a million-token window raises the four timeouts the way the Small's and DeepSeek's do; an explicit value is the operator's
+        let mut c = parse_from(["--model", dir.to_str().unwrap(), "--max-model-len", "1048576"].into_iter().map(String::from)).unwrap();
+        apply_family_defaults(&mut c);
+        assert_eq!(
+            (c.request_timeout_secs, c.prefill_budget_secs, c.decision_timeout_secs, c.queue_timeout_secs),
+            (14_400, 14_400, 14_400, 14_400)
+        );
+        let mut d = parse_from(
+            ["--model", dir.to_str().unwrap(), "--max-model-len", "1048576", "--request-timeout", "900"].into_iter().map(String::from),
+        )
+        .unwrap();
+        apply_family_defaults(&mut d);
+        assert_eq!((d.request_timeout_secs, d.prefill_budget_secs), (900, 14_400));
+        // the bootstrap window keeps the defaults
+        assert_eq!((a.request_timeout_secs, a.queue_timeout_secs), (1800, 300));
         // an explicit slot count and an explicit drafter are the operator's: the engine refuses the drafter by name
         let mut b = parse_from(["--model", dir.to_str().unwrap(), "--slots", "2", "--spec", "copy"].into_iter().map(String::from))
             .unwrap();
