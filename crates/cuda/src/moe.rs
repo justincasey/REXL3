@@ -771,12 +771,58 @@ pub struct ExpertRegion {
     pub codebook: Codebook,
 }
 
+/// Where a loader's buffers go: one allocation each, or carved from an arena.
+trait Place {
+    fn put<T: Copy>(&self, v: &[T]) -> Result<DevBuf, CudaError>;
+}
+
+struct OwnAlloc;
+
+impl Place for OwnAlloc {
+    fn put<T: Copy>(&self, v: &[T]) -> Result<DevBuf, CudaError> {
+        DevBuf::from_slice(v)
+    }
+}
+
+struct ArenaAlloc<'a>(&'a crate::arena::Arena);
+
+impl Place for ArenaAlloc<'_> {
+    fn put<T: Copy>(&self, v: &[T]) -> Result<DevBuf, CudaError> {
+        let mut b = self.0.alloc(std::mem::size_of_val(v))?;
+        b.upload(v)?;
+        Ok(b)
+    }
+}
+
 impl MoeExperts {
     /// From the loaded groups of every expert (index = expert id). Groups experts by equal (bits_gu, bits_d, codebook): a uniform
     /// layer is one band (the previous behaviour, buffers unchanged); a mixed layer keeps the same per-expert check and builds one
     /// band per width triple. An expert the grouped path cannot represent (split gate/up widths, a shape mismatch) refuses the layer,
     /// so a caller can fall back to the ungrouped path instead of failing the boot.
     pub fn from_groups(gate: &[LoadedGroup], up: &[LoadedGroup], down: &[LoadedGroup], dims: MoeDims) -> Result<Self, CudaError> {
+        Self::from_groups_in(gate, up, down, dims, &OwnAlloc)
+    }
+
+    /// [`MoeExperts::from_groups`] with every buffer carved from `arena` instead of being its own `cudaMalloc`: the same bytes in the same
+    /// places for the kernels (each carve is [`crate::arena::ALIGN`]-aligned, as `cudaMalloc` is), without the driver's 2 MiB rounding of
+    /// each of a layer's 384 trellises.
+    pub fn from_groups_arena(
+        gate: &[LoadedGroup],
+        up: &[LoadedGroup],
+        down: &[LoadedGroup],
+        dims: MoeDims,
+        arena: &crate::arena::Arena,
+    ) -> Result<Self, CudaError> {
+        Self::from_groups_in(gate, up, down, dims, &ArenaAlloc(arena))
+    }
+
+    fn from_groups_in<P: Place>(
+        gate: &[LoadedGroup],
+        up: &[LoadedGroup],
+        down: &[LoadedGroup],
+        dims: MoeDims,
+        place: &P,
+    ) -> Result<Self, CudaError> {
         let e = dims.experts;
         if gate.len() != e || up.len() != e || down.len() != e || e == 0 {
             return Err(INVALID);
@@ -820,7 +866,7 @@ impl MoeExperts {
                 };
                 v.extend(f16s(if suh { &src.suh } else { &src.svh }));
             }
-            DevBuf::from_slice(&v)
+            place.put(&v)
         };
         if members.len() == 1 {
             // uniform: exactly the previous single-band behaviour
@@ -843,13 +889,13 @@ impl MoeExperts {
             let mut down_ptrs = Vec::with_capacity(e);
             for &g in gs {
                 for (ptrs, grp) in [(&mut gate_ptrs, &gate[g]), (&mut up_ptrs, &up[g]), (&mut down_ptrs, &down[g])] {
-                    let b = DevBuf::from_slice(&grp.trellis)?;
+                    let b = place.put(&grp.trellis)?;
                     ptrs.push(b.ptr() as u64);
                     keep.push(b);
                 }
             }
             let (gate_ptrs, up_ptrs, down_ptrs) =
-                (DevBuf::from_slice(&gate_ptrs)?, DevBuf::from_slice(&up_ptrs)?, DevBuf::from_slice(&down_ptrs)?);
+                (place.put(&gate_ptrs)?, place.put(&up_ptrs)?, place.put(&down_ptrs)?);
             let (suh_g, suh_u, svh_g, svh_u, suh_d, svh_d) = (
                 stack_of(gs, 0, true)?,
                 stack_of(gs, 1, true)?,
@@ -860,7 +906,7 @@ impl MoeExperts {
             );
             let expert_bytes =
                 [&gate[gs[0]], &up[gs[0]], &down[gs[0]]].iter().map(|g| g.trellis.len() * 2 + (g.group.k + g.group.n) * 2).sum();
-            let local_of = DevBuf::from_slice(&(0..e).map(|g| g as i32).collect::<Vec<i32>>())?;
+            let local_of = place.put(&(0..e).map(|g| g as i32).collect::<Vec<i32>>())?;
             let band = MoeBand {
                 bits_gu: bg,
                 bits_d: bd,
@@ -914,7 +960,7 @@ impl MoeExperts {
             let mut down_ptrs = Vec::with_capacity(eb);
             for &g in gs {
                 for (ptrs, grp) in [(&mut gate_ptrs, &gate[g]), (&mut up_ptrs, &up[g]), (&mut down_ptrs, &down[g])] {
-                    let b = DevBuf::from_slice(&grp.trellis)?;
+                    let b = place.put(&grp.trellis)?;
                     ptrs.push(b.ptr() as u64);
                     keep.push(b);
                 }
@@ -928,9 +974,9 @@ impl MoeExperts {
             let bg = bits_of(&gate[gs[0]])?;
             let bd = bits_of(&down[gs[0]])?;
             let cb = gate[gs[0]].group.codebook;
-            let gate_ptrs = DevBuf::from_slice(&gate_ptrs)?;
-            let up_ptrs = DevBuf::from_slice(&up_ptrs)?;
-            let down_ptrs = DevBuf::from_slice(&down_ptrs)?;
+            let gate_ptrs = place.put(&gate_ptrs)?;
+            let up_ptrs = place.put(&up_ptrs)?;
+            let down_ptrs = place.put(&down_ptrs)?;
             let suh_g = stack_of(gs, 0, true)?;
             let suh_u = stack_of(gs, 1, true)?;
             let svh_g = stack_of(gs, 0, false)?;
@@ -948,7 +994,7 @@ impl MoeExperts {
                 plan_gu: default_plan(d, i, bg, 2)?,
                 plan_d: default_plan(i, d, bd, 1)?,
                 members: gs.clone(),
-                local_of: DevBuf::from_slice(&local_of)?,
+                local_of: place.put(&local_of)?,
                 gate_ptrs,
                 up_ptrs,
                 down_ptrs,

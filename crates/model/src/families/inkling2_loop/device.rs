@@ -156,6 +156,9 @@ pub fn evict(files: impl IntoIterator<Item = PathBuf>) {
     }
 }
 
+/// Bytes of one block of the experts' arena: a block is the most an arena can leave unused at the end.
+const EXPERT_ARENA_BLOCK: usize = 64 << 20;
+
 /// Threads that read one layer's expert groups.
 const READ_THREADS: usize = 8;
 
@@ -202,6 +205,9 @@ pub fn load(
     let h = cfg.hidden;
     let mut total = 0u64;
     let t0 = std::time::Instant::now();
+    // the experts' trellises, scales and tables are carved from blocks instead of being one allocation each (the driver rounds each
+    // allocation to 2 MiB: 6.4 GiB over the pack's 9,216 expert tensors); the views keep their blocks alive
+    let arena = gb_cuda::arena::Arena::new(EXPERT_ARENA_BLOCK);
     let embed = rd.dev(&w.embed, &mut total)?;
     super::bootmem::stage("weights_embedding");
     let embed_norm_f32 = rd.f32_of_bf16(&w.embed_norm, &mut total)?;
@@ -277,7 +283,7 @@ pub fn load(
         let eup = load_groups(ck, &prefixes(&|e| &e.up.prefix))?;
         let edown = load_groups(ck, &prefixes(&|e| &e.down.prefix))?;
         total += egate.iter().chain(&eup).chain(&edown).map(group_bytes).sum::<u64>();
-        let experts = MoeExperts::from_groups(&egate, &eup, &edown, moe)
+        let experts = MoeExperts::from_groups_arena(&egate, &eup, &edown, moe, &arena)
             .map_err(|e| ModelError::Config(format!("inkling2_loop: layer {l}: the expert bands cannot be built: {e}")))?;
         drop((egate, eup, edown));
         let layer = DevLayer {
