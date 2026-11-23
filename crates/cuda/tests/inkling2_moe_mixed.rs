@@ -702,6 +702,16 @@ fn median(v: &mut [f64]) -> f64 {
     v[v.len() / 2]
 }
 
+/// `nvidia-smi`'s SM clock, the clock ceiling, the application graphics clock, the power draw and the GPU utilisation right now (the bench
+/// samples it while it measures; whether a clock lock is in force is the node's setting, not this test's).
+fn sm_clock() -> String {
+    std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=clocks.sm,clocks.max.sm,clocks.applications.graphics,power.draw,utilization.gpu", "--format=csv,noheader"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|e| format!("nvidia-smi: {e}"))
+}
+
 /// MoE time a decode token, a one-band layer against a layer of two and three bands, CUDA events, L2 flushed before each call, 200 calls of
 /// different random routing, eager and as a graph replay. Layers: synthetic at the Mini's shape (one band: every expert (4, 4); three bands: the
 /// Mini's classes in layer 12's mix) and, with the pack, the real layers 0 (one band), 23 (two) and 12 (three) with the real weights.
@@ -724,11 +734,23 @@ fn bench_decode_cost_of_bands() {
         banks.push(("synthetic 3 bands".into(), mixed_bank(&d, &gs, &layout(d.experts, false))));
     }
     if pk::pack().is_some() {
-        for layer in [0usize, 23, 12] {
+        for layer in [0usize, 23, 22, 12] {
             let ex = real_bank(layer, None);
             banks.push((format!("real layer {layer}"), ex));
         }
     }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                v.push(sm_clock());
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            v
+        })
+    };
     let mut r = Rng(90);
     for (name, ex) in &banks {
         let bands: Vec<(usize, usize, usize)> = ex.bands_desc().iter().map(|b| (b.0, b.1, b.3.len())).collect();
@@ -768,4 +790,7 @@ fn bench_decode_cost_of_bands() {
             );
         }
     }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let samples = sampler.join().unwrap();
+    println!("BENCH SM clock samples taken while measuring (clocks.sm, clocks.max.sm, clocks.applications.graphics, power.draw, utilization.gpu): {samples:?}");
 }
