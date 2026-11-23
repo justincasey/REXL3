@@ -194,7 +194,7 @@ mod ffi {
 const INVALID: CudaError = CudaError(1);
 
 /// Most rows one prefill call takes.
-pub const MAX_ROWS: usize = 4096;
+pub const MAX_ROWS: usize = 8192;
 
 /// Picks per block of the parallel plan (`csrc/moe_prefill.cu` `kPlanChunk`). The parallel plan's histogram and
 /// scatter grids are `ceil(P / PLAN_CHUNK)` blocks; it is only a partitioning constant, never part of an arithmetic.

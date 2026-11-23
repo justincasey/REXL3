@@ -43,7 +43,7 @@ use gb_sched::{CostModel, DraftCost, MemoryProfile, ModelMemory, RoundCost, Step
 use std::sync::Arc;
 
 /// The widest prefill chunk (the MoE prefill path's and the attention plan's limit).
-pub const PREFILL_ROWS_MAX: usize = 4096;
+pub const PREFILL_ROWS_MAX: usize = 8192;
 /// Drafts one stream may offer a round (a slot's window is the anchor and these); the engine config's bound, unused without drafts.
 const MAX_DRAFTS: usize = SLOT_WINDOW_ROWS - 1;
 

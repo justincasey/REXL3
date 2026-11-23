@@ -366,9 +366,9 @@ impl Inkling2LoopRank {
         if opts.slots == 0 || opts.prefill_rows == 0 || opts.window_rows == 0 || opts.kv_pages == 0 {
             return Err(ModelError::Config(format!("inkling2_loop: model options with a zero: {opts:?}")));
         }
-        if opts.prefill_rows > attn::MAX_ROWS.min(4096) || opts.window_rows > 128 {
+        if opts.prefill_rows > attn::MAX_ROWS.min(8192) || opts.window_rows > 128 {
             return Err(ModelError::Config(format!(
-                "inkling2_loop: a prefill chunk is at most 4,096 rows and a window at most 128 (asked {} and {})",
+                "inkling2_loop: a prefill chunk is at most 8,192 rows and a window at most 128 (asked {} and {})",
                 opts.prefill_rows, opts.window_rows
             )));
         }
