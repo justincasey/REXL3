@@ -545,8 +545,18 @@ mod tests {
         /// `Some(fatal)`: a snapshot fails (recoverably, or fatally).
         fail_snapshot: Option<bool>,
         fail_restore: bool,
-        /// A rank with a graph cache: the first window of a shape runs eagerly, the second captures, the rest replay (what `run_window` does).
-        graphs: Option<(std::collections::HashSet<usize>, gb_engine::GraphCounters)>,
+        /// A restore that fails AFTER it took pages for the slot (as the real one does after `adopt_shared` / `alloc_block`): the pages the
+        /// slot holds are in `slot_pages` until `end_slot` returns them.
+        fail_restore_late: bool,
+        slot_pages: std::collections::BTreeMap<usize, usize>,
+        /// `Some(fatal)`: the prefill chunk fails after the slot began.
+        fail_prefill: Option<bool>,
+        /// `Some(fatal)`: the verify window fails.
+        fail_window: Option<bool>,
+        /// A window answered with one candidate row too few.
+        short_window: bool,
+        /// The counters the rank reports (a rank without a graph cache reports none).
+        graphs: Option<gb_engine::GraphCounters>,
     }
 
     /// The bytes the test budgets price a snapshot slot at (the plan's 170,835,968).
@@ -565,6 +575,7 @@ mod tests {
         }
         fn end_slot(&mut self, slot: usize) {
             self.calls.push(format!("end {slot}"));
+            self.slot_pages.remove(&slot);
         }
         fn enable_snapshots(&mut self, slots: usize) -> Result<u64, ModelError> {
             self.calls.push(format!("enable {slots}"));
@@ -585,6 +596,10 @@ mod tests {
         }
         fn restore_prefix(&mut self, slot: usize, snap: u32, pages: &[u32], len: usize) -> Result<(), ModelError> {
             self.calls.push(format!("restore {slot} snap={snap} pages={} len={len}", pages.len()));
+            if self.fail_restore_late {
+                self.slot_pages.insert(slot, pages.len());
+                return Err(ModelError::Request("the copy of the last page failed".into()));
+            }
             if self.fail_restore {
                 return Err(ModelError::Request("the snapshot is not held".into()));
             }
@@ -596,6 +611,9 @@ mod tests {
         }
         fn prefill_chunk(&mut self, b: &RowBatch, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
             self.calls.push(format!("prefill rows={} want={want:?}", b.rows));
+            if let Some(fatal) = self.fail_prefill {
+                return Err(if fatal { ModelError::StateLost("a launch failed".into()) } else { ModelError::Request("a launch failed".into()) });
+            }
             Ok(want.map(|_| Candidates { rows: 1, count: 2, ids: vec![b.rows as i32, 0], vals: vec![1.0, 0.5] }))
         }
         fn prefill_chunk_mm(&mut self, b: &RowBatch, want: Option<usize>, sp: &[LoopSplice]) -> Result<Option<Candidates>, ModelError> {
@@ -604,23 +622,19 @@ mod tests {
             Ok(want.map(|_| Candidates { rows: 1, count: 2, ids: vec![b.rows as i32, 0], vals: vec![1.0, 0.5] }))
         }
         fn graph_counters(&self) -> Option<gb_engine::GraphCounters> {
-            self.graphs.as_ref().map(|g| g.1)
+            self.graphs
         }
         fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
             self.calls.push(format!("window rows={}", b.rows));
-            if let Some((seen, c)) = self.graphs.as_mut() {
-                match (seen.contains(&b.rows), c.captures) {
-                    (false, _) => c.eager_windows += 1,
-                    (true, 0) => c.captures += 1,
-                    (true, _) => c.replays += 1,
-                }
-                seen.insert(b.rows);
+            if let Some(fatal) = self.fail_window {
+                return Err(if fatal { ModelError::StateLost("a launch failed".into()) } else { ModelError::Request("a launch failed".into()) });
             }
+            let rows = if self.short_window { b.rows - 1 } else { b.rows };
             Ok(Candidates {
-                rows: b.rows,
+                rows,
                 count,
-                ids: (0..b.rows * count).map(|i| i as i32).collect(),
-                vals: vec![0.0; b.rows * count],
+                ids: (0..rows * count).map(|i| i as i32).collect(),
+                vals: vec![0.0; rows * count],
             })
         }
         fn commit(&mut self, slot: usize, keep: usize) {
@@ -629,6 +643,12 @@ mod tests {
         fn flush(&mut self) -> Result<(), ModelError> {
             Ok(())
         }
+    }
+
+    /// `r` is the NaN answer to a request for `n` candidates: `n` ids and `n` values, every one NaN (an empty row would pass `all`).
+    fn assert_nan_row(r: &RowOutput, n: usize) {
+        assert_eq!((r.ids.len(), r.values.len()), (n, n), "{r:?}");
+        assert!(r.values.iter().all(|v| v.is_nan()), "{r:?}");
     }
 
     fn backend() -> Inkling2LoopBackend<Recorder> {
@@ -669,7 +689,7 @@ mod tests {
         let mut b = backend();
         let r = b.prefill(0, 0, &prompt, 2);
         assert_eq!(r.ids.len(), 2);
-        assert_eq!(b.rank.calls.len(), 4);
+        assert_eq!(b.rank.calls, ["begin 0", "prefill rows=4096 want=None", "prefill rows=4096 want=None", "prefill rows=808 want=Some(807)"]);
         assert!(b.take_error().is_none());
     }
 
@@ -697,16 +717,16 @@ mod tests {
         assert!(b.take_error().unwrap().to_string().contains("commit of 1 rows of slot 2"));
         // a window on a slot that was never prefilled is answered with NaN rows and an error
         let out = b.step(&[RowRequest { slot: 3, first_position: 0, tokens: vec![1] }], 2);
-        assert!(out[0][0].values.iter().all(|v| v.is_nan()));
+        assert_nan_row(&out[0][0], 2);
         assert!(b.take_error().unwrap().to_string().contains("no prefilled sequence"));
     }
 
     #[test]
-    fn a_failed_prefill_answers_nan_ends_the_slot_and_names_the_error() {
+    fn a_failed_begin_answers_nan_and_a_bad_request_never_reaches_the_rank() {
         let mut b = backend();
         b.rank.fail_begin = true;
         let r = b.prefill(0, 0, &[1, 2, 3], 2);
-        assert!(r.values.iter().all(|v| v.is_nan()));
+        assert_nan_row(&r, 2);
         assert!(b.take_error().unwrap().to_string().contains("prefill of slot 0"));
         // out of range slot and a bad candidate count are refused before the rank is touched
         let mut b = backend();
@@ -714,22 +734,138 @@ mod tests {
         assert!(b.take_error().unwrap().to_string().contains("slot 9 is out of range"));
         b.prefill(0, 0, &[1], 0);
         assert!(b.take_error().unwrap().to_string().contains("candidate count"));
+        b.prefill(0, 0, &[1], 65);
+        assert!(b.take_error().unwrap().to_string().contains("1..=64"));
         assert!(b.rank.calls.is_empty());
     }
 
+    /// A prefill that fails once the slot has begun ends the slot on the rank, exactly once, and the slot is not live afterwards: a window
+    /// on it is refused; without the `drop_slot` in the error arm the rank would still hold it.
     #[test]
-    fn the_backend_reports_the_ranks_graph_counters_and_none_for_a_rank_without_graphs() {
-        let reqs = |t: u32| vec![RowRequest { slot: 0, tokens: vec![t], first_position: 0 }];
+    fn a_prefill_that_fails_after_the_slot_began_ends_it_once_and_leaves_it_not_live() {
         let mut b = backend();
-        assert!(b.graph_counters().is_none(), "a rank without a graph cache reports none");
-        let mut b = Inkling2LoopBackend::new(Recorder { graphs: Some(Default::default()), ..Default::default() }, 4096, 4, 64).unwrap();
-        b.prefill(0, 0, &[1, 2, 3], 2);
-        for i in 0..4 {
-            b.step(&reqs(7 + i), 2);
-            b.commit(0, 1);
+        b.rank.fail_prefill = Some(false);
+        let r = b.prefill(0, 0, &[1, 2, 3], 2);
+        assert_nan_row(&r, 2);
+        assert!(b.take_error().unwrap().to_string().contains("prefill of slot 0"));
+        assert_eq!(b.rank.calls, ["begin 0", "prefill rows=3 want=Some(2)", "end 0"]);
+        b.rank.fail_prefill = None;
+        let out = b.step(&[RowRequest { slot: 0, first_position: 3, tokens: vec![7] }], 2);
+        assert_nan_row(&out[0][0], 2);
+        assert!(b.take_error().unwrap().to_string().contains("no prefilled sequence"));
+        // the slice path does the same
+        let mut b = backend();
+        b.rank.fail_prefill = Some(false);
+        let s = b.prefill_slice(1, &[1, 2, 3], &[], 0, 2);
+        assert_nan_row(&s.row.unwrap(), 2);
+        assert_eq!(b.rank.calls.iter().filter(|c| *c == "end 1").count(), 1);
+    }
+
+    /// The window checks: rows over the backend's window, a slot over its 8 rows, an empty slot, a duplicate, an unknown slot; each answers
+    /// NaN rows, names the reason, and never reaches the rank's window.
+    #[test]
+    fn a_window_that_breaks_its_limits_is_refused_by_name_before_the_rank() {
+        let mut b = Inkling2LoopBackend::new(Recorder::default(), 4096, 4, 4).unwrap();
+        for s in 0..3 {
+            b.prefill(s, 0, &[1, 2, 3], 2);
         }
-        let c = b.graph_counters().expect("the rank's counters");
-        assert_eq!((c.eager_windows, c.captures, c.replays), (1, 1, 2), "a shape: one eager window, one capture, then replays");
+        let req = |slot: usize, n: usize| RowRequest { slot, first_position: 3, tokens: vec![5; n] };
+        let cases: [(Vec<RowRequest>, &str); 5] = [
+            (vec![req(0, 3), req(1, 3)], "a window takes 1..=4 rows, got 6"),
+            (vec![req(0, 9)], "a window takes 1..=4 rows, got 9"),
+            (vec![req(0, 0)], "a window takes 1..=4 rows, got 0"),
+            (vec![req(0, 1), req(0, 1)], "slot 0 appears twice in one window"),
+            (vec![req(7, 1)], "slot 7 is out of range"),
+        ];
+        for (reqs, want) in cases {
+            let out = b.step(&reqs, 2);
+            assert_eq!(out.len(), reqs.len());
+            for (o, r) in out.iter().zip(&reqs) {
+                assert_eq!(o.len(), r.tokens.len());
+                o.iter().for_each(|x| assert_nan_row(x, 2));
+            }
+            let e = b.take_error().unwrap().to_string();
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        // a slot over its own 8 rows, inside a window wide enough for it
+        let mut wide = backend();
+        wide.prefill(0, 0, &[1, 2, 3], 2);
+        wide.step(&[req(0, 9)], 2);
+        assert!(wide.take_error().unwrap().to_string().contains("slot 0: a window of 9 rows (1..=8)"));
+        assert!(!b.rank.calls.iter().any(|c| c.starts_with("window")) && !wide.rank.calls.iter().any(|c| c.starts_with("window")));
+    }
+
+    /// `commit` keeps 1..=rows of the slot's last window, once; a commit the backend cannot match to a window is an error on the backend and
+    /// never reaches the rank; a failed step leaves no window to commit.
+    #[test]
+    fn a_commit_that_matches_no_window_is_an_error_and_never_reaches_the_rank() {
+        let mut b = backend();
+        b.prefill(0, 0, &[1, 2, 3], 2);
+        let w = |n: usize| RowRequest { slot: 0, first_position: 3, tokens: vec![7; n] };
+        b.step(&[w(3)], 2);
+        for keep in [0, 4] {
+            b.commit(0, keep);
+            let e = b.take_error().unwrap().to_string();
+            assert!(e.contains(&format!("commit of {keep} rows of slot 0 (its last window: Some(3) rows)")), "{e}");
+        }
+        assert!(!b.rank.calls.iter().any(|c| c.starts_with("commit")));
+        b.commit(0, 3);
+        assert_eq!(b.rank.calls.last().unwrap(), "commit 0 3");
+        assert!(b.take_error().is_none());
+        // a step the rank failed leaves no window: the commit that follows is refused, and the rank saw no commit
+        b.rank.fail_window = Some(false);
+        let out = b.step(&[w(2)], 2);
+        assert_nan_row(&out[0][0], 2);
+        assert!(b.take_error().unwrap().to_string().contains("window step"));
+        b.commit(0, 1);
+        assert!(b.take_error().unwrap().to_string().contains("commit of 1 rows of slot 0 (its last window: None rows)"));
+        assert_eq!(b.rank.calls.iter().filter(|c| c.starts_with("commit")).count(), 1);
+    }
+
+    #[test]
+    fn a_window_answered_with_the_wrong_row_count_is_an_error_not_a_reply() {
+        let mut b = backend();
+        b.prefill(0, 0, &[1, 2, 3], 2);
+        b.rank.short_window = true;
+        let out = b.step(&[RowRequest { slot: 0, first_position: 3, tokens: vec![7, 8] }], 2);
+        assert_eq!(out[0].len(), 2);
+        out[0].iter().for_each(|x| assert_nan_row(x, 2));
+        assert!(b.take_error().unwrap().to_string().contains("1 candidate rows for a window of 2"));
+    }
+
+    /// A fatal error stops the backend: the error stays on `take_error`, every later call answers NaN without touching the rank. A second
+    /// recoverable error while the first is untaken keeps the first.
+    #[test]
+    fn a_fatal_step_error_stops_the_backend_and_a_second_recoverable_error_does_not_replace_the_first() {
+        let mut b = backend();
+        b.prefill(0, 0, &[1, 2, 3], 2);
+        b.rank.fail_window = Some(true);
+        let w = [RowRequest { slot: 0, first_position: 3, tokens: vec![7] }];
+        assert_nan_row(&b.step(&w, 2)[0][0], 2);
+        let n = b.rank.calls.len();
+        assert_nan_row(&b.step(&w, 2)[0][0], 2);
+        b.commit(0, 1);
+        assert_nan_row(&b.prefill(1, 0, &[1], 2), 2);
+        assert_eq!(b.rank.calls.len(), n, "a dead backend does not call the rank");
+        let e = b.take_error().unwrap();
+        assert!(e.to_string().contains("window step") && e.to_string().contains("device state lost"), "{e}");
+        assert!(b.take_error().is_some(), "a fatal error is not cleared by being read");
+        // two recoverable errors before one take: the first
+        let mut b = backend();
+        b.prefill(8, 0, &[1], 2);
+        b.prefill(9, 0, &[1], 2);
+        let e = b.take_error().unwrap().to_string();
+        assert!(e.contains("slot 8 is out of range"), "{e}");
+        assert!(b.take_error().is_none());
+    }
+
+    #[test]
+    fn the_backend_passes_the_ranks_graph_counters_through() {
+        assert!(backend().graph_counters().is_none(), "a rank without a graph cache reports none");
+        let c = gb_engine::GraphCounters { replays: 5, captures: 2, eager_windows: 3, ..Default::default() };
+        let b = Inkling2LoopBackend::new(Recorder { graphs: Some(c), ..Default::default() }, 4096, 4, 64).unwrap();
+        let got = b.graph_counters().expect("the rank's counters");
+        assert_eq!((got.replays, got.captures, got.eager_windows), (5, 2, 3));
     }
 
     fn image(start: usize, merged: (usize, usize)) -> ImageSpan {
@@ -766,7 +902,7 @@ mod tests {
         let mut im = image(0, (1, 2));
         im.features = std::sync::Arc::new(5u8);
         let r = b.prefill_mm(0, 0, &[1, 2, 3], &[im], 2);
-        assert!(r.values.iter().all(|v| v.is_nan()));
+        assert_nan_row(&r, 2);
         assert!(b.take_error().unwrap().to_string().contains("not Inkling 2 Mini's"));
     }
 
@@ -788,7 +924,6 @@ mod tests {
     fn the_backend_reports_a_cache_only_once_one_is_enabled_and_then_for_every_length() {
         let mut b = backend();
         assert!(b.prefix_caps().is_none() && b.prefix_path(5000).is_none());
-        assert_eq!(b.vocab_size(), 200_064);
         // cuts are ignored without a cache: one slice to the chunk end, no snapshot call
         let prompt: Vec<u32> = (0..1000).collect();
         let s = b.prefill_slice_cuts(0, &prompt, &[], 0, 2, &[300]);
@@ -868,11 +1003,12 @@ mod tests {
         let mut b = cached(2);
         b.rank.fail_snapshot = Some(true);
         let s = b.prefill_slice_cuts(0, &prompt, &[], 0, 2, &[300]);
-        assert!(s.captured.is_empty() && s.step.row.unwrap().values.iter().all(|v| v.is_nan()));
+        assert!(s.captured.is_empty());
+        assert_nan_row(&s.step.row.unwrap(), 2);
         assert!(b.take_error().unwrap().to_string().contains("device state lost"));
         // the backend is dead: every later slice answers NaN without touching the rank
         let n = b.rank.calls.len();
-        assert!(b.prefill_slice(1, &prompt, &[], 0, 2).row.unwrap().values.iter().all(|v| v.is_nan()));
+        assert_nan_row(&b.prefill_slice(1, &prompt, &[], 0, 2).row.unwrap(), 2);
         assert_eq!(b.rank.calls.len(), n);
     }
 
@@ -902,12 +1038,34 @@ mod tests {
         assert!(e.contains("not held"), "{e}");
         assert_eq!(b.rank.calls, ["restore 3 snap=0 pages=2 len=300", "end 3"]);
         let s = b.prefill_slice(3, &prompt, &[], 300, 2);
-        assert!(s.row.unwrap().values.iter().all(|v| v.is_nan()));
+        assert_nan_row(&s.row.unwrap(), 2);
         assert!(b.take_error().unwrap().to_string().contains("no prefill in progress"));
         // a slot out of range is refused before the rank is touched
         b.rank.calls.clear();
         assert!(b.prefix_restore(9, &handle, 300).unwrap_err().contains("out of range"));
         assert!(b.rank.calls.iter().all(|c| !c.starts_with("restore")));
+    }
+
+    /// A restore that fails after it took pages for the slot (the real one fails in the copy of the last page, after `adopt_shared` and
+    /// `alloc_block`): the backend ends the slot, which is what returns the pages; the snapshot stays held for the next request.
+    #[test]
+    fn a_restore_that_fails_after_taking_pages_returns_them_by_ending_the_slot() {
+        let prompt: Vec<u32> = (0..1000).collect();
+        let mut b = cached(2);
+        let s = b.prefill_slice_cuts(0, &prompt, &[], 0, 2, &[300]);
+        let handle = s.captured[0].handle.clone();
+        b.rank.fail_restore_late = true;
+        let e = b.prefix_restore(2, &handle, 300).unwrap_err();
+        assert!(e.contains("copy of the last page failed"), "{e}");
+        assert!(b.rank.slot_pages.is_empty(), "the pages the failed restore took are back: {:?}", b.rank.slot_pages);
+        assert!(b.rank.calls.iter().any(|c| c == "end 2"));
+        // the snapshot is still there: a restore that works takes it again
+        b.rank.fail_restore_late = false;
+        b.prefix_restore(2, &handle, 300).unwrap();
+        assert_eq!(b.prefix_free_snapshots(), 1);
+        // and the slot that failed is not live: a slice that resumes on another slot by name fails
+        let s = b.prefill_slice(3, &prompt, &[], 300, 2);
+        assert_nan_row(&s.row.unwrap(), 2);
     }
 
     #[test]

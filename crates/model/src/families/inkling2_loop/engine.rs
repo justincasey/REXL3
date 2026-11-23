@@ -1023,6 +1023,67 @@ mod tests {
         assert!(e.contains("mlp width = 4096"), "{e}");
     }
 
+    /// The block drafter's plan: its plane makes a token 18,576 B (the memory-fit notes, "KV per token", the 16,512 B of the target and the
+    /// drafter's global layer), its weights are added to the weight bytes, and the capacity line says `drafter=dspark`.
+    #[test]
+    fn the_plan_with_the_block_drafter_prices_its_plane_and_its_weights() {
+        let mut o = options(4, 262_144);
+        let plain = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        o.drafting = true;
+        o.spec = gb_spec::SpecMode::Dspark;
+        let sp = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        assert!(sp.drafter && !plain.drafter);
+        assert_eq!(sp.profile.kv_bytes_per_token(), 18_576);
+        assert_eq!(sp.weight_bytes - plain.weight_bytes, drafter_weight_bytes(&cfg(), &shipped_bits()));
+        assert!(drafter_weight_bytes(&cfg(), &shipped_bits()) > 200 << 20);
+        assert!(capacity_line(&sp, &o).contains("drafter=dspark") && capacity_line(&plain, &o).contains("drafter=none"));
+        // `--spec none` and `--no-drafts` plan without it, whatever the mode says
+        o.drafting = false;
+        assert!(!plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap().drafter);
+    }
+
+    /// The settings the plan clamps: a prefill chunk to 1..=4,096 rows and the window to the config's `model_max_length`.
+    #[test]
+    fn the_plan_clamps_the_prefill_chunk_and_the_window() {
+        let mut o = options(1, 10_000_000);
+        o.kv_tokens = Some(262_144);
+        o.prefill_chunk = 100_000;
+        let sp = plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap();
+        assert_eq!((sp.model.prefill_rows, sp.model.max_context), (4096, cfg().model_max_length));
+        o.prefill_chunk = 0;
+        assert_eq!(plan_with_free(&cfg(), &shipped_bits(), &o, 100 << 30, Some(&host(100.0))).unwrap().model.prefill_rows, 1);
+        assert_eq!(prefill_rows(&o), 1);
+    }
+
+    /// One lane at the longest window on a box with room for less than that: the pool holds less than one context and the plan is refused by
+    /// name, on the first box size where that happens (a smaller box fails earlier, in the planner; a larger one boots).
+    #[test]
+    fn a_pool_smaller_than_one_context_is_refused_by_name() {
+        let o = options(1, LANE);
+        let outcome = |g: u64| plan_with_free(&cfg(), &shipped_bits(), &o, g << 30, Some(&host(g as f64)));
+        let refused = (30..=100).find_map(|g| outcome(g).err().filter(|e| e.to_string().contains("less than one")).map(|e| (g, e.to_string())));
+        let (g, e) = refused.expect("a box between 30 and 100 GiB holds a pool below one 1,048,576-token context");
+        assert!(e.contains("the KV pool holds") && e.contains("1048576-token context") && e.contains("lower --max-model-len"), "{g}: {e}");
+        assert!(outcome(100).is_ok());
+    }
+
+    /// Admission at the family's longest window: a sequence of 1,048,576 tokens is admitted, one more is refused, and the limit is the
+    /// window whatever the pool (four lanes: 16,388 pages).
+    #[test]
+    fn admission_at_the_longest_window_and_the_four_lane_pool() {
+        let o = options(4, LANE);
+        let avail = 119_330u64;
+        let sp = plan_with_free(&cfg(), &shipped_bits(), &o, avail << 20, Some(&host_mib(avail))).unwrap();
+        assert_eq!((sp.plan.kv_blocks, sp.plan.kv_tokens), (16_388, 4 * LANE as u64));
+        let a = sp.plan.admission(ModelMemory::from_profile(&sp.profile, 0, 0), sp.model.slots, sp.model.max_context).unwrap();
+        assert_eq!(a.request_limit(), Some(LANE as u64));
+        assert!(a.check(LANE as u64).is_ok());
+        assert_eq!(
+            a.check(LANE as u64 + 1),
+            Err(gb_sched::AdmitError::ContextTooLong { tokens: LANE as u64 + 1, max: LANE as u64 })
+        );
+    }
+
     #[test]
     fn what_the_engine_does_not_serve_is_refused_by_name() {
         let ok = options(1, 4096);
