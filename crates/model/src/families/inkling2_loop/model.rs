@@ -344,6 +344,8 @@ pub struct Inkling2LoopRank {
     dump: Option<Dump>,
     /// The CUDA graphs of the decode windows ([`super::graphs`]) and the non-blocking stream a capture runs on.
     graphs: WindowGraphs<Graph, LoopGraphKey>,
+    /// The drafter's proposals' graphs, one a request count (`1..=max_reqs`): the launches of a proposal never change but for the count.
+    draft_graphs: WindowGraphs<Graph, usize>,
     graph_cap: Option<Stream>,
     /// Global chunks the context reaches: the ceiling of a graph's chunk bucket.
     chunk_cap: usize,
@@ -534,6 +536,7 @@ impl Inkling2LoopRank {
             error: None,
             dump: None,
             graphs: WindowGraphs::from_env(graphs::ENV, graphs::ENV_AT),
+            draft_graphs: WindowGraphs::from_env(graphs::ENV, graphs::ENV_AT),
             graph_cap: rank_stream(true).ok(),
             chunk_cap: graphs::chunk_cap(opts_max_context),
             graph_nodes: 0,
@@ -1432,6 +1435,7 @@ impl Inkling2LoopRank {
     pub fn clear_graphs(&mut self) -> Result<(), ModelError> {
         self.st.sync()?;
         self.graphs.clear();
+        self.draft_graphs.clear();
         Ok(())
     }
 
@@ -1621,11 +1625,62 @@ impl Inkling2LoopRank {
             })
             .map(|(i, &(slot, anchor, _))| (i, ProposeReq { slot, anchor }))
             .collect();
+        let on = self.graphs.on && self.draft_graphs.on;
         for part in asks.chunks(dr.max_reqs) {
             let pr: Vec<ProposeReq> = part.iter().map(|x| x.1).collect();
             let t = MiniTargetTables { embed: &self.w.embed, embed_norm: &dr.embed_norm, unembed: &self.w.unembed };
-            let res = dr.d.propose(&pr, &t, &self.table, &ProposeOpts::default(), &self.st).map_err(draft_err)?;
-            for ((i, _), tokens) in part.iter().zip(res.tokens) {
+            let b = dr.d.stage_proposal(&pr, None, &t, &self.st).map_err(draft_err)?;
+            // the launches of the proposal: replay the count's graph, capture it on its second sighting, or run them eagerly
+            let decision = if on && self.graph_cap.is_some() { self.draft_graphs.decide(b) } else { Decision::Eager };
+            match decision {
+                Decision::Replay => {
+                    self.draft_graphs.stats.replays += 1;
+                    match self.draft_graphs.slots.get(&b) {
+                        Some(Slot::Ready(g, _)) => g.launch(&self.st).map_err(ModelError::from)?,
+                        _ => unreachable!("the cache said Replay for a count without a graph"),
+                    }
+                }
+                Decision::Capture => {
+                    let captured: Result<Graph, CaptureError<ModelError>> = match self.graph_cap.as_ref() {
+                        Some(cap) => match Graph::begin(cap) {
+                            Ok(c) => {
+                                let ran = dr.d.enqueue_proposal(b, &t, &self.table, false, cap).map_err(draft_err);
+                                c.finish(ran)
+                            }
+                            Err(e) => Err(CaptureError::Refused(e)),
+                        },
+                        None => Err(CaptureError::Refused(CudaError(-1))),
+                    };
+                    match captured {
+                        Ok(g) => {
+                            self.draft_graphs.stats.captures += 1;
+                            self.draft_graphs.mark_ready(b, g);
+                            match self.draft_graphs.slots.get(&b) {
+                                Some(Slot::Ready(g, _)) => g.launch(&self.st).map_err(ModelError::from)?,
+                                _ => unreachable!("just marked ready"),
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(fatal) = e.fatal() {
+                                return Err(ModelError::Cuda(fatal.clone()));
+                            }
+                            if let CaptureError::Closure(m) = e {
+                                if graphs::closure_is_fatal(&m) {
+                                    return Err(m);
+                                }
+                            }
+                            self.draft_graphs.stats.capture_failures += 1;
+                            self.draft_graphs.mark_failed(b);
+                            dr.d.enqueue_proposal(b, &t, &self.table, false, &self.st).map_err(draft_err)?;
+                        }
+                    }
+                }
+                Decision::Warmup | Decision::Eager => {
+                    dr.d.enqueue_proposal(b, &t, &self.table, false, &self.st).map_err(draft_err)?;
+                }
+            }
+            let tokens = dr.d.finish_proposal(b, false, &self.st).map_err(draft_err)?;
+            for ((i, _), tokens) in part.iter().zip(tokens) {
                 out[*i] = Some(tokens);
             }
         }
