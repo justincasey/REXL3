@@ -196,13 +196,74 @@ impl AcceptCurve {
 /// where a position has been tested at least `min_trials` times, and below that the previous position's value times `fade` (a
 /// chain rarely gets better with depth), starting from `first`.
 pub fn conditional_prior(stats: &PositionStats, min_trials: u64, first: f64, fade: f64) -> [f64; MAX_POSITIONS] {
+    blend_prior(&stats.reached.map(|n| n as f64), &stats.accepted.map(|n| n as f64), min_trials as f64, first, fade)
+}
+
+fn blend_prior(
+    reached: &[f64; MAX_POSITIONS],
+    accepted: &[f64; MAX_POSITIONS],
+    min_trials: f64,
+    first: f64,
+    fade: f64,
+) -> [f64; MAX_POSITIONS] {
     let mut out = [0.0; MAX_POSITIONS];
     let mut prev = first / fade.max(1e-9);
     for (i, o) in out.iter_mut().enumerate() {
-        *o = if stats.reached[i] >= min_trials { stats.accepted[i] as f64 / stats.reached[i] as f64 } else { prev * fade };
+        *o = if reached[i] >= min_trials { accepted[i] / reached[i] } else { prev * fade };
         prev = *o;
     }
     out
+}
+
+/// Zero-draft stream-rounds of one sampling mode after which the class counters have lost half their weight (`ClassCounts::relax`).
+pub const CLASS_RELAX_HALF_LIFE: f64 = 2048.0;
+
+/// What a sampling mode's class prior is read from: the tests and passes of every position (as `PositionStats::reached` and `accepted`)
+/// as real numbers, so that they can fade. They count exactly as the lifetime counters do, until a round that drafts nothing arrives.
+///
+/// Only a round that verifies drafts adds evidence, so a class whose first position has fallen under break-even is given no drafts, and
+/// then nothing it could learn from ever arrives: lifetime counters would hold the estimate that stopped the class for the rest of the
+/// process, however well later traffic (code after prose) would draft. Each round that drafts nothing therefore takes
+/// `0.5^(1 / CLASS_RELAX_HALF_LIFE)` off every count, the class-level analogue of `AcceptCurve::relax`: the ratios (so the prior) are
+/// untouched, the weight of the evidence fades, and when it has fallen under the minimum number of tests the prior is the cold start's again
+/// and drafts are given once more. The telemetry counters (`SpecStats::by`) stay lifetime counters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassCounts {
+    reached: [f64; MAX_POSITIONS],
+    accepted: [f64; MAX_POSITIONS],
+}
+
+impl Default for ClassCounts {
+    fn default() -> Self {
+        Self { reached: [0.0; MAX_POSITIONS], accepted: [0.0; MAX_POSITIONS] }
+    }
+}
+
+impl ClassCounts {
+    /// One sequence-round that verified `verified` drafts of which the first `accepted` matched (`PositionStats::record`'s `reached` and `accepted`).
+    pub fn record(&mut self, verified: usize, accepted: usize) {
+        let reached = verified.min(accepted + 1);
+        for j in 0..reached.min(MAX_POSITIONS) {
+            self.reached[j] += 1.0;
+            if j < accepted {
+                self.accepted[j] += 1.0;
+            }
+        }
+    }
+
+    /// A round that verified no drafts: every count fades by one step of `CLASS_RELAX_HALF_LIFE`.
+    pub fn relax(&mut self) {
+        let keep = 0.5f64.powf(1.0 / CLASS_RELAX_HALF_LIFE);
+        for j in 0..MAX_POSITIONS {
+            self.reached[j] *= keep;
+            self.accepted[j] *= keep;
+        }
+    }
+
+    /// As [`conditional_prior`], on these counts.
+    pub fn prior(&self, min_trials: u64, first: f64, fade: f64) -> [f64; MAX_POSITIONS] {
+        blend_prior(&self.reached, &self.accepted, min_trials as f64, first, fade)
+    }
 }
 
 /// Reached and accepted counts per (position, confidence bin): whether a confidence the draft reports says anything about
@@ -572,6 +633,9 @@ pub struct SpecStats {
     pub phases: PhaseStats,
     /// Rounds that verified trees (`Engine::with_trees`), by mode.
     pub trees: [TreeStats; 2],
+    /// What the budget's class prior is read from, by mode: the lifetime counters of `by`, except that a round that verified no drafts
+    /// fades them (`ClassCounts`). `by` is telemetry and never fades.
+    pub class: [ClassCounts; 2],
 }
 
 impl Default for SpecStats {
@@ -582,6 +646,7 @@ impl Default for SpecStats {
             margin: [ConfStats::margins(), ConfStats::margins()],
             phases: PhaseStats::default(),
             trees: Default::default(),
+            class: Default::default(),
         }
     }
 }
@@ -600,6 +665,11 @@ impl SpecStats {
         accepted: usize,
     ) {
         self.by[mode as usize][(streams > 1) as usize].record(offered, verified, accepted);
+        if verified == 0 {
+            self.class[mode as usize].relax();
+        } else {
+            self.class[mode as usize].record(verified, accepted);
+        }
         if !conf.is_empty() {
             self.conf[mode as usize].record(conf, verified, accepted);
         }
@@ -917,6 +987,59 @@ mod tests {
         assert!((cold[0] - 0.5).abs() < 1e-12);
         assert!((cold[1] - 0.45).abs() < 1e-12);
         assert!(cold.windows(2).all(|w| w[1] < w[0]));
+    }
+
+    #[test]
+    fn class_counts_equal_the_lifetime_counters_until_a_round_drafts_nothing() {
+        let (mut life, mut class) = (PositionStats::default(), ClassCounts::default());
+        for (i, (offered, verified, accepted)) in
+            [(7, 7, 7), (7, 5, 2), (7, 3, 0), (7, 7, 4), (6, 6, 6), (7, 1, 1)].into_iter().cycle().take(600).enumerate()
+        {
+            life.record(offered, verified, accepted);
+            class.record(verified, accepted);
+            if i % 97 == 0 {
+                assert_eq!(class.prior(30, 0.5, 0.9), conditional_prior(&life, 30, 0.5, 0.9), "round {i}");
+            }
+        }
+        assert_eq!(class.prior(30, 0.5, 0.9), conditional_prior(&life, 30, 0.5, 0.9));
+    }
+
+    #[test]
+    fn rounds_that_draft_nothing_fade_the_class_weight_not_its_ratio_and_reopen_a_collapsed_class() {
+        // 100 tests of position 1, 8 of them passed: far under any break-even
+        let mut class = ClassCounts::default();
+        for i in 0..100 {
+            class.record(1, usize::from(i < 8));
+        }
+        let collapsed = class.prior(30, 0.5, 0.9);
+        assert!((collapsed[0] - 0.08).abs() < 1e-12);
+        // one half-life of rounds that draft nothing halves the weight (50 tests: still above the minimum) and keeps the ratio
+        for _ in 0..CLASS_RELAX_HALF_LIFE as usize {
+            class.relax();
+        }
+        assert!((class.prior(30, 0.5, 0.9)[0] - 0.08).abs() < 1e-9);
+        // a second one leaves 25 tests, under the minimum of 30: the cold start's prior again, so drafts are given
+        for _ in 0..CLASS_RELAX_HALF_LIFE as usize {
+            class.relax();
+        }
+        assert_eq!(class.prior(30, 0.5, 0.9), conditional_prior(&PositionStats::default(), 30, 0.5, 0.9));
+    }
+
+    #[test]
+    fn only_the_class_counters_fade_in_the_spec_stats_the_telemetry_stays_a_lifetime_count() {
+        let mut s = SpecStats::default();
+        for _ in 0..40 {
+            s.record(Mode::Greedy, 1, 3, &[], &[], 3, 1);
+        }
+        for _ in 0..5000 {
+            s.record(Mode::Greedy, 1, 3, &[], &[], 0, 0);
+        }
+        // 40 rounds of 3 verified drafts: position 1 and 2 tested 40 times; the lifetime counters keep them for ever
+        assert_eq!(s.mode_total(Mode::Greedy).reached[0], 40);
+        assert_eq!(s.mode_total(Mode::Greedy).rounds, 5040);
+        // the class counters have faded under the minimum number of tests, the other mode's never moved
+        assert_eq!(s.class[Mode::Greedy as usize].prior(30, 0.5, 0.9)[0], 0.5);
+        assert_eq!(s.class[Mode::Sampled as usize], ClassCounts::default());
     }
 
     #[test]

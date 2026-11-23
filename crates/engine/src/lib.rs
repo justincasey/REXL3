@@ -21,7 +21,7 @@ use gb_sched::{
     choose_budget, plan_round, plan_round_charged, plan_trees, Admission, AdmitError, CostModel, Demand, DraftCharge, RoundCost,
     StepCost, TreeDemand,
 };
-use gb_spec::stats::{conditional_prior, AcceptCurve, Calibration, MarginTable, Mode, SpecStats, MAX_POSITIONS};
+use gb_spec::stats::{AcceptCurve, Calibration, MarginTable, Mode, SpecStats, MAX_POSITIONS};
 use gb_spec::tree::{accept_tree, best_first, limit_depth_with, with_copy, CopyBranch, DraftTree, Lattice, Policy};
 use gb_spec::{accept, AcceptStats, CopyDrafter};
 use std::fmt;
@@ -1071,10 +1071,11 @@ impl<B: Backend> Engine<B> {
         self.policy
     }
 
-    /// The class priors of the conditional acceptance by position, per sampling mode, from what the engine has counted so far.
+    /// The class priors of the conditional acceptance by position, per sampling mode, from what the engine has counted so far (`SpecStats::class`:
+    /// the counters fade in rounds that draft nothing, so a class that prose has stopped drafting is tried again).
     fn priors(&self) -> [[f64; MAX_POSITIONS]; 2] {
         if self.learn {
-            Mode::ALL.map(|m| conditional_prior(&self.spec.mode_total(m), PRIOR_MIN_TRIALS, 0.5, 0.9))
+            Mode::ALL.map(|m| self.spec.class[m as usize].prior(PRIOR_MIN_TRIALS, 0.5, 0.9))
         } else {
             gb_spec::measured::CLASS_PRIOR
         }
