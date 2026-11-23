@@ -13,6 +13,7 @@
 //!
 //!     NODE=<node> LAB_SRC=<engine worktree> PKG=gb-model the lab test script test inkling2_loop_vision mini_vision
 
+use gb_cuda::graph::Graph;
 use gb_cuda::inkling2::vision::{BiasMode, Inkling2VisionTower, TowerImage};
 use gb_cuda::num::bf16_to_f32;
 use gb_cuda::{device_available, Stream};
@@ -217,6 +218,20 @@ fn mini_vision_batches_and_bias_modes_on_the_real_pack() {
         at += a.len();
     }
     eprintln!("the batch of four images == each image alone, bit for bit ({} feature rows of {OUT})", at / OUT);
+    // CUDA graph replay of the staged launches equals the eager launches on the real tower, image by image (another image's features take
+    // the buffer in between, so the replay has to write them)
+    for (i, (c, im)) in cs.iter().zip(&imgs).enumerate() {
+        let other = &imgs[(i + 1) % imgs.len()];
+        let staged = exact.stage(std::slice::from_ref(other), &st).unwrap();
+        exact.run(&staged, &st).unwrap();
+        let staged = exact.stage(std::slice::from_ref(im), &st).unwrap();
+        let graph = Graph::capture(&st, || exact.run(&staged, &st)).map_err(|_| "capture").unwrap();
+        graph.launch(&st).unwrap();
+        st.sync().unwrap();
+        let replay: Vec<u16> = exact.features().to_vec::<u16>().unwrap()[..c.tokens * OUT].to_vec();
+        same_bits(&format!("{} graph replay", c.file), &replay, &alone[i]);
+    }
+    eprintln!("graph replay == eager on the real tower for all four images, bit for bit");
     // the biases: exact bf16 (post kernels) against fp16 (EXL3 epilogue)
     let mut epi = load_tower(&pack, &cfg, tokens, BiasMode::Epilogue).unwrap();
     let (mut total, mut differ, mut worst_diff, mut worst_rel) = (0usize, 0usize, 0f64, 0f64);
