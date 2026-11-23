@@ -10,6 +10,10 @@
 //!   the longer prefill bit for bit;
 //! * a window of 3 rows committed at 2 and then continued: the same equality (conv state commit and rollback).
 //!
+//! `long_context_gate` (needs `LOOP_LONG_IDS_FILE`: a JSON list of 1,100 to 2,000 ids) runs a prompt past the 1,024-token window: one chunk,
+//! chunks of 129 and of 300 rows (the prefill kernels' row-count paths) and a prefill plus one-row decode windows give the same top-64
+//! candidates of the last row, bit for bit.
+//!
 //! `<out>` is `LOOP_TEST_OUT` (default: a temp directory); the prompt's token ids are the JSON list in `LOOP_IDS_FILE` (default: a fixed
 //! 26-token chat prompt). Lines starting `LOOP_` are the measured values.
 
@@ -190,4 +194,44 @@ fn forward_oracle_gate() {
     rank.flush().unwrap();
     println!("LOOP_window_commit rollback identical");
     rank.end_slot(0);
+}
+
+#[test]
+fn long_context_gate() {
+    if !device_available() {
+        eprintln!("no CUDA device: not run");
+        return;
+    }
+    let (Some(dir), Some(file)) = (pack_dir(), std::env::var_os("LOOP_LONG_IDS_FILE")) else {
+        eprintln!("REXL3_INKLING2_LOOP_DIR or LOOP_LONG_IDS_FILE unset: not run");
+        return;
+    };
+    let tokens: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let t = tokens.len();
+    assert!((1100..=2000).contains(&t), "the prompt must be 1,100 to 2,000 tokens");
+    let cfg = Inkling2LoopConfig::from_json(&serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap())
+        .unwrap();
+    let w = load_pack(&cfg, &dir).unwrap();
+    let opts = ModelOptions { slots: 1, kv_pages: 8, max_context: 2048, prefill_rows: 2000, window_rows: 8 };
+    let mut rank = Inkling2LoopRank::new(cfg, w, opts).unwrap();
+    println!("LOOP_long_tokens {t}");
+    let whole = prefill(&mut rank, &tokens, 2000, true).expect("candidates");
+    rank.end_slot(0);
+    println!("LOOP_long_top1 {} logit {}", whole.ids[0], whole.vals[0]);
+    for width in [129usize, 300] {
+        let c = prefill(&mut rank, &tokens, width, true).expect("candidates");
+        rank.end_slot(0);
+        assert!(c == whole, "chunks of {width} rows give other candidates than one chunk");
+        println!("LOOP_long_chunk_width {width} candidates_identical");
+    }
+    prefill(&mut rank, &tokens[..t - 4], 2000, false);
+    let mut last = None;
+    for p in t - 4..t {
+        last = Some(rank.window_candidates(&batch(&tokens[p..p + 1], p), 64).unwrap());
+        rank.commit(0, 1);
+    }
+    rank.flush().unwrap();
+    rank.end_slot(0);
+    assert!(last.unwrap() == whole, "the last decode row differs from the prefill's");
+    println!("LOOP_long_decode_row {} candidates_identical", t - 1);
 }
