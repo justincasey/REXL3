@@ -991,10 +991,33 @@ async fn start(
                         o.submit_ttft.record(now.duration_since(submit_at));
                     }
                     last_batch = Some(now);
-                    n_tokens += ids.len();
-                    thinking.push(&ids);
-                    let piece = dec.push(&tok, &ids);
-                    decoded_bytes = decoded_bytes.saturating_add(piece.len());
+                    // token by token: a stop string (or a closed tool-call block) that is complete in the middle of a batch (a round of drafts
+                    // commits up to 8 tokens at once) ends the reply at the token that completed it, so the ids and the token count the reply
+                    // reports are the serial path's
+                    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+                    let (mut used, mut hit, mut dsml_done) = (0usize, false, false);
+                    for &id in &ids {
+                        used += 1;
+                        thinking.push(&[id]);
+                        let piece = dec.push(&tok, &[id]);
+                        decoded_bytes = decoded_bytes.saturating_add(piece.len());
+                        let split = rs.push(&piece);
+                        let (visible, c) = match tool_split.as_mut() {
+                            Some(t) => t.push(&split.content),
+                            None => (split.content, Vec::new()),
+                        };
+                        n_calls += c.len();
+                        let (text, h) = stopper.push(&visible);
+                        reasoning.push_str(&split.reasoning);
+                        content.push_str(&text);
+                        calls.extend(c);
+                        hit = h;
+                        dsml_done = tool_split.as_ref().is_some_and(|t| t.is_closed()) && n_calls > 0;
+                        if hit || dsml_done {
+                            break;
+                        }
+                    }
+                    n_tokens += used;
                     if decoded_bytes > 8 << 20 {
                         handle.cancel(ticket);
                         otx.fail(SeqError {
@@ -1003,24 +1026,13 @@ async fn start(
                         });
                         return;
                     }
-                    let split = rs.push(&piece);
-                    let (visible, calls) = match tool_split.as_mut() {
-                        Some(t) => t.push(&split.content),
-                        None => (split.content, Vec::new()),
-                    };
-                    n_calls += calls.len();
-                    let (content, hit) = stopper.push(&visible);
-                    let ids = if want_ids { ids } else { Vec::new() };
-                    if (!split.reasoning.is_empty() || !content.is_empty() || !ids.is_empty() || !calls.is_empty())
-                        && otx
-                            .send_wait(Out::Text { reasoning: split.reasoning, content, ids, calls }, deadline, stall)
-                            .await
-                            .is_err()
+                    let ids = if want_ids { ids[..used].to_vec() } else { Vec::new() };
+                    if (!reasoning.is_empty() || !content.is_empty() || !ids.is_empty() || !calls.is_empty())
+                        && otx.send_wait(Out::Text { reasoning, content, ids, calls }, deadline, stall).await.is_err()
                     {
                         handle.cancel(ticket); // the client left
                         return;
                     }
-                    let dsml_done = tool_split.as_ref().is_some_and(|t| t.is_closed()) && n_calls > 0;
                     if hit || dsml_done {
                         stopped_by_string = true;
                         handle.cancel(ticket);
