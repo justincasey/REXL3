@@ -74,35 +74,48 @@ use crate::attention::BlockTable;
 use crate::rt::{Block, CudaError, DevBuf, HostStage, Stream};
 use std::sync::Arc;
 
+pub mod mini;
+
 mod ffi {
     use core::ffi::c_void;
     crate::launchers! {
         pub fn gb_i2d_mix_norm(taps: *const c_void, ld_tap: i64, src_rows: *const c_void, rows: i32, alpha: *const c_void,
-            norms: *const c_void, mix0: i32, nmix: i32, out: *mut c_void, ld_out: i64, mix_stride: i64, dst_rows: *const c_void,
-            stream: *mut c_void) -> i32;
+            norms: *const c_void, mix0: i32, nmix: i32, hidden: i32, taps_n: i32, mixes: i32, out: *mut c_void, ld_out: i64,
+            mix_stride: i64, dst_rows: *const c_void, stream: *mut c_void) -> i32;
         pub fn gb_i2d_block_input(embed: *const c_void, embed_norm: *const c_void, mask: *const c_void, drafts: *const c_void,
-            reqs: i32, w0: *const c_void, h: *mut c_void, x: *mut c_void, stream: *mut c_void) -> i32;
-        pub fn gb_i2d_add_norm(h: *mut c_void, sum: *const c_void, w: *const c_void, x: *mut c_void, rows: i32,
-            stream: *mut c_void) -> i32;
-        pub fn gb_i2d_block_prep(qkv: *const c_void, ldq: i32, nq: i32, nkv: i32, req_p: *const c_void, reqs: i32,
-            q_norm: *const c_void, k_norm: *const c_void, q_hat: *mut c_void, kv: *mut c_void, stream: *mut c_void) -> i32;
-        pub fn gb_i2d_ctx_kv(kvr: *const c_void, nkv: i32, rows: i32, row_slot: *const c_void, row_pos: *const c_void,
-            k_norm: *const c_void, local: i32, dst: *mut c_void, ring_rows: i32, table: *const c_void, max_blocks: i32,
-            plane8: i32, stream: *mut c_void) -> i32;
+            reqs: i32, w0: *const c_void, hidden: i32, h: *mut c_void, x: *mut c_void, stream: *mut c_void) -> i32;
+        pub fn gb_i2d_add_norm(h: *mut c_void, sum: *const c_void, w: *const c_void, x: *mut c_void, rows: i32, hidden: i32,
+            sum_bf16: i32, stream: *mut c_void) -> i32;
+        pub fn gb_i2d_block_prep(q: *const c_void, ldq: i32, k: *const c_void, ldk: i32, v: *const c_void, ldv: i32, nq: i32,
+            nkv: i32, gqa: i32, req_p: *const c_void, reqs: i32, q_norm: *const c_void, k_norm: *const c_void, q_hat: *mut c_void,
+            kv: *mut c_void, stream: *mut c_void) -> i32;
+        pub fn gb_i2d_ctx_kv(kvr: *const c_void, vsrc: *const c_void, nkv: i32, rows: i32, row_slot: *const c_void,
+            row_pos: *const c_void, k_norm: *const c_void, local: i32, dst: *mut c_void, ring_rows: i32, table: *const c_void,
+            max_blocks: i32, plane8: i32, stream: *mut c_void) -> i32;
         pub fn gb_i2d_attn_parts(local: i32, p: i32) -> i32;
         pub fn gb_i2d_attention(q_hat: *const c_void, kv_blk: *const c_void, req_slot: *const c_void, req_p: *const c_void,
             reqs: i32, ring: *const c_void, ring_rows: i32, plane: *const c_void, plane8: i32, table: *const c_void,
-            max_blocks: i32, local: i32, nkv: i32, max_parts: i32, part_ml: *mut c_void, part_o: *mut c_void, out: *mut c_void,
-            stream: *mut c_void) -> i32;
-        pub fn gb_i2d_silu_mul(gu: *const c_void, rows: i32, n: i32, out: *mut c_void, stream: *mut c_void) -> i32;
-        pub fn gb_i2d_markov_concat(hd: *const c_void, frnn: *const c_void, req_slot: *const c_void, reqs: i32,
+            max_blocks: i32, local: i32, nkv: i32, gqa: i32, max_parts: i32, part_ml: *mut c_void, part_o: *mut c_void,
             out: *mut c_void, stream: *mut c_void) -> i32;
+        pub fn gb_i2d_silu_mul(g: *const c_void, ldg: i32, u: *const c_void, ldu: i32, rows: i32, n: i32, out: *mut c_void,
+            stream: *mut c_void) -> i32;
+        pub fn gb_i2d_markov_concat(hd: *const c_void, frnn: *const c_void, req_slot: *const c_void, reqs: i32, hidden: i32,
+            out: *mut c_void, out_ld: i32, out_col0: i32, stream: *mut c_void) -> i32;
         pub fn gb_i2d_markov_step(step: i32, drafts: *const c_void, reqs: i32, state: *mut c_void, w1: *const c_void,
             wlo: *const c_void, ctx_raw: *const c_void, brnn: *const c_void, latent: *mut c_void, stream: *mut c_void) -> i32;
+        pub fn gb_i2d_markov_in(step: i32, drafts: *const c_void, reqs: i32, state: *const c_void, w1: *const c_void,
+            x: *mut c_void, ld: i32, stream: *mut c_void) -> i32;
+        pub fn gb_i2d_markov_gate(step: i32, reqs: i32, state: *mut c_void, y_step: *const c_void, ctx_raw: *const c_void,
+            brnn: *const c_void, latent: *mut c_void, stream: *mut c_void) -> i32;
         pub fn gb_i2d_markov_logits(step: i32, latent: *const c_void, reqs: i32, fold_w: *const c_void,
             fold_b: *const c_void, base: *const c_void, n: i32, col_base: i32, valid: i32, logits: *mut c_void,
             stream: *mut c_void) -> i32;
+        pub fn gb_i2d_markov_logits_ld(step: i32, latent: *const c_void, reqs: i32, fold_w: *const c_void,
+            fold_b: *const c_void, base: *const c_void, ld_base: i64, n: i32, col_base: i32, valid: i32,
+            logits: *mut c_void, stream: *mut c_void) -> i32;
         pub fn gb_i2d_fold(unembed: *const c_void, n: i32, wout: *const c_void, bout: *const c_void, fold_w: *mut c_void,
+            fold_b: *mut c_void, stream: *mut c_void) -> i32;
+        pub fn gb_i2d_fold_pack(ft: *const c_void, ld_ft: i64, fb: *const c_void, n: i32, fold_w: *mut c_void,
             fold_b: *mut c_void, stream: *mut c_void) -> i32;
     }
 }
@@ -124,6 +137,8 @@ pub const MIXES: usize = LAYERS + 1;
 pub const HEADS: usize = 48;
 pub const KV_HEADS: usize = 8;
 pub const HEAD_DIM: usize = 128;
+/// Query heads a KV head (the attention kernel's template parameter: 6 here, 3 at the Mini).
+const GQA: usize = HEADS / KV_HEADS;
 pub const INTER: usize = 18_432;
 /// The Markov head's rank (state width).
 pub const MARKOV_RANK: usize = 256;
@@ -1118,6 +1133,9 @@ impl Drafter {
                     self.w.mix_norms.ptr(),
                     0,
                     LAYERS as i32,
+                    H as i32,
+                    TAPS as i32,
+                    MIXES as i32,
                     self.s.ctx[0].ptr(),
                     H as i64,
                     (COMMIT_CHUNK * H) as i64,
@@ -1135,6 +1153,7 @@ impl Drafter {
                 unsafe {
                     check(ffi::gb_i2d_ctx_kv(
                         self.s.kvr.ptr(),
+                        core::ptr::null(),
                         nkv as i32,
                         n as i32,
                         self.s.row_slot.ptr(),
@@ -1167,6 +1186,9 @@ impl Drafter {
                     self.w.mix_norms.ptr(),
                     LAYERS as i32,
                     1,
+                    H as i32,
+                    TAPS as i32,
+                    MIXES as i32,
                     self.kv.frnn.ptr(),
                     H as i64,
                     0,
@@ -1283,6 +1305,7 @@ impl Drafter {
                 s.drafts.ptr(),
                 b as i32,
                 w.layers[0].input_norm.ptr(),
+                H as i32,
                 s.h.ptr(),
                 s.x.ptr(),
                 st.raw(),
@@ -1293,7 +1316,7 @@ impl Drafter {
             let dl = &w.layers[l];
             if l > 0 {
                 unsafe {
-                    check(ffi::gb_i2d_add_norm(s.h.ptr(), s.sum.ptr(), dl.input_norm.ptr(), s.x.ptr(), rows as i32, st.raw()))?
+                    check(ffi::gb_i2d_add_norm(s.h.ptr(), s.sum.ptr(), dl.input_norm.ptr(), s.x.ptr(), rows as i32, H as i32, 0, st.raw()))?
                 };
             }
             linear(&s.x, H, &dl.w_qkv, &mut s.qkv, qkv_n, rows, H, qkv_n, LinOut::Bf16, st)?;
@@ -1301,8 +1324,13 @@ impl Drafter {
                 check(ffi::gb_i2d_block_prep(
                     s.qkv.ptr(),
                     qkv_n as i32,
+                    s.qkv.ptr_at(nq * HEAD_DIM * 2),
+                    qkv_n as i32,
+                    s.qkv.ptr_at((nq + nkv) * HEAD_DIM * 2),
+                    qkv_n as i32,
                     nq as i32,
                     nkv as i32,
+                    GQA as i32,
                     s.req_p.ptr(),
                     b as i32,
                     dl.q_norm.ptr(),
@@ -1326,6 +1354,7 @@ impl Drafter {
                     table.max_blocks as i32,
                     ring.is_some() as i32,
                     nkv as i32,
+                    GQA as i32,
                     s.max_parts as i32,
                     s.part_ml.ptr(),
                     s.part_o.ptr(),
@@ -1335,17 +1364,38 @@ impl Drafter {
             }
             linear(&s.attn, nq * HEAD_DIM, &dl.w_o, &mut s.sum, H, rows, nq * HEAD_DIM, H, LinOut::F32OfBf16, st)?;
             comm.allreduce_part_f32(&mut s.sum, rows * H, st)?;
-            unsafe { check(ffi::gb_i2d_add_norm(s.h.ptr(), s.sum.ptr(), dl.post_norm.ptr(), s.x.ptr(), rows as i32, st.raw()))? };
+            unsafe { check(ffi::gb_i2d_add_norm(s.h.ptr(), s.sum.ptr(), dl.post_norm.ptr(), s.x.ptr(), rows as i32, H as i32, 0, st.raw()))? };
             linear(&s.x, H, &dl.w_gu, &mut s.gu, 2 * inter, rows, H, 2 * inter, LinOut::Bf16, st)?;
-            unsafe { check(ffi::gb_i2d_silu_mul(s.gu.ptr(), rows as i32, inter as i32, s.act.ptr(), st.raw()))? };
+            unsafe {
+                check(ffi::gb_i2d_silu_mul(
+                    s.gu.ptr(),
+                    (2 * inter) as i32,
+                    s.gu.ptr_at(inter * 2),
+                    (2 * inter) as i32,
+                    rows as i32,
+                    inter as i32,
+                    s.act.ptr(),
+                    st.raw(),
+                ))?
+            };
             linear(&s.act, inter, &dl.w_d, &mut s.sum, H, rows, inter, H, LinOut::F32OfBf16, st)?;
             comm.allreduce_part_f32(&mut s.sum, rows * H, st)?;
         }
         // hd = the final norm of the block's rows (in x)
-        unsafe { check(ffi::gb_i2d_add_norm(s.h.ptr(), s.sum.ptr(), w.norm.ptr(), s.x.ptr(), rows as i32, st.raw()))? };
+        unsafe { check(ffi::gb_i2d_add_norm(s.h.ptr(), s.sum.ptr(), w.norm.ptr(), s.x.ptr(), rows as i32, H as i32, 0, st.raw()))? };
         linear(&s.x, H, t.unembed, &mut s.base, n, rows, H, n, LinOut::Bf16, st)?;
         unsafe {
-            check(ffi::gb_i2d_markov_concat(s.x.ptr(), kv.frnn.ptr(), s.req_slot.ptr(), b as i32, s.concat.ptr(), st.raw()))?
+            check(ffi::gb_i2d_markov_concat(
+                s.x.ptr(),
+                kv.frnn.ptr(),
+                s.req_slot.ptr(),
+                b as i32,
+                H as i32,
+                s.concat.ptr(),
+                (2 * H) as i32,
+                0,
+                st.raw(),
+            ))?
         };
         linear(&s.concat, 2 * H, &w.w_rnn_hi, &mut s.ctx_raw, RNN_OUT, b * DRAFTS, 2 * H, RNN_OUT, LinOut::F32, st)?;
         s.state.memset_range_async(0, b * MARKOV_RANK * 2, 0, st)?;
