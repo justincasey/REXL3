@@ -73,6 +73,13 @@ pub const VISIT_STATE_SLACK: u64 = 382 << 20;
 /// 2,267 MiB at the bootstrap profile against 2,219 MiB of the items listed here.
 pub const SMALL_STEP_BUFFERS: u64 = 48 << 20;
 
+/// Bytes the main dense EXL3 workspace grows by for the dense pipe at `rows` rows: three rotated inputs of the hidden width (q, gate and r share an
+/// input) against the shipped workspace's widest single one (`wo`'s, at the attention output's `q_width`).
+pub fn dense_pipe_extra_bytes(rows: u64, hidden: u64, q_width: u64) -> u64 {
+    let one = |k: u64| gb_cuda::inkling2::dense_pipe::xf_bytes(rows as usize, k as usize) as u64;
+    (3 * one(hidden)).max(one(q_width)) - one(q_width)
+}
+
 /// Buffers the plan does not price, and why: the CUDA graphs of the decode windows, which are captured as windows are first seen and move
 /// the device's free memory by a few hundred MiB either way (measured: +275 MiB and -393 MiB at the first capture, and 1.5 GiB less
 /// MemAvailable after the first requests at the `max` profile), and the pages the first requests touch: both are held by
@@ -225,6 +232,9 @@ pub fn step_items(cfg: &Inkling2LoopConfig, opts: &MemoryOptions) -> Result<Vec<
         ("row_descriptors", rows * (8 + 16)),
         ("visit_state_slack", VISIT_STATE_SLACK),
         ("exl3_workspaces_and_small_buffers", SMALL_STEP_BUFFERS),
+        // the dense pipe rotates the shared input of q, gate and r once for the three: the main EXL3 workspace holds three rotated inputs of the
+        // chunk's rows instead of one (the widest single one is `wo`'s, in `SMALL_STEP_BUFFERS`); the pipe is priced whichever way its switch is set
+        ("dense_pipe_rotated_inputs", dense_pipe_extra_bytes(p, h, d.q_width as u64)),
     ];
     if opts.mtp {
         // every row of the widest step leaves its target features for the drafter's commit
@@ -505,7 +515,7 @@ mod tests {
                 "ids", "residual", "mix", "qkv_proj", "k_proj", "v_proj", "attn_out", "prefill_kv_record", "branch_out", "conv_out", "router",
                 "moe_decode", "moe_prefill", "h_rows", "logits", "topk_partials", "topk_out", "loop_dest", "loop_msg", "branch_partial",
                 "attention_scratch", "controller_scratch", "row_descriptors", "visit_state_slack", "exl3_workspaces_and_small_buffers",
-                "draft_taps", "draft_scratch"
+                "dense_pipe_rotated_inputs", "draft_taps", "draft_scratch"
             ]
         );
         // the taps of the widest step: 4 features of 2,304 per row

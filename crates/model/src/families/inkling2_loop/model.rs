@@ -43,6 +43,7 @@ use crate::window_graph::{Decision, Slot, WindowGraphs, WindowGraphStats, GRAPH_
 use gb_cuda::attention::BlockTable;
 use gb_cuda::graph::{CaptureError, Graph};
 use gb_cuda::inkling2::conv::{self, CommitDesc, ConvIn, Residual, RowDesc};
+use gb_cuda::inkling2::dense_pipe;
 use gb_cuda::inkling2::linear::{exl3_project, exl3_workspace_bytes, linear, Exl3Out, LinOut};
 use gb_cuda::inkling2::loop_ctl::Scratch as CtlScratch;
 use gb_cuda::inkling2::mix::{mix, mix_raw};
@@ -410,12 +411,13 @@ impl Inkling2LoopRank {
         let res = (0..nres).map(|_| alloc(r * hb * 2, &mut total)).collect::<Result<Vec<_>, _>>()?;
         let (qr, kvd) = (d.q_width as u64, d.kv_width as u64);
         let dyn_cols = (d.kv_heads * cfg.sconv_kernel) as u64;
-        // one workspace serves every dense EXL3 launch (the launches are in stream order): the widest over the weights and the row counts
+        // one workspace serves every dense EXL3 launch (the launches are in stream order): the widest over the weights and the row counts; the dense
+        // pipe's rotated inputs of up to three tensors that share an input (q, gate, r; k and v) sit side by side in it
         let mut ws_bytes = 0usize;
         for l in &w.layers {
-            for x in [&l.wq, &l.gate, &l.wr, &l.wk, &l.wv, &l.wo] {
+            for (x, shared) in [(&l.wq, 3), (&l.gate, 3), (&l.wr, 3), (&l.wk, 2), (&l.wv, 2), (&l.wo, 1)] {
                 for n in [rows, opts.window_rows] {
-                    ws_bytes = ws_bytes.max(exl3_workspace_bytes(x, n));
+                    ws_bytes = ws_bytes.max(dense_pipe::workspace_bytes(x, n, shared));
                 }
             }
         }
@@ -1007,12 +1009,16 @@ impl Inkling2LoopRank {
                     }
                 }
             } else {
-                exl3_project(&lw.wq, &b.xq, &mut b.qb, n, Exl3Out::Bf16, &mut b.ws, st)?;
-                exl3_project(&lw.gate, &b.xq, &mut b.gb, n, Exl3Out::Bf16, &mut b.ws, st)?;
-                exl3_project(&lw.wr, &b.xq, &mut b.rb, n, Exl3Out::Bf16, &mut b.ws, st)?;
+                // q, gate and r share the q input: one rotation pass (the dense pipe; the shipped launches one by one above 128 rows are the A/B switch and
+                // the decode window's path, the same bits either way)
+                dense_pipe::project_shared(&[&lw.wq, &lw.gate, &lw.wr], &b.xq, &mut [&mut b.qb, &mut b.gb, &mut b.rb], n, &mut b.ws, st)?;
                 linear(&b.xq, h, &lw.sink, &mut b.sb, nh, n, h, nh, LinOut::Bf16, st)?;
-                exl3_project(&lw.wk, xk, &mut b.kb, n, Exl3Out::Bf16, &mut b.ws, st)?;
-                exl3_project(&lw.wv, xv, &mut b.vb, n, Exl3Out::Bf16, &mut b.ws, st)?;
+                if distinct {
+                    dense_pipe::project_shared(&[&lw.wk], xk, &mut [&mut b.kb], n, &mut b.ws, st)?;
+                    dense_pipe::project_shared(&[&lw.wv], xv, &mut [&mut b.vb], n, &mut b.ws, st)?;
+                } else {
+                    dense_pipe::project_shared(&[&lw.wk, &lw.wv], &b.xq, &mut [&mut b.kb, &mut b.vb], n, &mut b.ws, st)?;
+                }
                 if let (Some(dk), Some(dv)) = (&lw.dyn_k, &lw.dyn_v) {
                     linear(xk, h, dk, &mut b.dk, dyn_cols, n, h, dyn_cols, LinOut::Bf16, st)?;
                     linear(xv, h, dv, &mut b.dv, dyn_cols, n, h, dyn_cols, LinOut::Bf16, st)?;
@@ -1055,7 +1061,7 @@ impl Inkling2LoopRank {
             }
             vs.ring_write(v, &self.rows, &self.ascr, st)?;
             // the output projection (one bf16 rounding at TP1) and the attention output conv
-            exl3_project(&lw.wo, &b.ao, &mut b.branch, n, Exl3Out::Bf16, &mut b.ws, st)?;
+            dense_pipe::project_shared(&[&lw.wo], &b.ao, &mut [&mut b.branch], n, &mut b.ws, st)?;
             let rec = window.then(|| (&mut self.attn_rec[v], SLOT_WINDOW_ROWS));
             lw.attn_sconv.forward(&b.branch, ConvIn::Bf16, h, &b.desc, &self.attn_state[v], Some((&mut b.aconv, h)), None, rec, n, st)?;
             if !window {

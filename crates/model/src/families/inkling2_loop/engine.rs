@@ -885,10 +885,12 @@ mod tests {
     #[test]
     fn the_plan_predicts_memavailable_at_ready_at_three_measured_profiles() {
         const MEASURED: [(&str, usize, usize, u64, u64, u64); 3] = [
-            // (profile, slots, window, MemAvailable at boot_start MiB, measured at ready MiB, the plan's prediction MiB)
-            ("bootstrap", 4, 262_144, 118_812, 84_577, 84_993),
-            ("long", 2, 1_048_576, 118_925, 67_549, 67_651),
-            ("max", 4, 1_048_576, 119_330, 33_545, 34_287),
+            // (profile, slots, window, MemAvailable at boot_start MiB, measured at ready MiB, the plan's prediction MiB). The readings are those boots'
+            // (engine `0a6b7e2`, before the dense pipe); the predictions are 30 MiB lower than they were (84,993 / 67,651 / 34,287): the pipe's
+            // workspace holds three rotated inputs of 4,096 x 2,304 instead of one of 4,096 x 3,072 (`dense_pipe_rotated_inputs`)
+            ("bootstrap", 4, 262_144, 118_812, 84_577, 84_963),
+            ("long", 2, 1_048_576, 118_925, 67_549, 67_621),
+            ("max", 4, 1_048_576, 119_330, 33_545, 34_257),
         ];
         for (name, slots, win, avail, ready, pinned) in MEASURED {
             let mut o = options(slots, win);
