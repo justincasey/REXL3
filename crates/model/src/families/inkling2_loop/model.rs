@@ -58,7 +58,7 @@ use gb_cuda::rt::Event;
 use gb_cuda::inkling2::dspark::mini::{
     MiniDraftWeights, MiniDrafter, MiniHostDrafter, MiniTargetTables, TAPS as DRAFT_TAPS, TAP_ROW as DRAFT_TAP_ROW,
 };
-use gb_cuda::inkling2::dspark::{CommitSeg, DraftError, DrafterOptions, PlaneFmt, ProposeOpts, ProposeReq, DRAFTS};
+use gb_cuda::inkling2::dspark::{CommitSeg, DraftError, DrafterOptions, PlaneFmt, ProposeReq, DRAFTS};
 use gb_cuda::{glue, CudaError, DevBuf, Stream};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -1625,66 +1625,82 @@ impl Inkling2LoopRank {
             })
             .map(|(i, &(slot, anchor, _))| (i, ProposeReq { slot, anchor }))
             .collect();
-        let on = self.graphs.on && self.draft_graphs.on;
-        for part in asks.chunks(dr.max_reqs) {
+        let max_reqs = dr.max_reqs;
+        for part in asks.chunks(max_reqs) {
             let pr: Vec<ProposeReq> = part.iter().map(|x| x.1).collect();
-            let t = MiniTargetTables { embed: &self.w.embed, embed_norm: &dr.embed_norm, unembed: &self.w.unembed };
-            let b = dr.d.stage_proposal(&pr, None, &t, &self.st).map_err(draft_err)?;
-            // the launches of the proposal: replay the count's graph, capture it on its second sighting, or run them eagerly
-            let decision = if on && self.graph_cap.is_some() { self.draft_graphs.decide(b) } else { Decision::Eager };
-            match decision {
-                Decision::Replay => {
-                    self.draft_graphs.stats.replays += 1;
-                    match self.draft_graphs.slots.get(&b) {
-                        Some(Slot::Ready(g, _)) => g.launch(&self.st).map_err(ModelError::from)?,
-                        _ => unreachable!("the cache said Replay for a count without a graph"),
-                    }
-                }
-                Decision::Capture => {
-                    let captured: Result<Graph, CaptureError<ModelError>> = match self.graph_cap.as_ref() {
-                        Some(cap) => match Graph::begin(cap) {
-                            Ok(c) => {
-                                let ran = dr.d.enqueue_proposal(b, &t, &self.table, false, cap).map_err(draft_err);
-                                c.finish(ran)
-                            }
-                            Err(e) => Err(CaptureError::Refused(e)),
-                        },
-                        None => Err(CaptureError::Refused(CudaError(-1))),
-                    };
-                    match captured {
-                        Ok(g) => {
-                            self.draft_graphs.stats.captures += 1;
-                            self.draft_graphs.mark_ready(b, g);
-                            match self.draft_graphs.slots.get(&b) {
-                                Some(Slot::Ready(g, _)) => g.launch(&self.st).map_err(ModelError::from)?,
-                                _ => unreachable!("just marked ready"),
-                            }
-                        }
-                        Err(e) => {
-                            if let Some(fatal) = e.fatal() {
-                                return Err(ModelError::Cuda(fatal.clone()));
-                            }
-                            if let CaptureError::Closure(m) = e {
-                                if graphs::closure_is_fatal(&m) {
-                                    return Err(m);
-                                }
-                            }
-                            self.draft_graphs.stats.capture_failures += 1;
-                            self.draft_graphs.mark_failed(b);
-                            dr.d.enqueue_proposal(b, &t, &self.table, false, &self.st).map_err(draft_err)?;
-                        }
-                    }
-                }
-                Decision::Warmup | Decision::Eager => {
-                    dr.d.enqueue_proposal(b, &t, &self.table, false, &self.st).map_err(draft_err)?;
-                }
-            }
-            let tokens = dr.d.finish_proposal(b, false, &self.st).map_err(draft_err)?;
+            let b = self.start_proposal(&pr)?;
+            let tokens = self.finish_proposal(b)?;
             for ((i, _), tokens) in part.iter().zip(tokens) {
                 out[*i] = Some(tokens);
             }
         }
         Ok(out)
+    }
+
+    /// Stages the proposal for `pr` (the drafter's checks and its three uploads) and puts its launches on the stream: the count's graph when
+    /// there is one (captured on the second sighting), else the launches themselves. No wait. Returns the request count to finish with.
+    fn start_proposal(&mut self, pr: &[ProposeReq]) -> Result<usize, ModelError> {
+        let Self { draft, draft_graphs, graphs, graph_cap, st, table, w, .. } = self;
+        let dr = draft.as_mut().ok_or_else(|| ModelError::Request("this rank runs no drafter".into()))?;
+        let on = graphs.on && draft_graphs.on;
+        let t = MiniTargetTables { embed: &w.embed, embed_norm: &dr.embed_norm, unembed: &w.unembed };
+        let b = dr.d.stage_proposal(pr, None, &t, st).map_err(draft_err)?;
+        // the launches of the proposal: replay the count's graph, capture it on its second sighting, or run them eagerly
+        let decision = if on && graph_cap.is_some() { draft_graphs.decide(b) } else { Decision::Eager };
+        match decision {
+            Decision::Replay => {
+                draft_graphs.stats.replays += 1;
+                match draft_graphs.slots.get(&b) {
+                    Some(Slot::Ready(g, _)) => g.launch(st).map_err(ModelError::from)?,
+                    _ => unreachable!("the cache said Replay for a count without a graph"),
+                }
+            }
+            Decision::Capture => {
+                let captured: Result<Graph, CaptureError<ModelError>> = match graph_cap.as_ref() {
+                    Some(cap) => match Graph::begin(cap) {
+                        Ok(c) => {
+                            let ran = dr.d.enqueue_proposal(b, &t, table, false, cap).map_err(draft_err);
+                            c.finish(ran)
+                        }
+                        Err(e) => Err(CaptureError::Refused(e)),
+                    },
+                    None => Err(CaptureError::Refused(CudaError(-1))),
+                };
+                match captured {
+                    Ok(g) => {
+                        draft_graphs.stats.captures += 1;
+                        draft_graphs.mark_ready(b, g);
+                        match draft_graphs.slots.get(&b) {
+                            Some(Slot::Ready(g, _)) => g.launch(st).map_err(ModelError::from)?,
+                            _ => unreachable!("just marked ready"),
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(fatal) = e.fatal() {
+                            return Err(ModelError::Cuda(fatal.clone()));
+                        }
+                        if let CaptureError::Closure(m) = e {
+                            if graphs::closure_is_fatal(&m) {
+                                return Err(m);
+                            }
+                        }
+                        draft_graphs.stats.capture_failures += 1;
+                        draft_graphs.mark_failed(b);
+                        dr.d.enqueue_proposal(b, &t, table, false, st).map_err(draft_err)?;
+                    }
+                }
+            }
+            Decision::Warmup | Decision::Eager => {
+                dr.d.enqueue_proposal(b, &t, table, false, st).map_err(draft_err)?;
+            }
+        }
+        Ok(b)
+    }
+
+    /// The drafted tokens of the proposal [`Inkling2LoopRank::start_proposal`] started: waits for the stream.
+    fn finish_proposal(&mut self, b: usize) -> Result<Vec<[u32; DRAFTS]>, ModelError> {
+        let dr = self.draft.as_mut().ok_or_else(|| ModelError::Request("this rank runs no drafter".into()))?;
+        dr.d.finish_proposal(b, false, &self.st).map_err(draft_err)
     }
 
     /// A drafted round as one chain on the stream: the commits of the last window, the proposal for `asks`, the window `b` (its draft rows
@@ -1718,13 +1734,7 @@ impl Inkling2LoopRank {
         }
         let segs = self.segments(b, true)?;
         let reqs: Vec<ProposeReq> = asks.iter().map(|&(slot, anchor, _, _)| ProposeReq { slot, anchor }).collect();
-        let nb = {
-            let Some(dr) = self.draft.as_mut() else { return Ok(None) };
-            let t = MiniTargetTables { embed: &self.w.embed, embed_norm: &dr.embed_norm, unembed: &self.w.unembed };
-            let nb = dr.d.stage_proposal(&reqs, None, &t, &self.st).map_err(draft_err)?;
-            dr.d.enqueue_proposal(nb, &t, &self.table, false, &self.st).map_err(draft_err)?;
-            nb
-        };
+        let nb = self.start_proposal(&reqs)?;
         gb_engine::round_trace::mark("k_proposed");
         self.prepare(b, &segs, true)?;
         gb_engine::round_trace::mark("k_prepared");
@@ -1738,10 +1748,7 @@ impl Inkling2LoopRank {
         }
         self.run_window(b.rows, segs.len(), count)?;
         gb_engine::round_trace::mark("k_launched");
-        let blocks = {
-            let dr = self.draft.as_mut().ok_or_else(|| ModelError::Request("this rank runs no drafter".into()))?;
-            dr.d.finish_proposal(nb, false, &self.st).map_err(draft_err)?
-        };
+        let blocks = self.finish_proposal(nb)?;
         gb_engine::round_trace::mark("k_synced");
         let c = self.vocab_download(b.rows, count)?;
         self.pending = Some(Pending { keep: vec![None; segs.len()], segs });
