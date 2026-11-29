@@ -523,7 +523,7 @@ fn allocation_order(demands: &[Demand], max_extra: usize) -> Vec<usize> {
 /// Only the verify step's cost is counted: this is the choice to make once the drafts exist (their cost is spent).
 /// [`plan_round`] is the same search with the draft's cost and the context length in the denominator.
 pub fn choose_budget(cost: &CostModel, demands: &[Demand], max_rows: usize) -> (usize, Vec<usize>) {
-    let p = plan_with(demands, max_rows, |s| cost.ms(s.rows));
+    let p = plan_with(demands, &[], max_rows, |s| cost.ms(s.rows));
     (p.rows, p.alloc)
 }
 
@@ -856,7 +856,17 @@ pub fn plan_round(cost: &RoundCost, demands: &[Demand], max_rows: usize, draft_s
 /// [`plan_round`] with the draft charged as given (see [`DraftCharge`]).
 pub fn plan_round_charged(cost: &RoundCost, demands: &[Demand], max_rows: usize, charge: DraftCharge) -> Plan {
     let kv: u64 = demands.iter().map(|d| d.kv_tokens).sum();
-    plan_with(demands, max_rows, |s| cost.ms_charged(&RoundShape { kv_tokens: kv, ..*s }, charge))
+    plan_with(demands, &[], max_rows, |s| cost.ms_charged(&RoundShape { kv_tokens: kv, ..*s }, charge))
+}
+
+/// [`plan_round_charged`] for a round in which some streams' drafts come from a source that costs the draft round nothing (`free[i]`: the copy
+/// drafter's host-side continuation of the stream's own text, say). Their draft rows still ride in the verify window and are priced as
+/// verify rows, but they do not count as a drafting stream and add no head row to the draft's cost, so a round whose every draft is free is
+/// not charged the draft round at all.
+pub fn plan_round_free(cost: &RoundCost, demands: &[Demand], free: &[bool], max_rows: usize, charge: DraftCharge) -> Plan {
+    assert_eq!(demands.len(), free.len(), "plan_round_free: one flag per stream");
+    let kv: u64 = demands.iter().map(|d| d.kv_tokens).sum();
+    plan_with(demands, free, max_rows, |s| cost.ms_charged(&RoundShape { kv_tokens: kv, ..*s }, charge))
 }
 
 /// What a stream's draft TREE offers the verify window: the probability that each node, in the order the tree search popped them, lies on
@@ -960,29 +970,35 @@ pub fn plan_trees(cost: &RoundCost, demands: &[TreeDemand], max_rows: usize, cha
     Plan { alloc: best.2, rows: best.0, drafting: n, tokens: best.1, ms: best_ms }
 }
 
-fn plan_with(demands: &[Demand], max_rows: usize, ms: impl Fn(&RoundShape) -> f64) -> Plan {
+fn plan_with(demands: &[Demand], free: &[bool], max_rows: usize, ms: impl Fn(&RoundShape) -> f64) -> Plan {
     let n = demands.len();
     let order = allocation_order(demands, max_rows.max(n) - n);
+    let is_free = |i: usize| free.get(i).copied().unwrap_or(false);
     let mut d = vec![0usize; n];
     let mut drafting = 0usize;
+    // draft rows of the streams whose drafts cost the draft round something (the draft's head rows)
+    let mut paid_rows = 0usize;
     // expected tokens per stream, recomputed from its draft count each time so the total is the same sum whatever the order
     let mut each: Vec<f64> = demands.iter().map(|x| x.expected_tokens(0)).collect();
-    let eval = |tokens: f64, rows: usize, drafting: usize| -> (f64, f64) {
-        let t = ms(&RoundShape { streams: n, rows, drafting, head_rows: rows - n, kv_tokens: 0 });
+    let eval = |tokens: f64, rows: usize, drafting: usize, paid_rows: usize| -> (f64, f64) {
+        let t = ms(&RoundShape { streams: n, rows, drafting, head_rows: paid_rows, kv_tokens: 0 });
         (tokens / t, t)
     };
     let tokens: f64 = each.iter().sum();
-    let (mut best_rate, mut best_ms) = eval(tokens, n, 0);
+    let (mut best_rate, mut best_ms) = eval(tokens, n, 0, 0);
     let mut best = (n, 0usize, tokens, d.clone());
     for (r, &i) in order.iter().enumerate() {
-        if d[i] == 0 {
-            drafting += 1;
+        if !is_free(i) {
+            if d[i] == 0 {
+                drafting += 1;
+            }
+            paid_rows += 1;
         }
         d[i] += 1;
         each[i] = demands[i].expected_tokens(d[i]);
         let tokens: f64 = each.iter().sum();
         let rows = n + r + 1;
-        let (rate, t) = eval(tokens, rows, drafting);
+        let (rate, t) = eval(tokens, rows, drafting, paid_rows);
         if rate > best_rate {
             best_rate = rate;
             best_ms = t;
@@ -1606,6 +1622,24 @@ mod tests {
         let p = plan_round(&cost, &[Demand::geometric(0.9, 0), Demand::geometric(0.9, 0)], 64, false);
         assert_eq!((p.rows, p.drafting, p.alloc), (2, 0, vec![0, 0]));
         assert_eq!(plan_round(&cost, &[], 64, false).rows, 0);
+    }
+
+    #[test]
+    fn free_drafts_do_not_pay_the_draft_round() {
+        let cost = round_cost();
+        let d = [Demand::geometric(0.9, 4), Demand::geometric(0.9, 4)];
+        // nothing free: the plan of `plan_round_charged`, to the bit
+        let none = plan_round_free(&cost, &d, &[false, false], 64, DraftCharge::Planned);
+        assert_eq!(none, plan_round_charged(&cost, &d, 64, DraftCharge::Planned));
+        // every draft free: the same rows and tokens, and the draft round is not charged (a round that drafts nothing costs the same)
+        let all = plan_round_free(&cost, &d, &[true, true], 64, DraftCharge::Planned);
+        let blind = plan_round_free(&cost, &d, &[true, true], 64, DraftCharge::Free);
+        assert_eq!(all, blind);
+        assert!(all.ms < none.ms, "free {} ms against paid {} ms", all.ms, none.ms);
+        assert!(all.tokens / all.ms > none.tokens / none.ms);
+        // one free stream: the other still pays for its draft round
+        let one = plan_round_free(&cost, &d, &[true, false], 64, DraftCharge::Planned);
+        assert!(one.ms < none.ms && one.ms > all.ms, "{} < {} < {}", all.ms, one.ms, none.ms);
     }
 
     #[test]

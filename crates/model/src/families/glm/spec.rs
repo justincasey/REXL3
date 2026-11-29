@@ -648,7 +648,8 @@ impl SpecRuntime {
             SpecMode::Copy => {
                 (0..reqs.len()).map(|i| if copy[i].is_empty() { Choice::None } else { Choice::Copy(copy[i].len()) }).collect()
             }
-            SpecMode::None => vec![Choice::None; reqs.len()],
+            // `--spec dspark` is refused at preflight for a family that does not offer it
+            SpecMode::Dspark | SpecMode::Dflash2 | SpecMode::None => vec![Choice::None; reqs.len()],
         };
         // run the head for the streams that draft with it, and, to make room in a store that would overflow, absorb-only for those that do not
         let mut asks: Vec<(usize, DraftAsk)> = Vec::new();
@@ -764,7 +765,8 @@ impl SpecRuntime {
             SpecMode::Copy => {
                 (0..reqs.len()).map(|i| if copy[i].is_empty() { Choice::None } else { Choice::Copy(copy[i].len()) }).collect()
             }
-            SpecMode::None => vec![Choice::None; reqs.len()],
+            // `--spec dspark` is refused at preflight for a family that does not offer it
+            SpecMode::Dspark | SpecMode::Dflash2 | SpecMode::None => vec![Choice::None; reqs.len()],
         };
         let mut out: Vec<Option<Vec<u32>>> = vec![Some(Vec::new()); reqs.len()];
         let mut choice = picks.clone();

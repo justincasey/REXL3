@@ -1,0 +1,112 @@
+{
+ "name": "tool_results_by_id_and_name",
+ "description": "results: header from the call id lookup, from an explicit name, and with neither",
+ "messages": [
+  {
+   "role": "user",
+   "content": "both"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Paris"
+      }
+     },
+     "id": "a"
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "arguments": {
+       "query": "x"
+      }
+     },
+     "id": "b"
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "a",
+   "content": "18C"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "b",
+   "name": "search",
+   "content": "no hits"
+  },
+  {
+   "role": "tool",
+   "content": "orphan"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "zzz",
+   "content": "unknown id"
+  },
+  {
+   "role": "assistant",
+   "content": "Done."
+  }
+ ],
+ "kwargs": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "search",
+     "description": "Search the web",
+     "parameters": {
+      "required": [
+       "query"
+      ],
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       },
+       "limit": {
+        "type": "integer",
+        "default": 10
+       }
+      }
+     }
+    }
+   }
+  ]
+ },
+ "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"Search the web\",\"name\":\"search\",\"parameters\":{\"properties\":{\"limit\":{\"default\":10,\"type\":\"integer\"},\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>both<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|message_model|>search<|content_invoke_tool_json|>{\"name\":\"search\",\"args\":{\"query\":\"x\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>18C<|end_message|><|message_tool|>search<|content_text|>no hits<|end_message|><|message_tool|><|content_text|>orphan<|end_message|><|message_tool|><|content_text|>unknown id<|end_message|><|message_model|><|content_text|>Done.<|end_message|><|content_model_end_sampling|>"
+}

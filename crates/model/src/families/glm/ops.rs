@@ -446,7 +446,7 @@ mod tests {
             check_taps(&cfg, 45, head, &ops, &taps).unwrap();
             assert_eq!(ops.len(), bare.len() + taps.len());
             // HF `hidden_states[i + 1]`: the streams after layer i's FFN update, before layer i + 1's attention site is finalized
-            for &l in &taps {
+            for &l in taps {
                 let i = ops.iter().position(|o| *o == Op::Tap { layer: l }).unwrap();
                 assert_eq!(ops[i - 1], Op::ApplyPartials { next: Site { layer: l + 1, kind: SiteKind::Attn } });
                 assert_eq!(ops[i + 1], Op::Finalize(Site { layer: l + 1, kind: SiteKind::Attn }));

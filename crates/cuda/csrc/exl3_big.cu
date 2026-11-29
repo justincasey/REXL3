@@ -101,7 +101,8 @@ __global__ void __launch_bounds__(128) rot_in_frag_kernel(const void* __restrict
 
 constexpr int kTiles = 4;                                    // 16-row tiles that share a decode: a 64-row group
 
-// Block (group of up to 64 rows, 128-column strip). The group index runs fastest so that the blocks that read one strip's weights run together.
+// Block (group of up to 64 rows, 128-column strip). The strip index runs fastest: the blocks of one row group (its A fragments, 295 KB) run together and the
+// layer's trellis (5 MB at 6 bits) is read from L2; the other order re-read every row group's A once a strip, which fits L2 at 4,096 rows (18.9 MB) and does not at 8,192.
 template <int WK, int K2, int CB, int H, int PD, int AP>
 // stride_k: words between tile rows of T ((N / 16) * TW for a layer stored whole; a column strip of a wider parent read in place passes its
 // parent's, with T, svh and bias at the strip's first block: gb_exl3_linear_big_ex).
@@ -116,7 +117,7 @@ __global__ void __launch_bounds__(WK * 32, 1) big_kernel(const uint32_t* __restr
     float* red = smem;                                       // WK * 8 * RC floats
     float* stage = smem + WK * 8 * RC;                       // 16 NT * 128 floats
 
-    const int m0 = blockIdx.x * 16 * NT, nb = blockIdx.y;
+    const int m0 = blockIdx.y * 16 * NT, nb = blockIdx.x;
     const int nt = min(NT, (M - m0 + 15) >> 4);
     const int rows = min(16 * nt, M - m0);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -172,7 +173,7 @@ int launch_big_pa(const uint32_t* xf, const uint32_t* T, const half* svh, const 
     constexpr int H = sweeps_of<K2, CB>(kTiles);
     constexpr int RC = (8 / H) * 16;
     const size_t smem = ((size_t)WK * 8 * RC + (size_t)16 * kTiles * 128) * sizeof(float);
-    const dim3 grid((unsigned)((M + 16 * kTiles - 1) / (16 * kTiles)), (unsigned)(N / 128));
+    const dim3 grid((unsigned)(N / 128), (unsigned)((M + 16 * kTiles - 1) / (16 * kTiles)));
     big_kernel<WK, K2, CB, H, PD, AP><<<grid, WK * 32, smem, st>>>(xf, T, svh, bias, y, y_dtype, M, K, N, SK,
                                                                   (int)stride_n);
     return GB_CHECK_LAUNCH();

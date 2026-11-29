@@ -1,0 +1,14 @@
+{
+ "name": "tools_empty_list",
+ "description": "an empty tools list declares nothing",
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  }
+ ],
+ "kwargs": {
+  "tools": []
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+}

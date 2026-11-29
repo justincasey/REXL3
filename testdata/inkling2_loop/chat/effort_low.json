@@ -1,0 +1,14 @@
+{
+ "name": "effort_low",
+ "description": "reasoning_effort named low",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Think."
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": "low"
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Think.<|end_message|>"
+}

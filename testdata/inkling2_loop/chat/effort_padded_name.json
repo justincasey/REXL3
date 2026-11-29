@@ -1,0 +1,14 @@
+{
+ "name": "effort_padded_name",
+ "description": "a level name is trimmed",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Think."
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": "  high "
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Think.<|end_message|>"
+}

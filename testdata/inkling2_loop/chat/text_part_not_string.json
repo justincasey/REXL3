@@ -1,0 +1,17 @@
+{
+ "name": "text_part_not_string",
+ "description": "a text part whose text is not a string renders empty",
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": 5
+    }
+   ]
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|><|end_message|>"
+}

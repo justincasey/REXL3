@@ -330,6 +330,27 @@ fn glm_shaped_prefill_equals_the_decode_path() {
     }
 }
 
+/// 4-bit experts with the MCG codebook (the A fragments are read one k step ahead for them, as for MUL1; Inkling 2's experts): through the shared
+/// entry points (`gb_moe_pf_gateup`, `gb_moe_pf_down`) the prefill equals the decode path bit for bit, at the GLM widths' plan and group sizes.
+#[test]
+fn four_bit_mcg_prefill_equals_the_decode_path() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let d = glm_dims(40);
+    let ex = synth_layer(d, 4, 4, Codebook::Mcg, 97);
+    let mut s = PrefillScratch::new(&d, 520).unwrap();
+    let mut r = Rng(98);
+    for &rows in &[129usize, 257, 520] {
+        let inp = inputs(&mut r, rows, d.hidden, 1.5);
+        for style in [Style::Uniform, Style::Skewed, Style::Hot] {
+            let (pick, wts) = make_picks(&mut r, style, rows, d.experts, d.topk);
+            let want = decode_reference(&ex, &st, &inp.xh, &pick, &wts, &inp.shared, rows, 128);
+            let got = prefill_path(&ex, &st, &mut s, &inp.xh, &pick, &wts, &inp.shared, rows, rows);
+            assert_same(&format!("4-bit MCG, {rows} rows, {style:?}"), &got, &want, &d, &pick);
+        }
+    }
+}
+
 /// Nothing in the kernels is GLM's: other expert counts (not a power of two, 64 .. 128), widths that are not powers of two (K 1,536 / inter
 /// 640, 768, 384), top-k 6, 8 and the largest the kernels take (16), a model with no SwiGLU clamp (`limit` 0), another routed scale, and the
 /// weight widths of other packs. Each equals the decode path bit for bit on uniform, skewed, one-hot and unrouted picks.

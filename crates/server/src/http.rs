@@ -5,7 +5,7 @@ use crate::api::{self, ApiError, GenDefaults, Params};
 use crate::chat_format::ChatFormat;
 use crate::flow::{channel_with_failure, FailureHook, Message, Receiver};
 use crate::observability::{Arrival, SseOutcome};
-use crate::reasoning::{ReasoningCount, ReasoningSplitter};
+use crate::reasoning::{ReasoningCount, ReasoningSplitter, ReplySplit};
 use crate::runtime::{CancelGuard, DoneInfo, EngineHandle, FailKind, GenRequest, Refusal, SeqError, SeqMsg};
 use crate::template::TemplateError;
 use crate::tokenizer::{StreamDecoder, Tok};
@@ -900,6 +900,7 @@ async fn start(
     prompt: Vec<u32>,
     p: &Params,
     starts_in_reasoning: bool,
+    framing: Option<Box<dyn ReplySplit>>,
     images: Vec<gb_engine::ImageSpan>,
     tools: Option<crate::tools::ToolSchemas>,
     one_tool_call: bool,
@@ -950,9 +951,13 @@ async fn start(
     let want_ids = p.return_token_ids;
     let stall = s.handle.write_stall;
     tokio::spawn(async move {
-        let mut dec = StreamDecoder::new(skip);
-        let mut rs = ReasoningSplitter::with_close(starts_in_reasoning, reasoning_caps.close());
-        let mut thinking = ReasoningCount::new(starts_in_reasoning, reasoning_caps.close_id);
+        // a self-framed reply (`ChatFormat::reply_framing`) is read in its special tokens: its splitter takes them out
+        let framed = framing.is_some();
+        let mut dec = StreamDecoder::new(skip && !framed);
+        let mut rs: Box<dyn ReplySplit> =
+            framing.unwrap_or_else(|| Box::new(ReasoningSplitter::with_close(starts_in_reasoning, reasoning_caps.close())));
+        let mut thinking = ReasoningCount::new(starts_in_reasoning, reasoning_caps.close_id)
+            .reopening(framed.then_some(reasoning_caps.open_id).flatten());
         let mut stopper = StopMatcher::new(stops);
         let mut tool_split = tools.map(|t| {
             let split = format.tool_splitter(t);
@@ -995,10 +1000,33 @@ async fn start(
                         o.submit_ttft.record(now.duration_since(submit_at));
                     }
                     last_batch = Some(now);
-                    n_tokens += ids.len();
-                    thinking.push(&ids);
-                    let piece = dec.push(&tok, &ids);
-                    decoded_bytes = decoded_bytes.saturating_add(piece.len());
+                    // token by token: a stop string (or a closed tool-call block) that is complete in the middle of a batch (a round of drafts
+                    // commits up to 8 tokens at once) ends the reply at the token that completed it, so the ids and the token count the reply
+                    // reports are the serial path's
+                    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+                    let (mut used, mut hit, mut dsml_done) = (0usize, false, false);
+                    for &id in &ids {
+                        used += 1;
+                        thinking.push(&[id]);
+                        let piece = dec.push(&tok, &[id]);
+                        decoded_bytes = decoded_bytes.saturating_add(piece.len());
+                        let split = rs.push(&piece);
+                        let (visible, c) = match tool_split.as_mut() {
+                            Some(t) => t.push(&split.content),
+                            None => (split.content, Vec::new()),
+                        };
+                        n_calls += c.len();
+                        let (text, h) = stopper.push(&visible);
+                        reasoning.push_str(&split.reasoning);
+                        content.push_str(&text);
+                        calls.extend(c);
+                        hit = h;
+                        dsml_done = tool_split.as_ref().is_some_and(|t| t.is_closed()) && n_calls > 0;
+                        if hit || dsml_done {
+                            break;
+                        }
+                    }
+                    n_tokens += used;
                     if decoded_bytes > 8 << 20 {
                         handle.cancel(ticket);
                         otx.fail(SeqError {
@@ -1007,37 +1035,13 @@ async fn start(
                         });
                         return;
                     }
-                    let split = rs.push(&piece);
-                    let (visible, calls) = match tool_split.as_mut() {
-                        Some(t) => t.push(&split.content),
-                        None => (split.content, Vec::new()),
-                    };
-                    n_calls += calls.len();
-                    let (mut content, hit) = stopper.push(&visible);
-                    // the first call under `parallel_tool_calls: false` ends the reply here: the text the stop matcher still holds
-                    // back (in case it begins a stop string) is the end of the reply's text, not a match
-                    if one_tool_call && !hit && n_calls > 0 && tool_split.as_ref().is_some_and(|t| t.is_closed()) {
-                        content.push_str(&stopper.finish());
-                    }
-                    let ids = if want_ids { ids } else { Vec::new() };
-                    // a closed DSML calls block ends the reply here (`dsml_done` below), before the engine's own end: the text the
-                    // stop matcher still holds back (in case it begins a stop string) is the end of the reply's text, not a match
-                    let content = if !hit && n_calls > 0 && tool_split.as_ref().is_some_and(|t| t.is_closed()) {
-                        content + &stopper.finish()
-                    } else {
-                        content
-                    };
-                    if (!split.reasoning.is_empty() || !content.is_empty() || !ids.is_empty() || !calls.is_empty())
-                        && otx
-                            .send_wait(Out::Text { reasoning: split.reasoning, content, ids, calls }, deadline, stall)
-                            .await
-                            .is_err()
+                    let ids = if want_ids { ids[..used].to_vec() } else { Vec::new() };
+                    if (!reasoning.is_empty() || !content.is_empty() || !ids.is_empty() || !calls.is_empty())
+                        && otx.send_wait(Out::Text { reasoning, content, ids, calls }, deadline, stall).await.is_err()
                     {
                         handle.cancel(ticket); // the client left
                         return;
                     }
-                    // a closed DSML calls block, or the first call under `parallel_tool_calls: false`, ends the reply
-                    let dsml_done = tool_split.as_ref().is_some_and(|t| t.is_closed()) && n_calls > 0;
                     if hit || dsml_done {
                         stopped_by_string = true;
                         handle.cancel(ticket);
@@ -1575,6 +1579,7 @@ async fn chat(
         ids,
         &p,
         in_reasoning,
+        s.format.reply_framing(in_reasoning),
         images,
         tool_schemas,
         one_tool_call,
@@ -1983,6 +1988,7 @@ async fn completions(
         ids,
         &p,
         false,
+        None,
         Vec::new(),
         None,
         false,
@@ -2044,19 +2050,25 @@ async fn completions(
         return sse_response(erx, guard, s.sse_keepalive, deadline, s.handle.metrics.clone());
     }
     let mut text = String::new();
+    let mut ids_all: Vec<u32> = Vec::new();
     while let Some(o) = rx.recv().await {
         match o {
-            Out::Text { reasoning, content, .. } => {
+            Out::Text { reasoning, content, ids, .. } => {
                 text.push_str(&reasoning);
                 text.push_str(&content);
+                ids_all.extend(ids);
             }
             Out::Done { finish, usage, error } => {
                 if let Some(e) = error {
                     return err(seq_error(&e));
                 }
+                let mut choice = json!({"index": 0, "text": text, "finish_reason": finish});
+                if p.return_token_ids {
+                    choice["token_ids"] = json!(ids_all);
+                }
                 return Json(
                     json!({"id": id, "object": "text_completion", "created": created, "model": model, "system_fingerprint": fp(),
-                                   "choices": [{"index": 0, "text": text, "finish_reason": finish}], "usage": usage}),
+                                   "choices": [choice], "usage": usage}),
                 )
                 .into_response();
             }

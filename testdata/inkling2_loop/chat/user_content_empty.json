@@ -1,0 +1,12 @@
+{
+ "name": "user_content_empty",
+ "description": "an empty user message",
+ "messages": [
+  {
+   "role": "user",
+   "content": ""
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|><|end_message|>"
+}

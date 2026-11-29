@@ -1,0 +1,19 @@
+{
+ "name": "call_without_function",
+ "description": "a call with no function key fails in the template body",
+ "messages": [
+  {
+   "role": "assistant",
+   "tool_calls": [
+    {
+     "id": "x"
+    }
+   ]
+  }
+ ],
+ "kwargs": {},
+ "error": {
+  "kind": "failure",
+  "message": "'dict object' has no attribute 'function'"
+ }
+}

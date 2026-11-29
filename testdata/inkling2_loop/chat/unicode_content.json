@@ -1,0 +1,12 @@
+{
+ "name": "unicode_content",
+ "description": "non-ASCII text is not escaped",
+ "messages": [
+  {
+   "role": "user",
+   "content": "héllo wörld 日本語 🎉"
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>héllo wörld 日本語 🎉<|end_message|>"
+}

@@ -342,6 +342,7 @@ impl MoeExperts {
                     sk_gu as i32,
                     wk_gu as i32,
                     umax as i32,
+                    0,
                     st.raw(),
                 ))?;
             } else {
@@ -370,6 +371,7 @@ impl MoeExperts {
                         sk_gu as i32,
                         wk_gu as i32,
                         umax as i32,
+                        0,
                         st.raw(),
                     ))?;
                 }
@@ -408,6 +410,7 @@ impl MoeExperts {
                 sk_d as i32,
                 wk_d as i32,
                 umax as i32,
+                0,
                 st.raw(),
             ))?;
             // the single-node down epilogue: y of this subbank's pairs only; its combined rows (no shared) go to s.xg, unused

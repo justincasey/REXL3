@@ -1,0 +1,20 @@
+{
+ "name": "audio_part",
+ "description": "audio is refused",
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "input_audio",
+     "input_audio": {}
+    }
+   ]
+  }
+ ],
+ "kwargs": {},
+ "error": {
+  "kind": "raised",
+  "message": "Inkling 2 does not accept audio input"
+ }
+}

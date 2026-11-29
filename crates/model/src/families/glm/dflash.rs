@@ -15,7 +15,7 @@
 //! (bf16, converted to the kernels' formats in memory at load), or the operator's own EXL3 quantization of it. The repository ships no draft
 //! weights of any form.
 
-use crate::draft::{DraftGeom, TAPS};
+use crate::draft::DraftGeom;
 use crate::error::ModelError;
 use gb_cuda::dflash2::DraftCtxLayout;
 use serde_json::Value;
@@ -24,7 +24,7 @@ use std::path::Path;
 use super::spec::MtpCost;
 
 /// The trunk layers the draft taps (its config's `dflash_config.target_layer_ids`), in the order the fc reads them.
-pub const TAP_LAYERS: [usize; TAPS] = DraftGeom::GLM53_FLASH.tap_layers;
+pub const TAP_LAYERS: &[usize] = DraftGeom::GLM53_FLASH.tap_layers;
 
 /// Context positions a draft round can look back over (its window).
 pub const WINDOW: usize = DraftCtxLayout::WINDOW;

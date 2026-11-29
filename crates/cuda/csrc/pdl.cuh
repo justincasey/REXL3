@@ -22,7 +22,7 @@
 
 namespace gbp_pdl {
 
-enum : int { kExl3 = 1, kMhc = 2, kMoe = 4, kAll = 7 };
+enum : int { kExl3 = 1, kMhc = 2, kMoe = 4, kInk2 = 8, kAll = 15 };   // kInk2: Inkling 2's dense decode chain (linear, mix, conv, attention, router select, vocabulary, all-reduce sum)
 
 inline int g_mask = -1;
 inline int mask() {

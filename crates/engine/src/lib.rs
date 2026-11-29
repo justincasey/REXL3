@@ -11,6 +11,7 @@ pub mod boot;
 pub mod harness;
 pub mod mock;
 pub mod prefix;
+pub mod round_trace;
 pub mod score;
 
 pub use prefix::{CacheBudget, Captured, CutPolicy, Eviction, PoolRoom, PrefixCaps, PrefixConfig, PrefixHandle, PrefixStats};
@@ -18,10 +19,10 @@ use prefix::{PrefillCache, PrefixState};
 
 use gb_sampling::{try_choose, Sampling, SamplingError};
 use gb_sched::{
-    choose_budget, plan_round, plan_round_charged, plan_trees, Admission, AdmitError, CostModel, Demand, DraftCharge, RoundCost,
+    choose_budget, plan_round, plan_round_charged, plan_round_free, plan_trees, Admission, AdmitError, CostModel, Demand, DraftCharge, RoundCost,
     StepCost, TreeDemand,
 };
-use gb_spec::stats::{conditional_prior, AcceptCurve, Calibration, MarginTable, Mode, SpecStats, MAX_POSITIONS};
+use gb_spec::stats::{AcceptCurve, Calibration, ClassCounts, MarginTable, Mode, SpecStats, MAX_POSITIONS};
 use gb_spec::tree::{accept_tree, best_first, limit_depth_with, with_copy, CopyBranch, DraftTree, Lattice, Policy};
 use gb_spec::{accept, AcceptStats, CopyDrafter};
 use std::fmt;
@@ -204,6 +205,13 @@ impl TreeRequest {
     }
 }
 
+/// What [`Backend::chained_round`] answers: the drafts of each request (as many as were asked of it) and each request's rows
+/// (`1 + drafts` of them).
+pub struct ChainedRound {
+    pub drafts: Vec<Vec<u32>>,
+    pub rows: Vec<Vec<RowOutput>>,
+}
+
 /// What the engine needs from a model runtime.
 ///
 /// The contract: every row's output is bit-identical to what the same backend returns for that row in a
@@ -311,6 +319,16 @@ pub trait Backend {
     fn step_verified(&mut self, reqs: &[RowRequest], candidates: usize, greedy: &[bool]) -> Vec<Vec<RowOutput>> {
         assert_eq!(reqs.len(), greedy.len(), "step_verified: flags and requests differ in length");
         self.step(reqs, candidates)
+    }
+    /// A decode round whose drafts ride its own verify window, run as ONE chain: the backend drafts for the requests whose `draft_max[i]`
+    /// is above 0, puts the drafts into the window's rows on the device without waiting for them on the host, runs the window, and
+    /// answers once with the drafts and the window's rows. `reqs[i].tokens` holds only the token not yet fed; the backend appends the
+    /// drafts (exactly `draft_max[i]` of them, each from the drafter it would have answered `propose_batch_scored` with, so the window it
+    /// runs is the one `step_verified` would have run for those drafts). `None` (the default, and the answer of a backend that cannot serve
+    /// every asked stream natively right now): nothing was started, the engine runs `propose_batch_scored` and `step_verified`.
+    fn chained_round(&mut self, reqs: &[RowRequest], draft_max: &[usize], candidates: usize, greedy: &[bool]) -> Option<ChainedRound> {
+        let _ = (reqs, draft_max, candidates, greedy);
+        None
     }
     /// Keep the first `keep` rows of `slot`'s last step (drop the rejected drafts' KV and state).
     fn commit(&mut self, slot: usize, keep: usize);
@@ -680,8 +698,10 @@ struct Seq {
     emitted: usize,
     /// How this stream has done against the tree model's node probabilities (a tree round scales them by it).
     tree_cal: Calibration,
-    /// The stream's copy index for the copy branch of its draft trees (built on the first tree round that asks for one).
+    /// The stream's copy index for the copy branch of its draft trees and for the copy hybrid (built on the first round that asks for one).
     copy: Option<CopyDrafter>,
+    /// Conditional acceptance of this stream's copy drafts by position (what its own text has shown, blended with the match bucket's class).
+    copy_curve: AcceptCurve,
     /// Drafts the stream's last tree round KEPT (the accepted path's length past the anchor): what the depth-adaptive block
     /// (`gb_sched::adaptive_block`) reads to choose the next round's draft depth.
     kept_depth: usize,
@@ -827,6 +847,34 @@ const PRIOR_WEIGHT: f64 = 4.0;
 /// Tests of a position before the class's own counters replace the cold-start guess as the prior.
 const PRIOR_MIN_TRIALS: u64 = 30;
 
+/// The per-stream choice between the block drafter and the copy drafter ([`Engine::with_copy_hybrid`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyHybrid {
+    /// Shortest match of the stream's own text (tokens) that makes a copy draft: the longest earlier occurrence of the stream's last tokens, as
+    /// found by `gb_spec::CopyDrafter` (which indexes the first `min(min_match, 8)` of them).
+    pub min_match: usize,
+}
+
+/// Match-length buckets of the copy drafter's learnt acceptance: a bucket starts at these lengths (tokens). A copy shorter than the hybrid's
+/// `min_match` is never drafted.
+const COPY_BUCKET_LO: [usize; 4] = [0, 24, 32, 64];
+/// The cold start of each bucket's acceptance at its first position and its fade per position after it. The numbers are what a copy of this
+/// many matched tokens did on the first sightings of the four texts of the decode benchmark, measured by logging every round's copy draft
+/// beside what the block drafter did: right 0.92 of the time a position at 16 to 31 tokens, 0.96 at 32 and more. The stream's own copies and
+/// the class's counters replace them as soon as they have been tested.
+const COPY_COLD_FIRST: [f64; 4] = [0.9, 0.93, 0.96, 0.97];
+const COPY_COLD_FADE: f64 = 0.99;
+/// Tests of a position before a bucket's own counters replace the cold start.
+const COPY_MIN_TRIALS: u64 = 12;
+/// A copy draft replaces the block's only when the round's expected rate is this much better (a flip on noise costs a proposal's worth).
+const COPY_MARGIN: f64 = 1.05;
+/// The most streams whose copy/block choice is enumerated (2^n plans); the rest keep the block drafter.
+const COPY_MAX_ELIGIBLE: usize = 6;
+
+fn copy_bucket(m: usize) -> usize {
+    COPY_BUCKET_LO.iter().rposition(|&lo| m >= lo).unwrap_or(0)
+}
+
 /// How the engine verifies DRAFT TREES (`Engine::with_trees`): the search policy and the most nodes one stream's tree may hold.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TreeConfig {
@@ -890,6 +938,8 @@ pub struct Engine<B: Backend> {
     /// The margin table of each sampling mode when not learning (built once: it never changes).
     frozen_margin: [MarginTable; 2],
     round_cost: RoundCost,
+    /// Factor a stream's acceptance curve fades by in a round that gave it no drafts (`None`: the curve's own decay).
+    idle_relax: Option<f64>,
     make_drafter: Box<dyn Fn() -> Box<dyn Drafter>>,
     active: Vec<Seq>,
     /// Admitted sequences whose prompt is still being prefilled, in turn: each `step` runs one slice of the front one and sends it
@@ -913,6 +963,10 @@ pub struct Engine<B: Backend> {
     /// Clip drafts at a reasoning budget's index (on unless a test turns it off to prove the commit-time rule alone).
     budget_clip: bool,
     budget_stats: BudgetStats,
+    /// The per-stream choice between the block drafter and the copy drafter (`with_copy_hybrid`).
+    copy_hybrid: Option<CopyHybrid>,
+    /// Acceptance of the copy drafter's drafts by sampling mode and match-length bucket (what its draft is priced by).
+    copy_class: [[ClassCounts; 4]; 2],
 }
 
 struct Prefilling {
@@ -970,6 +1024,7 @@ impl<B: Backend> Engine<B> {
             learn: false,
             frozen_margin: Mode::ALL.map(|_| MarginTable::measured(MARGIN_PRIOR_WEIGHT)),
             round_cost,
+            idle_relax: None,
             make_drafter,
             active: Vec::new(),
             prefilling: std::collections::VecDeque::new(),
@@ -986,6 +1041,8 @@ impl<B: Backend> Engine<B> {
             prefix: None,
             budget_clip: true,
             budget_stats: BudgetStats::default(),
+            copy_hybrid: None,
+            copy_class: Default::default(),
         }
     }
 
@@ -1010,6 +1067,26 @@ impl<B: Backend> Engine<B> {
         self
     }
 
+    /// A stream the budget has stopped drafting forgets what stopped it by `factor` a round (0 to 1; the default is its curve's own decay, 0.9: a
+    /// retry after about ten rounds). A drafter that is cheap to be wrong about wants a slower fade, so that a stream whose drafts keep missing
+    /// is retried rarely: a retry costs more than a serial round. Replies are the same bytes whatever the factor.
+    pub fn with_idle_relax(mut self, factor: f64) -> Self {
+        assert!(factor > 0.0 && factor <= 1.0, "an idle relax factor is in (0, 1]");
+        self.idle_relax = Some(factor);
+        self
+    }
+
+    /// Choose, per round and stream, between the block drafter's draft and a copy of the stream's own text (the longest earlier match of
+    /// its last `min_match` tokens), by expected committed tokens per millisecond of the whole round: a copy draft is host-side and costs
+    /// the draft round nothing, so a round in which every stream copies skips the block drafter's proposal. The copy's acceptance is learnt
+    /// by sampling mode and match length. Only on the `Plan` policy; replies are the same bytes (every draft is verified against the
+    /// target's own samples).
+    pub fn with_copy_hybrid(mut self, h: CopyHybrid) -> Self {
+        assert!(h.min_match > 0, "a copy match is at least one token");
+        self.copy_hybrid = Some(h);
+        self
+    }
+
     /// Verify draft TREES: each round the drafter's lattice becomes a best-first tree per stream, the rows are shared among streams by
     /// expected tokens per millisecond (`gb_sched::plan_trees`), the window is a tree (`Backend::step_tree`) and the accepted path is
     /// committed (`Backend::commit_path`). Only takes effect on a backend that `supports_trees`; the others keep chains. Replies are byte
@@ -1028,6 +1105,17 @@ impl<B: Backend> Engine<B> {
     /// tables frozen in `gb_spec::measured` (the default). Learning adapts to a workload the GB10 session did not cover, and it
     /// makes the number of drafts a request is offered depend on what the server ran before it (never what text it gets): with it
     /// off, the speculation counters of a request are a function of the request.
+    /// Price the draft from a MEASURED survival curve instead of the class prior (`survival[j]`: the conditional acceptance at position
+    /// `j` of the drafter this engine runs, from its own record), as 200 pseudo-rounds in both sampling modes. A drafter whose survival does
+    /// not collapse with depth (a trained block drafter at 0.68-0.76 flat) is then planned at the depth its curve pays for; the pack's own
+    /// 0.15-0.4 curve stays the default for everything else.
+    pub fn with_draft_survival(mut self, survival: &[f64]) -> Self {
+        for m in 0..2 {
+            self.spec.class[m].seed(survival, 200.0);
+        }
+        self
+    }
+
     pub fn with_learning(mut self, on: bool) -> Self {
         self.learn = on;
         self
@@ -1086,10 +1174,11 @@ impl<B: Backend> Engine<B> {
         self.policy
     }
 
-    /// The class priors of the conditional acceptance by position, per sampling mode, from what the engine has counted so far.
+    /// The class priors of the conditional acceptance by position, per sampling mode, from what the engine has counted so far (`SpecStats::class`:
+    /// the counters fade in rounds that draft nothing, so a class that prose has stopped drafting is tried again).
     fn priors(&self) -> [[f64; MAX_POSITIONS]; 2] {
         if self.learn {
-            Mode::ALL.map(|m| conditional_prior(&self.spec.mode_total(m), PRIOR_MIN_TRIALS, 0.5, 0.9))
+            Mode::ALL.map(|m| self.spec.class[m as usize].prior(PRIOR_MIN_TRIALS, 0.5, 0.9))
         } else {
             gb_spec::measured::CLASS_PRIOR
         }
@@ -1655,6 +1744,7 @@ impl<B: Backend> Engine<B> {
             emitted: 0,
             tree_cal: Calibration::new(0.9),
             copy: None,
+            copy_curve: AcceptCurve::new(0.9),
             kept_depth: 0,
             last_level_kept: false,
             budget: p.budget,
@@ -2001,6 +2091,108 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// [`Backend::chained_round`] for the active sequences: the base rows (the token not yet fed), the draft counts the `Plan` budget fixed,
+    /// and the answer checked against them. `Ok(None)`: the backend does not chain this round, nothing was started.
+    fn chained_round(
+        &mut self,
+        ask_max: &[usize],
+        host: &[Vec<u32>],
+        cand: usize,
+        greedy: &[bool],
+    ) -> Result<Option<(Vec<Proposal>, Vec<Vec<RowOutput>>)>, StepError> {
+        // a stream whose drafts the host holds (`host[i]`: a copy of its own text) rides the window with them as they are: the backend drafts
+        // for the others and answers no drafts for these
+        let base: Vec<RowRequest> = self
+            .active
+            .iter()
+            .zip(host)
+            .map(|(s, h)| {
+                let mut tokens = vec![*s.tokens.last().unwrap()];
+                tokens.extend_from_slice(h);
+                RowRequest { slot: s.slot, tokens, first_position: (s.tokens.len() - 1) as u64 }
+            })
+            .collect();
+        let Some(out) = self.backend.chained_round(&base, ask_max, cand, greedy) else { return Ok(None) };
+        if let Some(m) = self.backend_fault()? {
+            return Err(StepError::Backend(m));
+        }
+        if out.drafts.len() != base.len() || out.rows.len() != base.len() {
+            return Err(StepError::BackendShape(format!(
+                "a chained round answered {} draft lists and {} row lists for {} requests",
+                out.drafts.len(),
+                out.rows.len(),
+                base.len()
+            )));
+        }
+        for (i, d) in out.drafts.iter().enumerate() {
+            if d.len() > ask_max[i] {
+                return Err(StepError::BackendShape(format!("request {i}: {} drafts of {} asked", d.len(), ask_max[i])));
+            }
+        }
+        let proposals = out.drafts.into_iter().map(|tokens| Proposal { tokens, ..Default::default() }).collect();
+        Ok(Some((proposals, out.rows)))
+    }
+
+    /// Each stream's copy draft: the match length and the continuation of the longest earlier occurrence of its last `min_match` tokens (at
+    /// most `maxes[i]` tokens), `None` for a stream that may not draft or has no match.
+    fn copy_candidates(&mut self, min_match: usize, maxes: &[usize]) -> Vec<Option<(usize, Vec<u32>)>> {
+        self.active
+            .iter_mut()
+            .zip(maxes)
+            .map(|(s, &max)| {
+                if max == 0 {
+                    return None;
+                }
+                // the index is over the first 8 tokens of a match (fewer when the hybrid asks for shorter matches): the length is the match's
+                let cd = s.copy.get_or_insert_with(|| CopyDrafter::new(min_match.min(8), 7));
+                let (m, tokens) = cd.propose_after(&s.tokens, &[], max);
+                (m >= min_match && !tokens.is_empty()).then_some((m, tokens))
+            })
+            .collect()
+    }
+
+    /// The round's plan when some streams have a copy draft: every choice of which of them copy (the others keep the block drafter), each
+    /// planned with the copy drafts' rows free of the draft round, and the choice with the best expected tokens per millisecond of the
+    /// whole round (by [`COPY_MARGIN`] over the block drafter alone). Returns the allocation and which streams copy.
+    fn plan_copy_hybrid(&self, demands: &[Demand], cands: &[Option<(usize, Vec<u32>)>]) -> (Vec<usize>, Vec<bool>) {
+        let n = demands.len();
+        let mut eligible: Vec<usize> = (0..n).filter(|&i| cands[i].is_some()).collect();
+        if eligible.len() > COPY_MAX_ELIGIBLE {
+            eligible.sort_by_key(|&i| std::cmp::Reverse(cands[i].as_ref().map_or(0, |c| c.0)));
+            eligible.truncate(COPY_MAX_ELIGIBLE);
+            eligible.sort_unstable();
+        }
+        let copy_demands: Vec<Demand> = eligible
+            .iter()
+            .map(|&i| {
+                let (s, (m, tokens)) = (&self.active[i], cands[i].as_ref().expect("an eligible stream has a copy draft"));
+                let b = copy_bucket(*m);
+                let prior = self.copy_class[s.mode as usize][b].prior(COPY_MIN_TRIALS, COPY_COLD_FIRST[b], COPY_COLD_FADE);
+                Demand::from_conditional(&s.copy_curve.curve(&prior, PRIOR_WEIGHT), tokens.len()).with_kv_tokens(s.tokens.len() as u64)
+            })
+            .collect();
+        let rows = self.cfg.max_rows;
+        let plan = |d: &[Demand], free: &[bool]| plan_round_free(&self.round_cost, d, free, rows, DraftCharge::Planned);
+        let base = plan(demands, &vec![false; n]);
+        let mut best = (base.tokens / base.ms, base.alloc, vec![false; n]);
+        for mask in 1u32..(1 << eligible.len()) {
+            let mut d = demands.to_vec();
+            let mut free = vec![false; n];
+            for (b, &i) in eligible.iter().enumerate() {
+                if mask >> b & 1 == 1 {
+                    d[i] = copy_demands[b];
+                    free[i] = true;
+                }
+            }
+            let p = plan(&d, &free);
+            let rate = p.tokens / p.ms;
+            if rate > best.0 * COPY_MARGIN {
+                best = (rate, p.alloc, free);
+            }
+        }
+        (best.1, best.2)
+    }
+
     fn decode_round(&mut self) -> Result<bool, StepError> {
         if self.active.is_empty() {
             return Ok(false);
@@ -2008,6 +2200,7 @@ impl<B: Backend> Engine<B> {
         if self.verifies_trees() {
             return self.decode_round_trees();
         }
+        round_trace::begin();
         let maxes: Vec<usize> = self
             .active
             .iter()
@@ -2024,6 +2217,16 @@ impl<B: Backend> Engine<B> {
                 }
             })
             .collect();
+        // the copy hybrid: each stream's copy of its own text, when it has one (`Plan` only); `host[i]` are the drafts that ride the window
+        // as the host has them, `copy_src[i]` the match bucket of a stream whose round is a copy round
+        let n_active = self.active.len();
+        let hybrid = self.copy_hybrid.filter(|_| self.policy == BudgetPolicy::Plan);
+        let cands: Vec<Option<(usize, Vec<u32>)>> = match hybrid {
+            Some(h) => self.copy_candidates(h.min_match, &maxes),
+            None => vec![None; n_active],
+        };
+        let mut host: Vec<Vec<u32>> = vec![Vec::new(); n_active];
+        let mut copy_src: Vec<Option<usize>> = vec![None; n_active];
         // How many drafts to ask of the drafter for each stream. `Plan` decides this now, from measured acceptance and the cost of
         // the draft itself, so a short plan saves draft work; the others ask for everything and trim after the draft has run.
         let priors = if self.policy == BudgetPolicy::Legacy { None } else { Some(self.priors()) };
@@ -2034,6 +2237,18 @@ impl<B: Backend> Engine<B> {
         let ask_max: Vec<usize> = if self.policy.plans_before_the_draft() {
             let demands: Vec<Demand> = self.active.iter().zip(&maxes).map(|(s, &m)| curve_demands(s, m)).collect();
             let alloc = plan_round(&self.round_cost, &demands, self.cfg.max_rows, false).alloc;
+            let alloc = if hybrid.is_some() && cands.iter().any(Option::is_some) {
+                let (alloc, use_copy) = self.plan_copy_hybrid(&demands, &cands);
+                for (i, c) in cands.iter().enumerate() {
+                    if let (true, true, Some((m, tokens))) = (use_copy[i], alloc[i] > 0, c) {
+                        host[i] = tokens[..alloc[i]].to_vec();
+                        copy_src[i] = Some(copy_bucket(*m));
+                    }
+                }
+                alloc.iter().zip(&copy_src).map(|(&a, c)| if c.is_some() { 0 } else { a }).collect()
+            } else {
+                alloc
+            };
             if self.policy == BudgetPolicy::Scored {
                 // the plan picked the streams worth a draft round; the drafter is asked for all it has and its scores do the trimming
                 alloc.iter().zip(&maxes).map(|(&a, &m)| if a > 0 { m } else { 0 }).collect()
@@ -2045,31 +2260,58 @@ impl<B: Backend> Engine<B> {
         };
         // one backend call for every sequence that wants drafts, so a drafter that batches reads its weights once
         let asks: Vec<usize> = (0..self.active.len()).filter(|&i| ask_max[i] > 0).collect();
+        let vocab = self.backend.vocab_size();
+        let cand = self.active.iter().map(|s| s.req.sampling.candidate_count(vocab)).max().unwrap();
+        // the backend may verify all-greedy windows on the device (fewer readback bytes); the flag of
+        // each request is exactly "samples at temperature 0" and a backend must ignore it if it cannot
+        let greedy: Vec<bool> = self.active.iter().map(|s| s.req.sampling.temperature == 0.0).collect();
+        round_trace::mark("plan0");
         let t_draft = Instant::now();
-        let native = {
-            let reqs: Vec<ProposeRequest> = asks
-                .iter()
-                .map(|&i| {
-                    let s = &self.active[i];
-                    ProposeRequest { slot: s.slot, tokens: &s.tokens, sampling: &s.req.sampling, max: ask_max[i] }
-                })
-                .collect();
-            self.backend.propose_batch_scored(&reqs)
+        // The `Plan` budget fixed every stream's draft count before the draft; a backend that can run the draft and its window as one chain
+        // (no host wait between them) takes the round whole. It answers for the window too: its time is the round's verify time.
+        let chained = if self.policy == BudgetPolicy::Plan && !asks.is_empty() {
+            self.chained_round(&ask_max, &host, cand, &greedy)?
+        } else {
+            None
         };
-        // a recoverable drafting error only costs this round its native drafts (the sequences' own drafters fill in; drafts
-        // never change what is emitted); a fatal one stops the engine
-        self.backend_fault()?;
-        let mut proposals: Vec<Proposal> = vec![Proposal::default(); self.active.len()];
-        for (&i, d) in asks.iter().zip(native) {
-            let s = &mut self.active[i];
-            proposals[i] = match d {
-                Some(d) => d,
-                None => Proposal { tokens: s.drafter.propose(&s.tokens, &s.req.sampling, ask_max[i]), ..Default::default() },
-            };
+        let chain_ns = chained.as_ref().map(|_| t_draft.elapsed().as_nanos() as u64);
+        let (mut proposals, draft_ns, spent_draft_ms, mut chain_rows) = match chained {
+            Some((proposals, rows)) => (proposals, 0u64, 0.0f64, Some(rows)),
+            None => {
+                let native = {
+                    let reqs: Vec<ProposeRequest> = asks
+                        .iter()
+                        .map(|&i| {
+                            let s = &self.active[i];
+                            ProposeRequest { slot: s.slot, tokens: &s.tokens, sampling: &s.req.sampling, max: ask_max[i] }
+                        })
+                        .collect();
+                    self.backend.propose_batch_scored(&reqs)
+                };
+                // a recoverable drafting error only costs this round its native drafts (the sequences' own drafters fill in; drafts
+                // never change what is emitted); a fatal one stops the engine
+                self.backend_fault()?;
+                let mut proposals: Vec<Proposal> = vec![Proposal::default(); self.active.len()];
+                for (&i, d) in asks.iter().zip(native) {
+                    let s = &mut self.active[i];
+                    proposals[i] = match d {
+                        Some(d) => d,
+                        None => Proposal { tokens: s.drafter.propose(&s.tokens, &s.req.sampling, ask_max[i]), ..Default::default() },
+                    };
+                }
+                round_trace::mark("proposed");
+                let draft_ns = t_draft.elapsed().as_nanos() as u64;
+                // what the draft that ran is modelled to have cost: a decision made after it holds the round to its whole-round rate
+                let spent_draft_ms = self.round_cost.draft_ms(asks.len(), proposals.iter().map(|p| p.tokens.len()).sum());
+                (proposals, draft_ns, spent_draft_ms, None)
+            }
+        };
+        // the copy drafts ride as the host holds them (the block drafter was not asked for these streams)
+        for (p, h) in proposals.iter_mut().zip(&host) {
+            if !h.is_empty() {
+                p.tokens = h.clone();
+            }
         }
-        let draft_ns = t_draft.elapsed().as_nanos() as u64;
-        // what the draft that ran is modelled to have cost: a decision made after it holds the round to its whole-round rate
-        let spent_draft_ms = self.round_cost.draft_ms(asks.len(), proposals.iter().map(|p| p.tokens.len()).sum());
         // the margin model's probability for each pick (the `Margin` policy), kept to score the model against what lands
         let mut margin_preds: Vec<Vec<f64>> = vec![Vec::new(); self.active.len()];
         let alloc: Vec<usize> = match self.policy {
@@ -2131,14 +2373,14 @@ impl<B: Backend> Engine<B> {
                 RowRequest { slot: s.slot, tokens, first_position: (s.tokens.len() - 1) as u64 }
             })
             .collect();
-        let vocab = self.backend.vocab_size();
-        let cand = self.active.iter().map(|s| s.req.sampling.candidate_count(vocab)).max().unwrap();
-        // the backend may verify all-greedy windows on the device (fewer readback bytes); the flag of
-        // each request is exactly "samples at temperature 0" and a backend must ignore it if it cannot
-        let greedy: Vec<bool> = self.active.iter().map(|s| s.req.sampling.temperature == 0.0).collect();
+        round_trace::mark("planned");
         let t_verify = Instant::now();
-        let outs = self.backend.step_verified(&reqs, cand, &greedy);
-        let verify_ns = t_verify.elapsed().as_nanos() as u64;
+        let outs = match chain_rows.take() {
+            Some(rows) => rows,
+            None => self.backend.step_verified(&reqs, cand, &greedy),
+        };
+        let verify_ns = chain_ns.unwrap_or_else(|| t_verify.elapsed().as_nanos() as u64);
+        round_trace::mark("verified");
         // the backend's own account of the step comes first: a step that reported an error has no usable rows
         if let Some(m) = self.backend_fault()? {
             return Err(StepError::Backend(m));
@@ -2166,8 +2408,13 @@ impl<B: Backend> Engine<B> {
         let streams = reqs.len();
         let rows: usize = reqs.iter().map(|r| r.tokens.len()).sum();
         let mut commit_ns = 0u64;
-        for ((((mut s, req), samples), prop), preds) in
-            std::mem::take(&mut self.active).into_iter().zip(&reqs).zip(all_samples).zip(&proposals).zip(&margin_preds)
+        for (((((mut s, req), samples), prop), preds), (src, cand)) in std::mem::take(&mut self.active)
+            .into_iter()
+            .zip(&reqs)
+            .zip(all_samples)
+            .zip(&proposals)
+            .zip(&margin_preds)
+            .zip(copy_src.iter().zip(&cands))
         {
             if fatal.is_some() {
                 still.push(s); // the engine is stopping: leave the rest as they were
@@ -2194,25 +2441,45 @@ impl<B: Backend> Engine<B> {
                     a = j;
                 }
             }
-            s.stats.update(drafts.len(), a);
-            if drafts.is_empty() {
-                // a stream budgeted no drafts learns nothing from this round: every estimate that could keep it at zero drifts back
-                // to its prior (the legacy rate, the measured curve and the margin model's calibration)
-                s.stats.relax();
-                s.curve.relax();
-                s.cal.relax();
+            if let Some(bucket) = *src {
+                // a copy round: what it learns is the copy drafter's acceptance at this match length, and nothing of the block drafter's
+                self.copy_class[s.mode as usize][bucket].record(drafts.len(), a);
+                s.copy_curve.update(drafts.len(), a);
+                self.spec.copy[s.mode as usize].record(drafts.len(), drafts.len(), a);
+            } else {
+                s.stats.update(drafts.len(), a);
+                if drafts.is_empty() {
+                    // a stream budgeted no drafts learns nothing from this round: every estimate that could keep it at zero drifts back
+                    // to its prior (the legacy rate, the measured curve and the margin model's calibration)
+                    s.stats.relax();
+                    match self.idle_relax {
+                        Some(f) => s.curve.relax_by(f),
+                        None => s.curve.relax(),
+                    }
+                    s.cal.relax();
+                }
+                s.cal.update(preds, drafts.len(), a);
+                s.curve.update(drafts.len(), a);
+                self.spec.record(
+                    s.mode,
+                    streams,
+                    prop.tokens.len(),
+                    &prop.conf[..prop.conf.len().min(drafts.len())],
+                    &prop.margin[..prop.margin.len().min(drafts.len())],
+                    drafts.len(),
+                    a,
+                );
+                // the copy draft this stream had and did not use is tested for free by the samples the round has: row j's sample is the
+                // target's own token after the first j drafts of the block, so it tests the copy's token j for every j up to `a` (the
+                // block's accepted run); what lies past it was conditioned on a different text. Without this a copy that is priced too low
+                // would never run again, and never be seen to be right
+                if let Some((m, copy)) = cand {
+                    let tested = copy.len().min(a + 1);
+                    let hit = copy.iter().zip(&samples).take(tested).take_while(|(c, t)| c == t).count();
+                    self.copy_class[s.mode as usize][copy_bucket(*m)].record(tested, hit);
+                    s.copy_curve.update(tested, hit);
+                }
             }
-            s.cal.update(preds, drafts.len(), a);
-            s.curve.update(drafts.len(), a);
-            self.spec.record(
-                s.mode,
-                streams,
-                prop.tokens.len(),
-                &prop.conf[..prop.conf.len().min(drafts.len())],
-                &prop.margin[..prop.margin.len().min(drafts.len())],
-                drafts.len(),
-                a,
-            );
             s.out.rounds += 1;
             s.out.drafted += drafts.len() as u64;
             s.out.accepted += a as u64;
@@ -2245,6 +2512,8 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
+        round_trace::mark("accepted");
+        round_trace::end(streams, rows);
         self.spec.phases.record(streams, rows, asks.len(), draft_ns, verify_ns, commit_ns);
         self.active = still;
         match fatal {

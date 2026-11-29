@@ -1,7 +1,7 @@
 //! `rexl3-serve`: the OpenAI-compatible server (`gb-serve` is kept as an alias for one release).
 //!
 //!     rexl3-serve --model DIR [--draft DIR] [--port 8889] [--host 127.0.0.1] [--max-model-len 262144]
-//!                 [--served-model-name NAME] [--backend mock|cuda] [--slots 8] [--spec auto|mtp|copy|none] [--no-drafts] [--allow-unvalidated-pack]
+//!                 [--served-model-name NAME] [--backend mock|cuda] [--slots 8] [--spec auto|mtp|dspark|copy|none] [--no-drafts] [--allow-unvalidated-pack]
 //!                 [--chat-format ID] [--verify-pack] [--no-spec-tree] [--queue-depth 64] [--queue-timeout 300] [--shutdown-grace 8]
 //!                 [--header-read-timeout 30]
 //!                 [--prefix-cache on|off] [--prefix-cache-mib N]
@@ -64,8 +64,10 @@ struct Args {
     /// `--slots` was not given: `slots` is the default and a family that cannot hold it boots with the most it can (`ServeOptions::slots_auto`).
     slots_auto: bool,
     drafting: bool,
-    /// `--spec auto|mtp|copy|none` (`none` is `--no-drafts`).
+    /// `--spec auto|mtp|dspark|copy|none` (`none` is `--no-drafts`).
     spec: gb_model::serve::SpecMode,
+    /// `--spec` was given: a family default for the drafter applies only when it was not.
+    spec_given: bool,
     prefill_chunk: usize,
     window_rows: usize,
     kv_tokens: Option<usize>,
@@ -180,6 +182,7 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         slots_auto: true,
         drafting: true,
         spec: gb_model::serve::SpecMode::Auto,
+        spec_given: false,
         prefill_chunk: 4096,
         window_rows: gb_model::forward::WINDOW_ROWS,
         kv_tokens: None,
@@ -262,7 +265,10 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.slots_auto = false;
             }
             "--no-drafts" => a.drafting = false,
-            "--spec" => a.spec = val("--spec")?.parse()?,
+            "--spec" => {
+                a.spec = val("--spec")?.parse()?;
+                a.spec_given = true;
+            }
             "--prefill-chunk" => {
                 a.prefill_chunk = val("--prefill-chunk")?.parse().map_err(|_| "--prefill-chunk must be a number")?
             }
@@ -815,6 +821,77 @@ fn apply_family_defaults(a: &mut Args) {
             }
         }
     }
+    if family.id() == "inkling2" {
+        // the family keeps its global layers' KV in int8 pages only: the default, and the gate refuses any other value by name
+        if std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none() {
+            std::env::set_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV, gb_cuda::nemotron_attn::KvDtype::Int8.name());
+        }
+        // four long-context lanes, each admitted at its whole window
+        if a.slots_auto {
+            a.slots = 4;
+        }
+        for alias in ["inkling2", "inkling-2-small", "Inkling-2-Small-EXL3-4bpw", "0xSero/Inkling-2-Small-EXL3-4bpw", "default"] {
+            if a.name != alias && !a.model_aliases.iter().any(|s| s == alias) {
+                a.model_aliases.push(alias.to_string());
+            }
+        }
+        if a.max_model_len > 524_288 {
+            // a prompt of a million tokens prefills for tens of minutes
+            for t in [&mut a.request_timeout_secs, &mut a.prefill_budget_secs, &mut a.decision_timeout_secs] {
+                if *t == 1800 {
+                    *t = 14_400;
+                }
+            }
+            if a.queue_timeout_secs == 300 {
+                a.queue_timeout_secs = 14_400;
+            }
+        }
+        // a follower that loaded its shard before rank 0 hears nothing until rank 0's own load ends (tens of seconds apart on a
+        // node whose page cache is cold), and one prefill slice at a million tokens is silent for seconds: the group is lost by the
+        // collective's health probe and the links' EOF, not by a 15 s silence (DeepSeek-V4.1's long-context rule)
+        if let Some(tp) = &mut a.tp {
+            if tp.peer_timeout < Duration::from_secs(14_400) {
+                tp.peer_timeout = Duration::from_secs(14_400);
+            }
+        }
+    }
+    if family.id() == "inkling2_loop" {
+        // the family keeps its global visits' KV in int8 pages only: the default, and the engine refuses any other value by name
+        if std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none() {
+            std::env::set_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV, gb_cuda::nemotron_attn::KvDtype::Int8.name());
+        }
+        // the pack's block drafter is built: it is the default drafter. An explicit `--spec auto|copy|dspark|none` (and `--no-drafts`) is the
+        // operator's and passes through untouched; the engine refuses `mtp` by name (this pack has a block drafter, not an MTP head)
+        if !a.spec_given {
+            a.spec = gb_model::serve::SpecMode::Dspark;
+        }
+        // four long-context lanes, each admitted at its whole window
+        if a.slots_auto {
+            a.slots = 4;
+        }
+        if a.max_model_len > 524_288 {
+            // a prompt of a million tokens prefills for a long time (one cold 1,048,576-token prefill ran past the 1,800 s request timeout)
+            for t in [&mut a.request_timeout_secs, &mut a.prefill_budget_secs, &mut a.decision_timeout_secs] {
+                if *t == 1800 {
+                    *t = 14_400;
+                }
+            }
+            if a.queue_timeout_secs == 300 {
+                a.queue_timeout_secs = 14_400;
+            }
+        }
+        for alias in [
+            "inkling2-mini",
+            "inkling-2-mini",
+            "Inkling-2-Mini-SAGE-REXL3-4.23bpw",
+            "vcruz305/Inkling-2-Mini-SAGE-REXL3-4.23bpw",
+            "default",
+        ] {
+            if a.name != alias && !a.model_aliases.iter().any(|s| s == alias) {
+                a.model_aliases.push(alias.to_string());
+            }
+        }
+    }
     if a.vision && plan.unbuilt_vision().is_some() {
         eprintln!("rexl3 event=vision_disabled family={} reason=tower_not_built", family.id());
         a.vision = false;
@@ -833,7 +910,7 @@ async fn serve_main() {
             if !e.is_empty() {
                 eprintln!("error: {e}");
             }
-            eprintln!("usage: rexl3-serve --model DIR [--draft DIR] [--port 8889] [--host 127.0.0.1] [--max-model-len N] [--served-model-name NAME] [--backend mock|cuda] [--slots N (default 8; fewer when the box holds fewer, unless the flag is given)] [--spec auto|mtp|copy|none] [--no-drafts] [--default-max-tokens N (0 = whole window)] [--default-thinking off|template (default off: a request that names neither enable_thinking nor reasoning_effort does not think; template: the chat template's own default)] [--default-reasoning-effort LEVEL (a request that names no effort and does not turn thinking off gets this level; a request that names an effort or sets enable_thinking false keeps its own)] [--reasoning-unverified (offer declared reasoning controls the template check refuses)] [--kv-tokens N] [--kv-headroom-tokens N (0)] [--prefill-chunk N] [--window-rows N (up to 128)] [--no-vision] [--kv-dtype fp16|int8|q4 (Nemotron: fp16, the default and the qualified one, or int8; DeepSeek-V4.1: fp16 or q4, a 4-bit compressed plane and indexer keys, see crates/cuda/src/dsv4_kvq4.rs; int8 experimental: not qualified for v0.1.0 (the 1M NIAH, task-level recall and two-node exactness-at-depth checks are pending))] [--max-image-tokens N] [--no-video] [--max-video-frames N (32)] [--max-video-tokens N (4096)] [--video-pruning-rate Q (0 = off)] [--video-evs-strict] [--chat-format ID] [--allow-unvalidated-pack] [--intervention DIR (refused: not applied in this build)] [--verify-pack] [--no-spec-tree] [--prefix-cache on|off] [--prefix-cache-mib N] [--tp-ranks N (2 or more) --tp-rank 0..N-1 --tp-peer HOST:PORT (rank 0's rendezvous address, the same on every rank; REXL3_TP_RANKS, REXL3_TP_RANK, REXL3_TP_PEER) [--tp-connect-timeout SECS (default 900)] [--tp-ready-timeout SECS (default 1800)] [--tp-peer-timeout SECS (default 15)]] [--queue-depth N] [--queue-timeout SECS] [--request-timeout SECS (default 1800)] [--write-stall SECS (default 30)] [--heartbeat-stale-secs SECS (default 60)] [--loading-budget SECS (default 1800)] [--prefill-budget SECS (default 1800)] [--header-read-timeout SECS (default 30)] [--shutdown-grace SECS] [--unready-after N] [--exit-after N] [--mock SPEC (test only)]");
+            eprintln!("usage: rexl3-serve --model DIR [--draft DIR] [--port 8889] [--host 127.0.0.1] [--max-model-len N] [--served-model-name NAME] [--backend mock|cuda] [--slots N (default 8; fewer when the box holds fewer, unless the flag is given)] [--spec auto|mtp|dspark|copy|none] [--no-drafts] [--default-max-tokens N (0 = whole window)] [--default-thinking off|template (default off: a request that names neither enable_thinking nor reasoning_effort does not think; template: the chat template's own default)] [--default-reasoning-effort LEVEL (a request that names no effort and does not turn thinking off gets this level; a request that names an effort or sets enable_thinking false keeps its own)] [--reasoning-unverified (offer declared reasoning controls the template check refuses)] [--kv-tokens N] [--kv-headroom-tokens N (0)] [--prefill-chunk N] [--window-rows N (up to 128)] [--no-vision] [--kv-dtype fp16|int8|q4 (Nemotron: fp16, the default and the qualified one, or int8; DeepSeek-V4.1: fp16 or q4, a 4-bit compressed plane and indexer keys, see crates/cuda/src/dsv4_kvq4.rs; int8 experimental: not qualified for v0.1.0 (the 1M NIAH, task-level recall and two-node exactness-at-depth checks are pending))] [--max-image-tokens N] [--no-video] [--max-video-frames N (32)] [--max-video-tokens N (4096)] [--video-pruning-rate Q (0 = off)] [--video-evs-strict] [--chat-format ID] [--allow-unvalidated-pack] [--intervention DIR] [--verify-pack] [--no-spec-tree] [--prefix-cache on|off] [--prefix-cache-mib N] [--tp-ranks N (2 or more) --tp-rank 0..N-1 --tp-peer HOST:PORT (rank 0's rendezvous address, the same on every rank; REXL3_TP_RANKS, REXL3_TP_RANK, REXL3_TP_PEER) [--tp-connect-timeout SECS (default 900)] [--tp-ready-timeout SECS (default 1800)] [--tp-peer-timeout SECS (default 15)]] [--queue-depth N] [--queue-timeout SECS] [--request-timeout SECS (default 1800)] [--write-stall SECS (default 30)] [--heartbeat-stale-secs SECS (default 60)] [--loading-budget SECS (default 1800)] [--prefill-budget SECS (default 1800)] [--header-read-timeout SECS (default 30)] [--shutdown-grace SECS] [--unready-after N] [--exit-after N] [--mock SPEC (test only)]");
             eprintln!("       Resource defaults: --max-body-mib 64 --max-total-request-mib 128 --max-json-nodes 300000 --max-json-depth 128 --max-rendered-prompt-mib (16 bytes per --max-model-len token, at least 1; 4 for 262144) --preparation-concurrency 2 --preparation-queue 64 --processing-reserve-mib (2048, or the price of one prompt at the rendered cap, 448 bytes a byte, when that is more); --model-alias NAME (repeatable). TLS/auth belongs at the loopback proxy, not a secret argv flag.");
             eprintln!("image flags: --image-urls off|on (default off; security review required); --image-url-max-bytes N (10485760 max); --image-url-connect-timeout SEC (10); --image-url-total-timeout SEC (30); --image-preparation-bytes N (2147483648); --image-retained-bytes N (134217728); --image-preparation-workers N (2); --image-preparation-backlog N (64); --image-preparation-wait SEC (300); --image-preparation-deadline SEC (1800)");
             eprintln!("       rexl3-serve --version");
@@ -1125,6 +1202,8 @@ fn fail(msg: &str) -> ! {
 
 #[cfg(test)]
 mod tests {
+    /// Tests that set process environment variables (the KV dtype) take this lock.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::*;
 
     #[test]
@@ -1405,5 +1484,66 @@ mod tests {
         assert_eq!(a1m.decision_timeout_secs, 14_400);
         assert_eq!(a1m.queue_timeout_secs, 14_400);
         std::env::remove_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV);
+    }
+
+    #[test]
+    fn inkling2_loop_bare_model_flag_applies_int8_kv_four_lanes_the_block_drafter_and_aliases() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/inkling2_loop");
+        std::env::remove_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV);
+        let mut a = parse_from(["--model", dir.to_str().unwrap()].into_iter().map(String::from)).unwrap();
+        assert_eq!((a.spec, a.spec_given), (gb_model::serve::SpecMode::Auto, false));
+        apply_family_defaults(&mut a);
+        assert_eq!((a.slots, a.spec), (4, gb_model::serve::SpecMode::Dspark));
+        assert_eq!(std::env::var(gb_cuda::nemotron_attn::KV_DTYPE_ENV).as_deref(), Ok("int8"));
+        assert!(a.vision, "the Mini's tower is built: vision stays on unless --no-vision");
+        for alias in ["inkling2-mini", "Inkling-2-Mini-SAGE-REXL3-4.23bpw", "default"] {
+            assert!(a.name == alias || a.model_aliases.iter().any(|s| s == alias), "missing alias {alias}");
+        }
+        // a million-token window raises the four timeouts the way the Small's and DeepSeek's do; an explicit value is the operator's
+        let mut c = parse_from(["--model", dir.to_str().unwrap(), "--max-model-len", "1048576"].into_iter().map(String::from)).unwrap();
+        apply_family_defaults(&mut c);
+        assert_eq!(
+            (c.request_timeout_secs, c.prefill_budget_secs, c.decision_timeout_secs, c.queue_timeout_secs),
+            (14_400, 14_400, 14_400, 14_400)
+        );
+        let mut d = parse_from(
+            ["--model", dir.to_str().unwrap(), "--max-model-len", "1048576", "--request-timeout", "900"].into_iter().map(String::from),
+        )
+        .unwrap();
+        apply_family_defaults(&mut d);
+        assert_eq!((d.request_timeout_secs, d.prefill_budget_secs), (900, 14_400));
+        // the bootstrap window keeps the defaults
+        assert_eq!((a.request_timeout_secs, a.queue_timeout_secs), (1800, 300));
+        // an explicit slot count is the operator's
+        let mut b = parse_from(["--model", dir.to_str().unwrap(), "--slots", "2"].into_iter().map(String::from)).unwrap();
+        apply_family_defaults(&mut b);
+        assert_eq!(b.slots, 2);
+        std::env::remove_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV);
+    }
+
+    /// Every drafter mode through the real argument parser and the family defaults, to the options the engine is handed: the default is the
+    /// block drafter, and an explicit `--spec` (`auto` included, which used to be coerced to `none`) or `--no-drafts` is untouched.
+    #[test]
+    fn the_minis_spec_default_is_the_block_drafter_and_every_explicit_mode_passes_through() {
+        use gb_model::serve::SpecMode;
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/inkling2_loop");
+        let run = |extra: &[&str]| {
+            let mut args = vec!["--model", dir.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            let mut a = parse_from(args.into_iter().map(String::from)).unwrap();
+            apply_family_defaults(&mut a);
+            let o = serve_options(&a, None);
+            (o.spec, o.drafting)
+        };
+        assert_eq!(run(&[]), (SpecMode::Dspark, true), "the default");
+        assert_eq!(run(&["--spec", "dspark"]), (SpecMode::Dspark, true));
+        assert_eq!(run(&["--spec", "auto"]), (SpecMode::Auto, true), "auto reaches the engine");
+        assert_eq!(run(&["--spec", "copy"]), (SpecMode::Copy, true));
+        assert_eq!(run(&["--spec", "none"]), (SpecMode::None, false));
+        assert_eq!(run(&["--spec", "mtp"]), (SpecMode::Mtp, true), "refused by the engine, not rewritten here");
+        assert_eq!(run(&["--no-drafts"]), (SpecMode::Dspark, false), "--no-drafts switches drafting off whatever the mode");
+        assert_eq!(run(&["--spec", "auto", "--no-drafts"]), (SpecMode::Auto, false));
     }
 }

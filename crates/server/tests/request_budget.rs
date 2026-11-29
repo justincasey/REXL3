@@ -408,12 +408,18 @@ fn endpoint_specific_output_fields_cannot_be_silently_discarded() {
         ("tools", json!([])),
         ("tool_choice", json!("none")),
         ("chat_template_kwargs", json!({"enable_thinking":false})),
-        ("return_token_ids", json!(true)),
     ] {
         let r = post(&s, "/v1/completions", json!({"prompt":[1],"max_tokens":1,field:value}));
         assert_eq!(r.status, 400, "{field}: {}", r.body);
         assert_eq!(r.json()["error"]["param"], field);
     }
+    // a non-streamed completion returns its token ids; a streamed one cannot carry them and refuses by name
+    let r = post(&s, "/v1/completions", json!({"prompt":[1],"max_tokens":2,"return_token_ids":true}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.json()["choices"][0]["token_ids"].is_array(), "{}", r.body);
+    let r = post(&s, "/v1/completions", json!({"prompt":[1],"max_tokens":1,"return_token_ids":true,"stream":true}));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.json()["error"]["param"], "return_token_ids");
     let r = post(&s, "/v1/chat/completions", chat_body(json!({"prompt":"not part of this chat"})));
     assert_eq!(r.status, 400);
     assert_eq!(r.json()["error"]["param"], "prompt");

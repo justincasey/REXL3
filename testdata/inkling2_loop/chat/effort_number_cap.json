@@ -1,0 +1,14 @@
+{
+ "name": "effort_number_cap",
+ "description": "0.99 is the largest",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Think."
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": 0.99
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>Think.<|end_message|>"
+}

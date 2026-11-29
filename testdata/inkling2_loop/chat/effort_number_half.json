@@ -1,0 +1,14 @@
+{
+ "name": "effort_number_half",
+ "description": "a numeric effort prints as Jinja prints the float",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Think."
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": 0.5
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.5<|end_message|><|message_user|><|content_text|>Think.<|end_message|>"
+}

@@ -22,7 +22,7 @@
 //! Pixel parity with libwebp (Pillow's decoder): see `docs/VISION.md`, section "WebP".
 
 use crate::decode::{orient, tiff_orientation, MAX_DECODED_PIXELS};
-use crate::rgb_decode::AlphaPolicy;
+use crate::rgb_decode::{over_checkerboard, AlphaPolicy};
 use crate::{Rgb, VisionError};
 use std::ops::Range;
 
@@ -220,12 +220,23 @@ pub fn decode(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
             }
             let mut buf = pixels(&riff, hd.width, hd.height, false)?;
             drop(riff);
-            if let (AlphaPolicy::CompositeWhite, Some(alpha)) = (policy, alpha) {
-                for (p, &a) in buf.chunks_exact_mut(3).zip(&alpha) {
-                    for x in p {
-                        *x = over_white(*x, a);
+            match (policy, alpha) {
+                (AlphaPolicy::CompositeWhite, Some(alpha)) => {
+                    for (p, &a) in buf.chunks_exact_mut(3).zip(&alpha) {
+                        for x in p {
+                            *x = over_white(*x, a);
+                        }
                     }
                 }
+                (AlphaPolicy::Checkerboard, Some(alpha)) => {
+                    for (i, (p, &a)) in buf.chunks_exact_mut(3).zip(&alpha).enumerate() {
+                        let (x, y) = oriented(hd.orientation, hd.width, hd.height, i);
+                        for c in p {
+                            *c = over_checkerboard(*c, a, x, y);
+                        }
+                    }
+                }
+                _ => {}
             }
             buf
         }
@@ -241,15 +252,19 @@ pub fn decode(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
             }
             let mut buf = pixels(&file, hd.width, hd.height, true)?;
             drop(file);
-            rgba_to_rgb(&mut buf, n, |r, g, b, _| [r, g, b]);
+            rgba_to_rgb(&mut buf, n, |_, r, g, b, _| [r, g, b]);
             buf
         }
         None => {
             let mut buf = pixels(&bytes[..hd.riff_len], hd.width, hd.height, hd.alpha)?;
             if hd.alpha {
-                rgba_to_rgb(&mut buf, n, |r, g, b, a| match policy {
+                rgba_to_rgb(&mut buf, n, |i, r, g, b, a| match policy {
                     AlphaPolicy::Drop => [r, g, b],
                     AlphaPolicy::CompositeWhite => [over_white(r, a), over_white(g, a), over_white(b, a)],
+                    AlphaPolicy::Checkerboard => {
+                        let (x, y) = oriented(hd.orientation, hd.width, hd.height, i);
+                        [over_checkerboard(r, a, x, y), over_checkerboard(g, a, x, y), over_checkerboard(b, a, x, y)]
+                    }
                 });
             }
             buf
@@ -272,10 +287,27 @@ fn pixels(file: &[u8], w: usize, h: usize, want_alpha: bool) -> Result<Vec<u8>, 
     Ok(buf)
 }
 
-/// RGBA -> RGB in place through `f`: pixel i is read before bytes 3i..3i+3 (all at or below 4i+2) are written; then the tail is freed.
-fn rgba_to_rgb(buf: &mut Vec<u8>, n: usize, f: impl Fn(u8, u8, u8, u8) -> [u8; 3]) {
+/// Where source pixel `i` of a `w x h` image lands after EXIF orientation `o` (the inverse of `decode::orient`'s source map): the
+/// checkerboard is laid over the image as delivered, after `exif_transpose`.
+fn oriented(o: u16, w: usize, h: usize, i: usize) -> (usize, usize) {
+    let (sx, sy) = (i % w, i / w);
+    match o {
+        2 => (w - 1 - sx, sy),
+        3 => (w - 1 - sx, h - 1 - sy),
+        4 => (sx, h - 1 - sy),
+        5 => (sy, sx),
+        6 => (h - 1 - sy, sx),
+        7 => (h - 1 - sy, w - 1 - sx),
+        8 => (sy, w - 1 - sx),
+        _ => (sx, sy),
+    }
+}
+
+/// RGBA -> RGB in place through `f(i, r, g, b, a)`: pixel i is read before bytes 3i..3i+3 (all at or below 4i+2) are written; then the
+/// tail is freed.
+fn rgba_to_rgb(buf: &mut Vec<u8>, n: usize, f: impl Fn(usize, u8, u8, u8, u8) -> [u8; 3]) {
     for i in 0..n {
-        let px = f(buf[4 * i], buf[4 * i + 1], buf[4 * i + 2], buf[4 * i + 3]);
+        let px = f(i, buf[4 * i], buf[4 * i + 1], buf[4 * i + 2], buf[4 * i + 3]);
         buf[3 * i..3 * i + 3].copy_from_slice(&px);
     }
     buf.truncate(3 * n);
@@ -443,6 +475,20 @@ mod tests {
         assert!(matches!(header(&b), Err(VisionError::Decode(_))));
         for cut in 0..b.len() {
             let _ = header(&b[..cut]);
+        }
+    }
+
+    #[test]
+    fn oriented_is_the_inverse_of_orient() {
+        let (w, h) = (5usize, 3usize);
+        // each pixel's value is its own index, so `orient` reveals where every source pixel goes
+        let img = Rgb { width: w, height: h, data: (0..w * h).flat_map(|i| [i as u8; 3]).collect() };
+        for o in 1..=8u16 {
+            let out = orient(img.clone(), o);
+            for i in 0..w * h {
+                let (x, y) = oriented(o, w, h, i);
+                assert_eq!(out.data[(y * out.width + x) * 3] as usize, i, "orientation {o}, pixel {i}");
+            }
         }
     }
 

@@ -1,0 +1,12 @@
+{
+ "name": "system_only",
+ "description": "no non-system message: the effort goes at the end",
+ "messages": [
+  {
+   "role": "system",
+   "content": "Only a system prompt."
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Only a system prompt.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+}

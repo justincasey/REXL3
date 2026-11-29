@@ -9,6 +9,7 @@
 pub mod decode;
 pub mod dsv4;
 pub mod glm;
+pub mod inkling2;
 pub mod layout;
 pub mod minicpmv;
 pub mod nemotron;

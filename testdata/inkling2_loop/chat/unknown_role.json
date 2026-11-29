@@ -1,0 +1,15 @@
+{
+ "name": "unknown_role",
+ "description": "an unknown role is refused by name",
+ "messages": [
+  {
+   "role": "developer",
+   "content": "x"
+  }
+ ],
+ "kwargs": {},
+ "error": {
+  "kind": "raised",
+  "message": "Unknown message role: developer"
+ }
+}

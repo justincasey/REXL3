@@ -1,0 +1,33 @@
+{
+ "name": "image_user",
+ "description": "an image part renders one placeholder block; text parts and input_text render as text",
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "What is this?"
+    },
+    {
+     "type": "image_url",
+     "image_url": {
+      "url": "data:image/png;base64,iVBORw0KGgo="
+     }
+    },
+    {
+     "type": "input_image"
+    },
+    {
+     "type": "image"
+    },
+    {
+     "type": "input_text",
+     "text": "end"
+    }
+   ]
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is this?<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>end<|end_message|>"
+}

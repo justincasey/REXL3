@@ -1,0 +1,24 @@
+{
+ "name": "system_after_user",
+ "description": "a later system message is a plain system turn",
+ "messages": [
+  {
+   "role": "system",
+   "content": "a"
+  },
+  {
+   "role": "user",
+   "content": "b"
+  },
+  {
+   "role": "system",
+   "content": "c"
+  },
+  {
+   "role": "user",
+   "content": "d"
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>a<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>b<|end_message|><|message_system|><|content_text|>c<|end_message|><|message_user|><|content_text|>d<|end_message|>"
+}

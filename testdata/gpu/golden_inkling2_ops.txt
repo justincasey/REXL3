@@ -1,0 +1,22 @@
+linear m=1 k=4608 n=1536 Bf16 0a00b2cc86f7f847
+linear m=1 k=4608 n=1536 F32 91857ccc31e214bc
+linear m=1 k=4608 n=1536 F32OfBf16 cfe057006fac823f
+linear m=1 k=4608 n=1536 F32Softcap { cap: 30.0, col_base: 199290, valid: 200058 } bf57eeb6dddbf7ce
+linear m=8 k=4608 n=200 Bf16 e99c57ffa106db23
+linear m=8 k=4608 n=200 F32 357ffa785f3f4928
+linear m=8 k=4608 n=200 F32OfBf16 170bc34d0409065b
+linear m=8 k=4608 n=200 F32Softcap { cap: 30.0, col_base: 199958, valid: 200058 } c4bb70a9fe96bc0c
+linear m=300 k=1536 n=4608 Bf16 8e556c720de3e583
+linear m=300 k=1536 n=4608 F32 1de48d86a76f728b
+linear m=300 k=1536 n=4608 F32OfBf16 a6f2d5e7d1dd411b
+linear m=300 k=1536 n=4608 F32Softcap { cap: 30.0, col_base: 197754, valid: 200058 } b6d8e9e7b4179833
+router rows=1 pick 49267dad0cb2906d wts 045576bd6cf86a5a
+router rows=8 pick 6fbc4c2947446ccc wts 0f5e9659b5f62992
+router rows=200 pick 2834da1da9fa21b0 wts ff8e90d957a8b93d
+mix n=1 nq=1 addend=false 29f7528aa3f2e42d
+mix n=3 nq=3 addend=true 3a37fb844b360859
+mix n=9 nq=1 addend=true 44a692a95c5e0c06
+conv C=4608 y 9f442c38c40e9f19 state 5bab516c646bf48c
+conv C=256 y 0a174d9dc0b29f4b state e444cd1c26f3e514
+vocab topk k=1 vals bcba84f5ee4cb9a9 ids a5df2ba26c3274aa
+vocab topk k=8 vals 25b854eb13bd0f7d ids 5aa06f63119b7789

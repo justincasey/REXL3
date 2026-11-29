@@ -40,10 +40,20 @@ fn nemotron_probe_dir() -> PathBuf {
 #[test]
 fn every_shipped_family_names_a_registered_chat_format() {
     let registry = Registry::global();
-    assert_eq!(registry.families().len(), 8, "a new family needs a config fixture dir listed in this test");
+    assert_eq!(registry.families().len(), 10, "a new family needs a config fixture dir listed in this test");
     let formats = FormatRegistry::builtin();
-    for dir in ["qwen38", "glm53", "qwen_flash_next", "mimo", "nemotron_omni", "minicpmv4_7", "deepseek_v41", "ling31-flash-1019"]
-    {
+    for dir in [
+        "qwen38",
+        "glm53",
+        "qwen_flash_next",
+        "mimo",
+        "nemotron_omni",
+        "minicpmv4_7",
+        "deepseek_v41",
+        "ling31-flash-1019",
+        "inkling2",
+        "inkling2_loop",
+    ] {
         let path = if dir == "nemotron_omni" { nemotron_probe_dir() } else { fixture(dir) };
         let (family, plan) = registry.probe(&path).unwrap_or_else(|e| panic!("{dir}: {e}"));
         assert!(

@@ -456,7 +456,11 @@ pub fn floor_bytes_for_device(floor: u64, integrated: bool) -> u64 {
 /// Refuse settings the kernels cannot honour, before any weight is loaded: an over-wide prefill chunk used to pass startup
 /// and then trip an assert on the engine thread at the first long prompt, leaving a server that answers "engine has shut down".
 pub fn check_options(o: &ServeOptions) -> Result<(), ModelError> {
-    let max_chunk = gb_cuda::attention::MAX_PREFILL_ROWS.min(gb_cuda::gdn::PREFILL_MAX_ROWS);
+    check_options_up_to(o, gb_cuda::attention::MAX_PREFILL_ROWS.min(gb_cuda::gdn::PREFILL_MAX_ROWS))
+}
+
+/// [`check_options`] with the widest prefill chunk the pack's family takes: the generic kernels' 4,096, or the Inkling 2 Mini's own cap (its kernels take 8,192).
+pub fn check_options_up_to(o: &ServeOptions, max_chunk: usize) -> Result<(), ModelError> {
     if o.prefill_chunk == 0 || o.prefill_chunk > max_chunk {
         return Err(ModelError::Config(format!("--prefill-chunk must be between 1 and {max_chunk}, got {}", o.prefill_chunk)));
     }
@@ -719,11 +723,13 @@ pub fn draft_dir_for(spec: SpecMode, dir: Option<PathBuf>) -> Option<PathBuf> {
     dir
 }
 
-/// `--spec mtp` and `--spec copy` name a drafter; a family that does not offer it refuses by name instead of serving with another one (`auto` and
-/// `none` mean whatever the family has, or nothing, and are always allowed).
+/// `--spec mtp`, `--spec dspark` and `--spec copy` name a drafter; a family that does not offer it refuses by name instead of serving with
+/// another one (`auto` and `none` mean whatever the family has, or nothing, and are always allowed).
 fn refuse_unoffered_drafter(plan: &crate::family::FamilyPlan, o: &ServeOptions) -> Result<(), ModelError> {
     let asked = match o.spec {
         SpecMode::Mtp => "mtp",
+        SpecMode::Dspark => "dspark",
+        SpecMode::Dflash2 => "dflash2",
         SpecMode::Copy => "copy",
         SpecMode::Auto | SpecMode::None => return Ok(()),
     };
@@ -794,8 +800,16 @@ pub fn start(o: &ServeOptions) -> Result<Box<dyn ServeEngine>, ModelError> {
 /// [`start`] against a given registry.
 pub fn start_in(registry: &Registry, o: &ServeOptions) -> Result<Box<dyn ServeEngine>, ModelError> {
     refuse_unapplied_intervention(o)?;
-    check_options(o)?;
     let (family, plan) = registry.probe(&o.model_dir)?;
+    let mini = family.id() == "inkling2_loop";
+    check_options_up_to(
+        o,
+        if mini {
+            crate::families::inkling2_loop::engine::PREFILL_ROWS_MAX
+        } else {
+            gb_cuda::attention::MAX_PREFILL_ROWS.min(gb_cuda::gdn::PREFILL_MAX_ROWS)
+        },
+    )?;
     let id = plan.family;
     let missing = plan.missing_components();
     refuse_unsupported_window(family, o)?;
@@ -872,7 +886,9 @@ fn refuse_tensor_parallel(family: &dyn crate::family::ModelFamily, o: &ServeOpti
         )));
     }
     tp.validate_for(family.id(), family.max_tp_ranks()).map_err(ModelError::Config)?;
-    if (want_rank == 0) != (tp.rank == 0) {
+    // `want_rank` 0 is the serving entry point; 1 is the follower entry point, which every rank above 0 of a group takes
+    let right_entry = if want_rank == 0 { tp.rank == 0 } else { tp.rank >= 1 };
+    if !right_entry {
         return Err(ModelError::Config(if want_rank == 0 {
             format!("--tp-rank {} serves no HTTP front end: it follows rank 0 (serve::start_follower)", tp.rank)
         } else {
@@ -1546,8 +1562,11 @@ mod tests {
         // a group above the family's cap is refused naming the family and the cap; at the cap it is served
         let big = |ranks, rank| Some(TpOptions::new(ranks, rank, "192.0.2.1:29600"));
         assert!(refuse_tensor_parallel(&fam, &with_tp(big(4, 0)), 0).is_ok());
-        assert!(refuse_tensor_parallel(&fam, &with_tp(big(4, 2)), 1).is_ok());
-        assert!(refuse_tensor_parallel(&fam, &with_tp(big(4, 3)), 1).is_ok());
+        // every rank above 0 of a larger group follows
+        for rank in 1..4 {
+            assert!(refuse_tensor_parallel(&fam, &with_tp(big(4, rank)), 1).is_ok(), "rank {rank} of 4 follows");
+            assert!(refuse_tensor_parallel(&fam, &with_tp(big(4, rank)), 0).is_err(), "rank {rank} of 4 does not serve");
+        }
         let e = refuse_tensor_parallel(&fam, &with_tp(big(5, 0)), 0).unwrap_err().to_string();
         assert!(e.contains("toy") && e.contains("at most 4 ranks") && e.contains("--tp-ranks 5"), "{e}");
         let e = refuse_tensor_parallel(&fam, &with_tp(big(5, 3)), 1).unwrap_err().to_string();
@@ -1604,6 +1623,16 @@ mod tests {
         }
         // one rank needs no address
         assert!(TpOptions::new(1, 0, "").validate().is_ok());
+    }
+
+    #[test]
+    fn a_family_cap_widens_the_prefill_chunk_check() {
+        let mut o = ServeOptions::new(std::path::PathBuf::from("/nonexistent"));
+        o.prefill_chunk = 8192;
+        assert!(check_options(&o).is_err(), "the generic kernels take 4,096 rows");
+        assert!(check_options_up_to(&o, 8192).is_ok(), "the Mini's cap takes 8,192");
+        o.prefill_chunk = 8193;
+        assert!(check_options_up_to(&o, 8192).is_err());
     }
 
     #[test]

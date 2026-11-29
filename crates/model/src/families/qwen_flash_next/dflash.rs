@@ -16,7 +16,7 @@
 //! named in `fingerprint::VALIDATED_FLASH_NEXT_DRAFT`, and the boot reports it as listed.
 
 use super::config::FlashNextConfig;
-use crate::draft::{DraftCheck, DraftExpect, DraftGeom, TAPS};
+use crate::draft::{DraftCheck, DraftExpect, DraftGeom};
 use crate::error::ModelError;
 use std::path::Path;
 
@@ -24,7 +24,7 @@ use std::path::Path;
 pub use crate::families::glm::dflash::{ctx_from, CtxBook, WINDOW};
 
 /// The trunk layers the draft taps (its config's `dflash_config.target_layer_ids`), in the order the fc reads them.
-pub const TAP_LAYERS: [usize; TAPS] = DraftGeom::FLASH_NEXT.tap_layers;
+pub const TAP_LAYERS: &[usize] = DraftGeom::FLASH_NEXT.tap_layers;
 
 /// Which tap column the output of trunk layer `layer` goes to, if any.
 pub fn tap_of(layer: usize) -> Option<usize> {

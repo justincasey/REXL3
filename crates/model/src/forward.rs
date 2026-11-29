@@ -180,7 +180,7 @@ pub struct Model {
     /// sequences). M-RoPE compresses an image's positions, so later text sits `delta` behind its KV index.
     rope_delta: Vec<i32>,
     /// Target layers copied into the five DFlash2 tap rows (the attached draft's config, or the 27B default without one).
-    pub tap_layers: [usize; crate::draft::TAPS],
+    pub tap_layers: &'static [usize],
     /// The DFlash2 draft, when one is attached.
     pub draft: Option<Draft>,
     /// The prefix cache's snapshot slots, when it is enabled (`Model::enable_prefix_cache`).
@@ -563,7 +563,7 @@ impl Model {
         prefill_rows: usize,
         window_rows: usize,
     ) -> Result<Self, ModelError> {
-        Self::with_window_rows_taps(cfg, w, slots, kv_blocks, max_context, prefill_rows, window_rows, TAP_LAYERS)
+        Self::with_window_rows_taps(cfg, w, slots, kv_blocks, max_context, prefill_rows, window_rows, &TAP_LAYERS)
     }
 
     /// [`Model::with_window_rows`] with the tap indices read from the attached DFlash2 draft's config.
@@ -576,7 +576,7 @@ impl Model {
         max_context: usize,
         prefill_rows: usize,
         window_rows: usize,
-        tap_layers: [usize; crate::draft::TAPS],
+        tap_layers: &'static [usize],
     ) -> Result<Self, ModelError> {
         crate::shapes::check_target(&cfg).map_err(ModelError::Config)?;
         check_window_rows(window_rows)?;

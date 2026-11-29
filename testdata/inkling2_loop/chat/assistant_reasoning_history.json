@@ -1,0 +1,21 @@
+{
+ "name": "assistant_reasoning_history",
+ "description": "a past assistant turn re-renders its reasoning_content as a thinking block before its text",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Why?"
+  },
+  {
+   "role": "assistant",
+   "reasoning_content": "Because physics.",
+   "content": "Physics."
+  },
+  {
+   "role": "user",
+   "content": "Really?"
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Why?<|end_message|><|message_model|><|content_thinking|>Because physics.<|end_message|><|message_model|><|content_text|>Physics.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Really?<|end_message|>"
+}

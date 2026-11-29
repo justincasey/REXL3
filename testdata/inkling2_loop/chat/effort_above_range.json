@@ -1,0 +1,17 @@
+{
+ "name": "effort_above_range",
+ "description": "1.5 is out of range",
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": 1.5
+ },
+ "error": {
+  "kind": "raised",
+  "message": "reasoning_effort must be in [0.0, 0.99]"
+ }
+}

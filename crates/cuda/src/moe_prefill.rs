@@ -80,6 +80,21 @@ pub(crate) mod ffi {
             cap: i32,
             stream: *mut c_void,
         ) -> i32;
+        pub fn gb_moe_pf_plan_parallel_fused(
+            pick: *const c_void,
+            spair: *mut c_void,
+            items: *mut c_void,
+            nitems: *mut c_void,
+            hist: *mut c_void,
+            toff: *mut c_void,
+            cnt: *mut c_void,
+            cls: *mut c_void,
+            rows: i32,
+            topk: i32,
+            e: i32,
+            cap: i32,
+            stream: *mut c_void,
+        ) -> i32;
         pub fn gb_moe_pf_rot_in(
             x: *const c_void,
             x_dtype: i32,
@@ -179,7 +194,7 @@ pub(crate) mod ffi {
 const INVALID: CudaError = CudaError(1);
 
 /// Most rows one prefill call takes.
-pub const MAX_ROWS: usize = 4096;
+pub const MAX_ROWS: usize = 8192;
 
 /// Picks per block of the parallel plan (`csrc/moe_prefill.cu` `kPlanChunk`). The parallel plan's histogram and
 /// scatter grids are `ceil(P / PLAN_CHUNK)` blocks; it is only a partitioning constant, never part of an arithmetic.
@@ -201,6 +216,21 @@ fn codebook_code(cb: gb_exl3::Codebook) -> i32 {
 pub fn item_cap(pairs: usize, experts: usize) -> usize {
     let e = experts.min(pairs);
     (pairs + 15 * e) / 16 / 4 + e + 1
+}
+
+/// The most work items each class (1 tile, 2 tiles, 3-4 tiles of one expert) can hold for `pairs` picks over `experts` experts: the blocks a class's
+/// launch needs along its items (the lists keep the scratch's `cap` stride, which is priced for the widest chunk). An expert is one item of class A or B
+/// at most, so those hold `min(experts, pairs)`; class C holds the `item_cap` bound (its full 4-tile groups plus a 3-tile remainder an expert). A pick
+/// outside `0..experts` (another rank's) belongs to no expert and counts toward none.
+pub fn class_grid(pairs: usize, experts: usize) -> [usize; 3] {
+    let ab = experts.min(pairs).max(1);
+    [ab, ab, item_cap(pairs, experts).max(1)]
+}
+
+/// [`class_grid`] of a fused plan: its first two lists are empty (a grid of 1 along the items: the launches stay, see `gb_moe_pf_plan_parallel_fused`) and
+/// the third holds every group, at most one per 4 tiles of an expert and one remainder: `Sum(tiles / 4) + experts`, the `item_cap` bound.
+pub fn class_grid_fused(pairs: usize, experts: usize) -> [usize; 3] {
+    [1, 1, item_cap(pairs, experts).max(1)]
 }
 
 /// Rows of the sorted order at most: every expert's pairs padded to whole 16-row tiles.
@@ -234,6 +264,9 @@ pub struct PrefillScratch {
     /// Always on for the Qwen Flash-Next grouped prefill (the only builder; the `plan_kernel` legacy path remains for
     /// other families). Both produce bit-identical spair / items / nitems; this only changes how the plan is built.
     plan_parallel: bool,
+    /// Every work item in the third list, an expert's groups adjacent (`gb_moe_pf_plan_parallel_fused`; needs the parallel plan): the 1- and 2-tile
+    /// lists are empty, and the groups of one expert, side by side, read its weights from DRAM once.
+    fused_groups: bool,
     pub(crate) xs_g: DevBuf,
     pub(crate) xs_u: DevBuf,
     pub(crate) xd: DevBuf,
@@ -298,6 +331,7 @@ impl PrefillScratch {
             plan_cnt: DevBuf::zeroed(get("plan_cnt"))?,
             plan_cls: DevBuf::zeroed(get("plan_cls"))?,
             plan_parallel: false,
+            fused_groups: false,
             // the four large buffers are views of a block of their own (the same one cudaMalloc and memset each): a GLM rank 0 lends
             // them to its vision tower between prompt chunks (`lendable`)
             xs_g: DevBuf::zeroed_view(get("xs_g"))?,
@@ -318,6 +352,17 @@ impl PrefillScratch {
     /// Both produce bit-identical spair / items / nitems; this only changes how the plan is computed. Off by default.
     pub fn use_parallel_plan(&mut self, on: bool) {
         self.plan_parallel = on;
+    }
+
+    /// Put every group of an expert in one list (see `fused_groups`): the same items' rows and sums, so the same bits. Needs [`Self::use_parallel_plan`].
+    /// For a consumer that sizes its launches with `class_grid_fused`.
+    pub fn use_fused_groups(&mut self, on: bool) {
+        self.fused_groups = on;
+    }
+
+    /// Whether the plan is the fused one.
+    pub fn fused_groups(&self) -> bool {
+        self.fused_groups
     }
 
     /// Whether the parallel plan builder is selected: the one that leaves each expert's tile offset and pair count in the scratch
@@ -344,8 +389,12 @@ impl PrefillScratch {
     /// every downstream kernel are unchanged.
     pub(crate) fn run_plan(&self, pick: *const c_void, rows: usize, e: i32, st: &Stream) -> Result<(), CudaError> {
         unsafe {
+            if self.fused_groups && !self.plan_parallel {
+                return Err(INVALID);
+            }
             if self.plan_parallel {
-                check(ffi::gb_moe_pf_plan_parallel(
+                let plan = if self.fused_groups { ffi::gb_moe_pf_plan_parallel_fused } else { ffi::gb_moe_pf_plan_parallel };
+                check(plan(
                     pick,
                     self.spair.ptr(),
                     self.items.ptr(),

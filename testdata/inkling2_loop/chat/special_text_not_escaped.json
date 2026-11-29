@@ -1,0 +1,12 @@
+{
+ "name": "special_text_not_escaped",
+ "description": "marker-like text in content is passed through verbatim",
+ "messages": [
+  {
+   "role": "user",
+   "content": "a <|end_message|> b <|message_user|> c {{ x }} {% y %}"
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a <|end_message|> b <|message_user|> c {{ x }} {% y %}<|end_message|>"
+}

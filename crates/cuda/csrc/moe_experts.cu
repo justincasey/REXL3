@@ -27,9 +27,11 @@
 // This file is compiled --fmad=false and every fused multiply-add in it is an explicit fmaf.
 
 #include <stdint.h>
+#include <cstdlib>   // getenv: the lab switch REXL3_MOE_GEMV_COLS
 
 #include "common.cuh"
 #include "exl3_linear_decode.cuh"
+#include "inkling2_act.cuh"
 #include "pdl.cuh"
 
 using gbp_pdl::pdl_trigger;
@@ -202,21 +204,23 @@ __device__ __forceinline__ void step_lane_words(const uint32_t (&raw)[step_regs<
     }
 }
 
-// Block (n block of 128 columns, matrix * SK + split, distinct expert u): WK warps split the K range, the members go through in
+// Block (n block of NC columns, matrix * SK + split, distinct expert u): WK warps split the K range, the members go through in
 // 16-row passes (an expert hit by more than 16 pairs repeats the pass; each pass is self-contained, so a pair's bits are the same
-// in any pass at any tile position).
-template <int K2, int CB, int WK>
+// in any pass at any tile position). NC is the columns a block owns (128, or 64 to hand a launch twice the blocks: an output column's
+// sum runs over k alone, so which block computes it changes no bit).
+template <int K2, int CB, int WK, int NC>
 __global__ void __launch_bounds__(WK * 32) moe_gemv_kernel(
     const half* __restrict__ X0, const half* __restrict__ X1, const uint64_t* __restrict__ TP0,
     const uint64_t* __restrict__ TP1, const int* __restrict__ uids, const int* __restrict__ ucount,
     const int* __restrict__ mcount, const int* __restrict__ members, float* __restrict__ Z, int K, int N, int P, int SK) {
     constexpr int TW = tile_words<K2>();
     constexpr int LW = lane_words<K2>();
+    constexpr int NT = NC / 16;                  // 16-column tiles a block owns
     pdl_wait();                                  // uids, ucount, members and the rotated inputs are the predecessors' outputs
     pdl_trigger();
     const int u = blockIdx.z;
     if (u >= ucount[0]) return;
-    __shared__ __align__(16) float red[WK * 8 * 128];
+    __shared__ __align__(16) float red[WK * 8 * NC];
     __shared__ int rows_sh[16];
 
     const int nb = blockIdx.x, split = blockIdx.y % SK, mat = blockIdx.y / SK;
@@ -228,7 +232,7 @@ __global__ void __launch_bounds__(WK * 32) moe_gemv_kernel(
     const int per_warp = (K >> 4) / SK / WK;
     const int kt0 = split * (per_warp * WK) + warp * per_warp;
     const long long stride_k = (long long)(N >> 4) * TW;
-    const uint32_t* tiles = T + (size_t)nb * 8 * TW;
+    const uint32_t* tiles = T + (size_t)nb * NT * TW;
     bool prev = false;
     if constexpr (step_shuffled<K2>()) {
         int word, offset;
@@ -249,9 +253,9 @@ __global__ void __launch_bounds__(WK * 32) moe_gemv_kernel(
         const half* x0 = X + (size_t)ra * K;
         const half* x1 = X + (size_t)rb * K;
 
-        float acc[8][2][4];
+        float acc[NT][2][4];
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < NT; ++i)
 #pragma unroll
             for (int h = 0; h < 2; ++h)
 #pragma unroll
@@ -274,7 +278,7 @@ __global__ void __launch_bounds__(WK * 32) moe_gemv_kernel(
                 if (i + 1 < per_warp) load_step<K2>(tile + (size_t)(i + 1) * stride_k, lane, nxt);
             }
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
+            for (int j = 0; j < NT; ++j) {
                 uint32_t w[LW];
                 if constexpr (PF) step_lane_words<K2>(cur, j, lane, prev, w);
                 else ldg_lane_words<K2>(tile + (size_t)i * stride_k + j * TW, lane, w);
@@ -294,24 +298,24 @@ __global__ void __launch_bounds__(WK * 32) moe_gemv_kernel(
             const int rn = min(cnt - m0 - rlo, 8);
             __syncthreads();                               // red is reused by every half; rows_sh is final
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
+            for (int i = 0; i < NT; ++i)
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     const int col = i * 16 + h * 8 + 2 * t;
-                    *reinterpret_cast<float2*>(red + (warp * 8 + g) * 128 + col) =
+                    *reinterpret_cast<float2*>(red + (warp * 8 + g) * NC + col) =
                         rlo ? make_float2(acc[i][h][2], acc[i][h][3]) : make_float2(acc[i][h][0], acc[i][h][1]);
                 }
             __syncthreads();
-            for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
-                const int r = idx >> 5, c = 4 * (idx & 31);
-                float4 s = *reinterpret_cast<const float4*>(red + r * 128 + c);
+            for (int idx = threadIdx.x; idx < rn * (NC / 4); idx += WK * 32) {
+                const int r = idx / (NC / 4), c = 4 * (idx % (NC / 4));
+                float4 s = *reinterpret_cast<const float4*>(red + r * NC + c);
 #pragma unroll
                 for (int w = 1; w < WK; ++w) {
-                    const float4 q = *reinterpret_cast<const float4*>(red + (w * 8 + r) * 128 + c);
+                    const float4 q = *reinterpret_cast<const float4*>(red + (w * 8 + r) * NC + c);
                     s.x += q.x; s.y += q.y; s.z += q.z; s.w += q.w;
                 }
                 const int p = rows_sh[rlo + r];
-                *reinterpret_cast<float4*>(Z + (((size_t)mat * SK + split) * P + p) * N + (size_t)nb * 128 + c) = s;
+                *reinterpret_cast<float4*>(Z + (((size_t)mat * SK + split) * P + p) * N + (size_t)nb * NC + c) = s;
             }
         }
         __syncthreads();                                   // rows_sh and red are reused by the next pass
@@ -323,12 +327,14 @@ __global__ void __launch_bounds__(WK * 32) moe_gemv_kernel(
 
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 
-// Per pair: gate and up partials -> activation -> xd = fp16(H((act * suh_down[e]))). limit > 0 clamps silu(gate) from above and
-// up to +-limit (the oracle's act_gate: the activated gate is clamped, not the pre-activation).
+// Per pair: gate and up partials -> activation -> xd = fp16(H((act * suh_down[e]))). ACT 0: limit > 0 clamps silu(gate) from above and
+// up to +-limit (the oracle's act_gate: the activated gate is clamped, not the pre-activation). ACT 1: Inkling 2's softcapped activation
+// (inkling2_act.cuh; limit unused).
+template <int ACT>
 __global__ void __launch_bounds__(128) gateup_epilogue_kernel(const float* __restrict__ Z, const int* __restrict__ pick,
                                                               const half* __restrict__ svh_g, const half* __restrict__ svh_u,
                                                               const half* __restrict__ suh_d, half* __restrict__ xd, int P, int N,
-                                                              int SK, int E, float limit) {
+                                                              int SK, int E, float limit, float gate_cap, float up_cap) {
     pdl_wait();                                  // Z (the gate / up partials) and pick are the predecessors' outputs
     pdl_trigger();
     const int p = blockIdx.x;
@@ -361,12 +367,16 @@ __global__ void __launch_bounds__(128) gateup_epilogue_kernel(const float* __res
     for (int j = 0; j < 4; ++j) {
         const float g = gv[j] * HAD_SCALE * sg4[j];
         float u = uv[j] * HAD_SCALE * su4[j];
-        float x = silu_f(g);
-        if (limit > 0.0f) {
-            x = fminf(x, limit);
-            u = fminf(fmaxf(u, -limit), limit);
+        if constexpr (ACT == 0) {
+            float x = silu_f(g);
+            if (limit > 0.0f) {
+                x = fminf(x, limit);
+                u = fminf(fmaxf(u, -limit), limit);
+            }
+            v[j] = (x * u) * sd4[j];
+        } else {
+            v[j] = inkling2_softcap_act(g, u, gate_cap, up_cap) * sd4[j];
         }
-        v[j] = (x * u) * sd4[j];
     }
     fwht128(v, lane);
 #pragma unroll
@@ -374,10 +384,16 @@ __global__ void __launch_bounds__(128) gateup_epilogue_kernel(const float* __res
     store4h(xd + (size_t)p * N + n, v);
 }
 
+__device__ __forceinline__ float wload(const half* w, size_t i) { return __half2float(w[i]); }
+__device__ __forceinline__ float wload(const float* w, size_t i) { return w[i]; }
+
 // Block (row, 128 columns of the model width), warp k = slot k: y_k = H(sum of the K splits) * svh_down[e_k] (fp32); warp 0 then
-// adds the slots in slot order, acc = fmaf(w_k, y_k, acc) from 0, and the shared expert's output last.
+// adds the slots in slot order, acc = fmaf(w_k, y_k, acc) from 0, and the shared expert's output last. WT: the weights' type (fp16, or
+// f32 as Inkling 2's router writes them); BF16OUT: out holds bf16(acc) as f32 (a rank's bf16 partial, ready for the fp32 rank-order
+// sum).
+template <typename WT, bool BF16OUT>
 __global__ void __launch_bounds__(32 * kMaxTopK) down_combine_kernel(
-    const float* __restrict__ Z, const int* __restrict__ pick, const half* __restrict__ svh_d, const half* __restrict__ wts,
+    const float* __restrict__ Z, const int* __restrict__ pick, const half* __restrict__ svh_d, const WT* __restrict__ wts,
     const float* __restrict__ shared, float* __restrict__ y_pairs, float* __restrict__ out, int P, int D, int SK, int E,
     int topk) {
     __shared__ float4 part[kMaxTopK][32];
@@ -413,7 +429,7 @@ __global__ void __launch_bounds__(32 * kMaxTopK) down_combine_kernel(
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
     for (int q = 0; q < topk; ++q) {
         if (!ok_sh[q]) continue;
-        const float w = __half2float(wts[(size_t)r * topk + q]);
+        const float w = wload(wts, (size_t)r * topk + q);
         const float4 u = part[q][lane];
         acc[0] = fmaf(w, u.x, acc[0]);
         acc[1] = fmaf(w, u.y, acc[1]);
@@ -423,6 +439,10 @@ __global__ void __launch_bounds__(32 * kMaxTopK) down_combine_kernel(
     if (shared) {
         const float4 sh = *reinterpret_cast<const float4*>(shared + (size_t)r * D + n);
         acc[0] += sh.x; acc[1] += sh.y; acc[2] += sh.z; acc[3] += sh.w;
+    }
+    if constexpr (BF16OUT) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j] = __bfloat162float(__float2bfloat16_rn(acc[j]));
     }
     *reinterpret_cast<float4*>(out + (size_t)r * D + n) = make_float4(acc[0], acc[1], acc[2], acc[3]);
 }
@@ -459,13 +479,39 @@ __global__ void __launch_bounds__(256) swiglu_clamped_kernel(const float* __rest
 
 bool dtype_ok(int d) { return d >= 0 && d <= 2; }
 
+// `REXL3_MOE_GEMV_COLS` (32, 64 or 128), read once: the A/B override of the block width, 0 when the environment names none.
+int gemv_cols_override() {
+    static const int cols = []() {
+        const char* e = getenv("REXL3_MOE_GEMV_COLS");
+        const int v = e ? atoi(e) : 0;
+        return (v == 32 || v == 64 || v == 128) ? v : 0;
+    }();
+    return cols;
+}
+
 template <int K2, int CB, int WK>
 int launch_gemv(const half* X0, const half* X1, const uint64_t* TP0, const uint64_t* TP1, const int* uids, const int* ucount,
-                const int* mcount, const int* members, float* Z, int mats, int K, int N, int P, int SK, int umax,
+                const int* mcount, const int* members, float* Z, int mats, int K, int N, int P, int SK, int umax, int cols,
                 cudaStream_t st) {
+    const int over = gemv_cols_override();
+    if (const int c = over ? over : cols) {
+        // an explicit block width: the environment's (the A/B) or the family's (the Inkling 2 Mini's decode tile); 128 is the plan's
+        if constexpr (K2 == 8 || K2 == 10) {
+            if (c == 64 && N % 64 == 0) {
+                const dim3 grid((unsigned)(N / 64), (unsigned)(mats * SK), (unsigned)umax);
+                return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), moe_gemv_kernel<K2, CB, WK, 64>, grid, dim3(WK * 32), 0, st, X0, X1,
+                                           TP0, TP1, uids, ucount, mcount, members, Z, K, N, P, SK);
+            }
+            if (c == 32 && N % 32 == 0) {
+                const dim3 grid((unsigned)(N / 32), (unsigned)(mats * SK), (unsigned)umax);
+                return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), moe_gemv_kernel<K2, CB, WK, 32>, grid, dim3(WK * 32), 0, st, X0, X1,
+                                           TP0, TP1, uids, ucount, mcount, members, Z, K, N, P, SK);
+            }
+        }
+    }
     const dim3 grid((unsigned)(N / 128), (unsigned)(mats * SK), (unsigned)umax);
-    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), moe_gemv_kernel<K2, CB, WK>, grid, dim3(WK * 32), 0, st, X0, X1, TP0, TP1, uids,
-                               ucount, mcount, members, Z, K, N, P, SK);
+    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), moe_gemv_kernel<K2, CB, WK, 128>, grid, dim3(WK * 32), 0, st, X0, X1, TP0, TP1,
+                               uids, ucount, mcount, members, Z, K, N, P, SK);
 }
 
 #define GB_MOE_FOR_CB(X, K2, WK) X(K2, 0, WK) X(K2, 1, WK) X(K2, 2, WK)
@@ -521,11 +567,12 @@ GB_EXPORT int gb_moe_rot_in(const void* x, int x_dtype, const void* pick, const 
 // (uint64 [E]), each a [K/16, N/16, 16 * bits] int16 trellis. x0/x1 [P, K] fp16. umax = min(P, E).
 GB_EXPORT int gb_moe_gemv(const void* x0, const void* x1, const void* tp0, const void* tp1, const void* uids, const void* ucount,
                           const void* mcount, const void* members, void* z, int mats, int K, int N, int P, int bits,
-                          int codebook, int sk, int wk, int umax, void* stream) {
+                          int codebook, int sk, int wk, int umax, int cols, void* stream) {
     if (mats < 1 || mats > 2 || K <= 0 || N <= 0 || K % 128 || N % 128 || P < 1 || bits < 1 || bits > 8 || codebook < 0 ||
         codebook > 2 || sk < 1 || (wk != 4) || (K / 16) % (sk * wk) || umax < 1 || !x0 || !tp0 || !uids || !ucount || !mcount ||
         !members || !z || (mats == 2 && (!x1 || !tp1)))
         return (int)cudaErrorInvalidValue;
+    if (cols && cols != 32 && cols != 64 && cols != 128) return (int)cudaErrorInvalidValue;
     cudaStream_t st = gb_stream(stream);
     const half* X0 = static_cast<const half*>(x0);
     const half* X1 = static_cast<const half*>(mats == 2 ? x1 : x0);
@@ -535,7 +582,7 @@ GB_EXPORT int gb_moe_gemv(const void* x0, const void* x1, const void* tp0, const
     if (2 * bits == K2_ && codebook == CB_ && wk == WK_)                                                               \
         return launch_gemv<K2_, CB_, WK_>(X0, X1, T0, T1, static_cast<const int*>(uids), static_cast<const int*>(ucount), \
                                           static_cast<const int*>(mcount), static_cast<const int*>(members),           \
-                                          static_cast<float*>(z), mats, K, N, P, sk, umax, st);
+                                          static_cast<float*>(z), mats, K, N, P, sk, umax, cols, st);
     GB_MOE_FOR_ALL(GB_G, 4)
 #undef GB_G
     return (int)cudaErrorInvalidValue;
@@ -549,10 +596,26 @@ GB_EXPORT int gb_moe_gateup_epilogue(const void* z, const void* pick, const void
         !suh_d || !xd)
         return (int)cudaErrorInvalidValue;
     const dim3 grid((unsigned)P, (unsigned)((N / 128 + 3) / 4));
-    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), gateup_epilogue_kernel, grid, dim3(128), 0, gb_stream(stream),
+    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), gateup_epilogue_kernel<0>, grid, dim3(128), 0, gb_stream(stream),
                                static_cast<const float*>(z), static_cast<const int*>(pick), static_cast<const half*>(svh_g),
                                static_cast<const half*>(svh_u), static_cast<const half*>(suh_d), static_cast<half*>(xd), P, N, sk, E,
-                               limit);
+                               limit, 0.0f, 0.0f);
+}
+
+// gb_moe_gateup_epilogue with Inkling 2's softcapped activation (inkling2_act.cuh): act = bf16(gate_cap tanh(g / gate_cap) sigmoid(g)
+// up_cap tanh(u / up_cap)), then the same * suh_down, H, fp16. gate_cap, up_cap > 0.
+GB_EXPORT int gb_moe_gateup_epilogue_softcap(const void* z, const void* pick, const void* svh_g, const void* svh_u, const void* suh_d,
+                                             void* xd, int rows, int topk, int N, int sk, int E, float gate_cap, float up_cap,
+                                             void* stream) {
+    const int P = rows * topk;
+    if (rows < 1 || topk < 1 || topk > kMaxTopK || N <= 0 || N % 128 || sk < 1 || E < 1 || !z || !pick || !svh_g || !svh_u ||
+        !suh_d || !xd || !(gate_cap > 0.0f) || !(up_cap > 0.0f))
+        return (int)cudaErrorInvalidValue;
+    const dim3 grid((unsigned)P, (unsigned)((N / 128 + 3) / 4));
+    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), gateup_epilogue_kernel<1>, grid, dim3(128), 0, gb_stream(stream),
+                               static_cast<const float*>(z), static_cast<const int*>(pick), static_cast<const half*>(svh_g),
+                               static_cast<const half*>(svh_u), static_cast<const half*>(suh_d), static_cast<half*>(xd), P, N, sk, E,
+                               0.0f, gate_cap, up_cap);
 }
 
 // out [rows, D] fp32 = sum over slots in order of w * y, then + shared [rows, D] fp32 (null: nothing added). y_pairs [P, D] fp32
@@ -563,9 +626,24 @@ GB_EXPORT int gb_moe_down_combine(const void* z, const void* pick, const void* s
     if (rows < 1 || topk < 1 || topk > kMaxTopK || D <= 0 || D % 128 || sk < 1 || E < 1 || !z || !pick || !svh_d || !wts || !out)
         return (int)cudaErrorInvalidValue;
     const dim3 grid((unsigned)rows, (unsigned)(D / 128));
-    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), down_combine_kernel, grid, dim3(32 * topk), 0, gb_stream(stream),
+    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), down_combine_kernel<half, false>, grid, dim3(32 * topk), 0, gb_stream(stream),
                                static_cast<const float*>(z), static_cast<const int*>(pick), static_cast<const half*>(svh_d),
                                static_cast<const half*>(wts), static_cast<const float*>(shared), static_cast<float*>(y_pairs),
+                               static_cast<float*>(out), P, D, sk, E, topk);
+}
+
+// gb_moe_down_combine with f32 weights wts [rows * topk] (Inkling 2's router) and out = bf16(acc) held as f32: a rank's MoE partial,
+// rounded once to bf16 and ready for the fp32 rank-order all-reduce (the port spec §2). A pick outside [0, E) (another rank's expert after
+// the ownership remap) contributes nothing.
+GB_EXPORT int gb_moe_down_combine_f32w_bf16(const void* z, const void* pick, const void* svh_d, const void* wts, const void* shared,
+                                            void* y_pairs, void* out, int rows, int topk, int D, int sk, int E, void* stream) {
+    const int P = rows * topk;
+    if (rows < 1 || topk < 1 || topk > kMaxTopK || D <= 0 || D % 128 || sk < 1 || E < 1 || !z || !pick || !svh_d || !wts || !out)
+        return (int)cudaErrorInvalidValue;
+    const dim3 grid((unsigned)rows, (unsigned)(D / 128));
+    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), down_combine_kernel<float, true>, grid, dim3(32 * topk), 0, gb_stream(stream),
+                               static_cast<const float*>(z), static_cast<const int*>(pick), static_cast<const half*>(svh_d),
+                               static_cast<const float*>(wts), static_cast<const float*>(shared), static_cast<float*>(y_pairs),
                                static_cast<float*>(out), P, D, sk, E, topk);
 }
 

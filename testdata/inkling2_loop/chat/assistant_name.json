@@ -1,0 +1,17 @@
+{
+ "name": "assistant_name",
+ "description": "an assistant author name goes after the role token",
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  },
+  {
+   "role": "assistant",
+   "name": "agent_a",
+   "content": "ok"
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>x<|end_message|><|message_model|>agent_a<|content_text|>ok<|end_message|><|content_model_end_sampling|>"
+}

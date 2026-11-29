@@ -1,0 +1,14 @@
+{
+ "name": "effort_xhigh",
+ "description": "reasoning_effort named xhigh",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Think."
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": "xhigh"
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>Think.<|end_message|>"
+}

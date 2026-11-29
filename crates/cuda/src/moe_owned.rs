@@ -96,6 +96,7 @@ pub(crate) mod ffi {
             sk: i32,
             wk: i32,
             umax: i32,
+            cols: i32,
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_moe_gateup_epilogue(
@@ -572,6 +573,7 @@ impl MoeExperts {
                 sk_gu as i32,
                 wk_gu as i32,
                 umax as i32,
+                0,
                 st.raw(),
             ))?;
             check(ffi::gb_moe_gateup_epilogue(
@@ -608,6 +610,7 @@ impl MoeExperts {
                 sk_d as i32,
                 wk_d as i32,
                 umax as i32,
+                0,
                 st.raw(),
             ))?;
             // the single-node down epilogue, writing y of the pairs this rank holds; its combined rows (no shared) go to s.xg, unused

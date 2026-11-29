@@ -1,0 +1,7 @@
+{
+ "name": "empty_messages",
+ "description": "an empty conversation renders the effort alone",
+ "messages": [],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+}

@@ -321,7 +321,7 @@ impl Scripted {
 fn the_shipping_registry_lists_every_family_and_a_test_family_registers_alone() {
     assert_eq!(
         FormatRegistry::builtin().ids(),
-        vec!["qwen", "glm5_next", "mimo", "nemotron_omni", "minicpmv", "deepseek_v41", "bailing_moe_v3"]
+        vec!["qwen", "glm5_next", "mimo", "nemotron_omni", "minicpmv", "deepseek_v41", "bailing_moe_v3", "inkling2"]
     );
     const ENTRY: FormatEntry = FormatEntry {
         id: "test_qwen_style",

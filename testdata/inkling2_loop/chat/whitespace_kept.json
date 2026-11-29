@@ -1,0 +1,16 @@
+{
+ "name": "whitespace_kept",
+ "description": "leading, trailing and inner whitespace of content is kept",
+ "messages": [
+  {
+   "role": "user",
+   "content": "  lead\n\n  trail  \n"
+  },
+  {
+   "role": "assistant",
+   "content": "\t tab"
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>  lead\n\n  trail  \n<|end_message|><|message_model|><|content_text|>\t tab<|end_message|><|content_model_end_sampling|>"
+}

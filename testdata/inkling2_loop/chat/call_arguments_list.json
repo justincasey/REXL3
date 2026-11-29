@@ -1,0 +1,26 @@
+{
+ "name": "call_arguments_list",
+ "description": "arguments that are not an object are refused",
+ "messages": [
+  {
+   "role": "assistant",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": [
+       1,
+       2
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "kwargs": {},
+ "error": {
+  "kind": "raised",
+  "message": "tool call arguments must be an object"
+ }
+}

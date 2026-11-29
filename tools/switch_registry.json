@@ -3052,7 +3052,7 @@
    "name": "--spec",
    "kind": "flag",
    "default": "auto",
-   "accepted": "auto|mtp|copy|none",
+   "accepted": "auto|mtp|dspark|copy|none",
    "reader": "crates/server/src/main.rs:259",
    "controls": "spec_mode",
    "boolean": false,

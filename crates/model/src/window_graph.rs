@@ -116,23 +116,29 @@ pub struct WindowGraphStats {
 
 /// The decision layer of the window graphs: which windows capture, which replay, which run eagerly. Free of
 /// device state on purpose (see the module doc); `forward.rs` drives it.
-pub struct WindowGraphs<G = ()> {
+pub struct WindowGraphs<G = (), K = GraphKey> {
     pub on: bool,
     /// Capture a shape at its first sighting (see [`ENV_AT`]).
     pub capture_first: bool,
     pub mutant: Option<WindowGraphMutant>,
-    pub(crate) slots: HashMap<GraphKey, Slot<G>>,
+    pub(crate) slots: HashMap<K, Slot<G>>,
     tick: u64,
     pub stats: WindowGraphStats,
 }
 
-impl<G> WindowGraphs<G> {
+impl<G, K: Copy + Eq + std::hash::Hash> WindowGraphs<G, K> {
     /// From the environment ([`ENV`], [`ENV_AT`]); everything else defaults off.
     pub fn new() -> Self {
-        let on = !matches!(std::env::var(ENV).as_deref(), Ok("0" | "off" | "false" | "no"));
+        Self::from_env(ENV, ENV_AT)
+    }
+
+    /// From the environment, under a family's own switch names (`on_var`: `0` / `off` / `false` / `no` is off, anything else and unset is on;
+    /// `first_var`: `0` captures a shape at its first sighting).
+    pub fn from_env(on_var: &str, first_var: &str) -> Self {
+        let on = !matches!(std::env::var(on_var).as_deref(), Ok("0" | "off" | "false" | "no"));
         Self {
             on,
-            capture_first: std::env::var(ENV_AT).as_deref() == Ok("0"),
+            capture_first: std::env::var(first_var).as_deref() == Ok("0"),
             mutant: None,
             slots: HashMap::new(),
             tick: 0,
@@ -142,7 +148,7 @@ impl<G> WindowGraphs<G> {
 
     /// What to do with a window of this shape: replay the graph, capture it (the second sighting), or run it
     /// eagerly (the first sighting, or a capture that failed before).
-    pub fn decide(&mut self, key: GraphKey) -> Decision {
+    pub fn decide(&mut self, key: K) -> Decision {
         self.tick += 1;
         let tick = self.tick;
         match self.slots.get_mut(&key) {
@@ -162,17 +168,17 @@ impl<G> WindowGraphs<G> {
 
     /// Whether a window of this shape would replay (a peek; `decide` is the one that acts). The key must be the
     /// caller's best knowledge before the preamble runs: the mutant that skips an upload asks with it.
-    pub fn would_replay(&self, key: GraphKey) -> bool {
+    pub fn would_replay(&self, key: K) -> bool {
         matches!(self.slots.get(&key), Some(Slot::Ready(..)))
     }
 
     /// A capture of this shape failed: eager from now on.
-    pub fn mark_failed(&mut self, key: GraphKey) {
+    pub fn mark_failed(&mut self, key: K) {
         self.slots.insert(key, Slot::Eager);
     }
 
     /// The capture succeeded: the graph is ready, last used now.
-    pub fn mark_ready(&mut self, key: GraphKey, g: G) {
+    pub fn mark_ready(&mut self, key: K, g: G) {
         self.slots.insert(key, Slot::Ready(g, self.tick));
     }
 
@@ -209,7 +215,7 @@ impl<G> WindowGraphs<G> {
     }
 }
 
-impl<G> Default for WindowGraphs<G> {
+impl<G, K> Default for WindowGraphs<G, K> {
     fn default() -> Self {
         Self { on: false, capture_first: false, mutant: None, slots: HashMap::new(), tick: 0, stats: WindowGraphStats::default() }
     }

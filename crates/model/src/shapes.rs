@@ -159,9 +159,14 @@ impl DraftConfig {
                 crate::draft::TAPS
             )
         })?;
+        let tap_layers: &'static [usize] = Box::leak(Box::new(tap_layers));
         let geom = crate::draft::DraftGeom {
             name: "qwen-config",
             vocab: self.vocab,
+            // a config-driven draft carries no selector table size or tap bound: the families this path serves put one tap in every
+            // `visits_per_layer` layers, and their selector table is the vocabulary itself (their vocabularies are strip-rounded)
+            codebook_rows: self.vocab,
+            visits_per_layer: 1,
             tap_layers,
             config_causal: self.config_causal,
             hidden: self.hidden,

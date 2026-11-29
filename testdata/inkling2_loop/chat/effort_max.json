@@ -1,0 +1,14 @@
+{
+ "name": "effort_max",
+ "description": "reasoning_effort named max",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Think."
+  }
+ ],
+ "kwargs": {
+  "reasoning_effort": "max"
+ },
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>Think.<|end_message|>"
+}

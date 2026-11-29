@@ -29,7 +29,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-// ------------------------------------------------------------------------------------------------------------- the recipe
+// ------------------------------------------------------------------------------------------------------------- the lab notes
 
 /// How a layer mixes tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +171,81 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // DEAD mask over image spans; the preprocessing is `gb_vision::dsv4`. The kernels are `csrc/dsv4_vision.cu`
     // (host twins in `gb_cuda::dsv4_vision`), and the numerics gates are `crates/cuda/tests/dsv4_vision.rs`.
     "vision_deepseek",
+    // Inkling 2 Small's non-attention kernels (`gb_cuda::inkling2`; gates `crates/cuda/tests/inkling2_{ops,moe}.rs`: float64 references,
+    // the lab's oracle on the real rank-3 pack, row invariance, decode == prefill, graph == eager, goldens
+    // `testdata/gpu/golden_inkling2_{ops,moe}.txt`). bf16-input linear: fp32 error <= 1e-6 of sum|x w| (measured 1.7e-7), bf16 out
+    // within one step beyond that (measured <= 0.05% of elements differ; real wq_du vs the oracle 0.04%).
+    "bf16_linear_bf16_in",
+    // fp32 sigmoid + bias top-8 router: logits <= 1e-6 of sum|x w| (measured 6e-8), picks equal to the oracle on layers 0 and 47 of the
+    // pack (no near-tie: margins >= 2.5e-3), weights within 4 fp32 ulps
+    "router_sigmoid_bias_f32",
+    // softcapped SwiGLU experts, E mod 4 ownership, bf16 rank partial: cosine >= 0.9999 and max error <= 3% of the row RMS against the
+    // oracle's rank-3 partial on layers 0 and 47 (measured 0.999998 / 2.5%); decode == prefill bit for bit; other families' goldens unchanged
+    "moe_softcap_swiglu",
+    // AttnRes mix + RMSNorm: within one bf16 step beyond 1e-5 |gamma| (measured <= 0.03% of elements differ) at 1..9 sources, 1 or 3 queries
+    "inkling2_attn_res_mix",
+    // static 4-tap conv with window-record rollback and the fused residual: equal to the oracle (0 elements differ on layer 0's mlp_sconv),
+    // residual exact, streaming == batch == rollback-replay bit for bit
+    "inkling2_short_conv",
+    // unembed softcap 30 + vocabulary mask + TP top-k/argmax merge: fp32 within 1e-6 of sum|h u| + 4 ulps, the oracle's argmax on the rank-3
+    // shard, the sharded top-k equal to the global one (ties to the lowest index, NaN as -inf)
+    "logit_softcap_vocab_tp",
+    // Inkling 2 Small attention of one TP rank (`gb_cuda::inkling2_attn`, csrc/inkling2_attn.cu; gates crates/cuda/tests/
+    // inkling2_attn.rs and inkling2_attn_oracle.rs, golden testdata/gpu/golden_inkling2_attn.txt): the prologue (K/V short convs over
+    // the per-slot conv state, clips, value norm, log scaling, relative-bias table, int8 KV write) equals its CPU transcription bit
+    // for bit; the attention (bias, input-conditioned sink, output gate; 1,024 window over a bf16 ring or full context over int8
+    // pages) is within max-rel 5.8e-3 / cosine 0.999994 of the f64 attention on the same K/V, and of the lab's Python oracle
+    // (float64, bf16 KV) within 7.7e-3 / 0.999992 on local layers and 3.2e-2 / 0.99966 on global ones (the int8 KV); chunked ==
+    // whole == serial decode with neighbours, verify windows with rejected rows == serial replay, partial == fold mode, graph == eager.
+    "inkling2_attn_prologue",
+    "inkling2_window_sink_attention",
+    // Inkling 2 vision tower + 2x2 merge projector (`gb_cuda::inkling2::vision`, `families::inkling2::vision`; gates `crates/model/tests/
+    // inkling2_vision.rs`): per-token cos vs HF fp32 min >= 0.9954 / mean >= 0.99966 on the fixtures, batch == solo bits; preprocessing exact
+    "vision_inkling2",
+    // Inkling 2 Small's four-rank group (`families::inkling2::{model, tp}`): the forward of one rank over the kernels above, the
+    // lockstep runtime with the one-shot rank-order collective, the boot gate (split pack identity, int8 KV). Measured on four GB10
+    // (the Small's four-node recipe, a lab record, engine 0f0d9fe): greedy tokens equal
+    // the fp64 oracle on all 3 fixtures (one excused near-tie, margin 0.047); logits KL mean 4.6e-4 / 4.2e-3 / 1.2e-2, top-1
+    // 1.0 / 0.959 / 0.975 (the oracle keeps bf16 KV and fp64 experts; this engine int8 KV and fp16 expert intermediates, and
+    // router flips at margins <= 0.07 move single rows: the hidden/h_final cosine gates of compare.py, 0.999 per row, are not met at
+    // those rows); concurrent (4 slots) == solo, prefill chunk 1000 == 4096 and two boots byte-identical on generated ids (128
+    // tokens of 4 prompts up to 8,334 tokens); needles retrieved at 210K and at 1,047,598 tokens (one lane, 1,802 s).
+    "inkling2_tp4",
+    // Inkling 2 Small's DSpark drafter on the four-rank group (`gb_cuda::inkling2::dspark`, `families::inkling2::{model, tp,
+    // backend}`; gates crates/cuda/tests/inkling2_dspark.rs against the fp64 reference, golden testdata/gpu/golden_inkling2_dspark.txt):
+    // every rank drafts in lockstep over the target's taps, layer 2 int8 on the target's pages; drafted == serial on four GB10
+    // (a lab record).
+    "dspark_inkling2",
+    // Inkling 2 Mini's kernels at its own shapes (recipe records a lab record, 2026-11-23-kernels-dense and
+    // 2026-11-23-kernels-attn; each against the lab's float64 oracle on the real pack's tensors, rows invariant, graph == eager):
+    // mixed-width routed experts as bands (decode == prefill byte for byte, cosine >= 0.9999 on layers 12, 22 and 23), the dense EXL3
+    // projection and unembed, attention at 24 / 8 / 3 heads over per-visit state, the raw AttnRes mix at four queries, and the loop
+    // message controllers.
+    "inkling2_loop_moe_mixed_k",
+    "inkling2_loop_exl3_linear",
+    "inkling2_loop_attention",
+    "inkling2_loop_attn_res_mix",
+    "inkling2_loop_controllers",
+    // The 48-visit forward and the short convolutions inside it, against the lab's float64 oracle on the real pack (record
+    // a lab record: teacher-forced per pass on two prompts, 96 passes, attention core
+    // median 9.3e-4, router picks identical in every pass, the oracle emulating the dense kernels' fp16 input rotation) and the
+    // engine's own invariances (byte-identical dumps, chunk width, decode == prefill row, window commit).
+    "inkling2_loop_short_conv",
+    "inkling2_loop_forward",
+    // Inkling 2 Mini's vision tower (`families::inkling2_loop::vision`, `gb_cuda::inkling2::vision` at 2,304-wide features; record
+    // a lab record: per-token cosine vs the pinned Hugging Face tower on the pack's own weights, batch ==
+    // alone, graph == eager, preprocessing equal to the Hugging Face image processor byte for byte) and its serving path (encoder
+    // service, splice into the prefill embeddings; record bench/records/<date>-vision-smoke).
+    "vision_inkling2_loop",
+    // Inkling 2 Mini's block drafter (`families::inkling2_loop::{draft, model, backend}`, `gb_cuda::inkling2::dspark::mini`): the taps of the
+    // forward at visits 5, 23, 41 and the final norm, the drafter's context from prefill and committed rows, its proposals, its state in the
+    // prefix cache's snapshots. Drafts only propose: record bench/records/<date>-spec-exact (gate `spec`: drafted == serial on every
+    // property, the serial path's dump and logits hashes unchanged) and <date>-spec-cache.
+    "dspark_inkling2_loop",
+    // Inkling 2 Mini's trained DFlash2 draft (`--spec dflash2 --draft DIR`, `families::inkling2_loop::model::{attach_dflash, propose}`,
+    // `draft::Draft` over `DraftGeom::INKLING2_MINI`): the same four taps as the pack's drafter, its own rings and scratch, the target's
+    // own embedding module's normalisation for the block's noise rows. Drafts only propose. Record bench/records/<date>-dflash2-*.
+    "dflash2_inkling2_loop",
 ];
 
 /// Components of `required` that are not built, in the order given.
@@ -807,6 +882,8 @@ mod tests {
                 "minicpmv4_7",
                 "deepseek_v41",
                 "bailing_moe_v3",
+                "inkling2",
+                "inkling2_loop",
                 "toy"
             ]
         );
@@ -971,7 +1048,9 @@ mod tests {
                 ("nemotron_h_omni", true),
                 ("minicpmv4_7", true),
                 ("deepseek_v41", true),
-                ("bailing_moe_v3", true)
+                ("bailing_moe_v3", true),
+                ("inkling2", true),
+                ("inkling2_loop", true)
             ],
             "a family says true only when its snapshot and restore are proven cached == uncached (a new family starts at false; Flash-Next's bitwise GPU gate remains separate)"
         );
@@ -1148,7 +1227,9 @@ mod tests {
                 "nemotron_h_omni",
                 "minicpmv4_7",
                 "deepseek_v41",
-                "bailing_moe_v3"
+                "bailing_moe_v3",
+                "inkling2",
+                "inkling2_loop"
             ]
         );
     }

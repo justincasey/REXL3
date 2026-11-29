@@ -1,0 +1,17 @@
+{
+ "name": "assistant_reasoning_only",
+ "description": "empty content with reasoning renders the thinking block alone",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Why?"
+  },
+  {
+   "role": "assistant",
+   "reasoning_content": "Hmm.",
+   "content": ""
+  }
+ ],
+ "kwargs": {},
+ "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Why?<|end_message|><|message_model|><|content_thinking|>Hmm.<|end_message|><|content_model_end_sampling|>"
+}

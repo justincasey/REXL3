@@ -168,8 +168,8 @@ pub fn validate_completions_with(body: &Value, reasoning: &[String]) -> Result<(
             return Err(bad(field, format!("{field} is not supported by the plain completions endpoint")));
         }
     }
-    if boolean(body, "return_token_ids", false)? {
-        return Err(bad("return_token_ids", "return_token_ids is supported only by chat completions"));
+    if boolean(body, "return_token_ids", false)? && boolean(body, "stream", false)? {
+        return Err(bad("return_token_ids", "return_token_ids is supported by non-streamed completions and by chat completions"));
     }
     crate::reasoning_controls::refuse_top_level(body, reasoning, "by the plain completions endpoint")
 }
