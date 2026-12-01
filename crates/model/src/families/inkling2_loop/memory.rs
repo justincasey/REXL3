@@ -153,10 +153,19 @@ pub fn conv_state_bytes(cfg: &Inkling2LoopConfig) -> u64 {
     d.visits as u64 * d.conv_taps as u64 * (d.kv_row as u64 + 2 * d.hidden as u64) * BF16
 }
 
-/// One prefix-cache snapshot of a slot: the rings, the conv state of all four streams and (drafting) the drafter's rings and
-/// `f_rnn`. The KV pages are shared by reference.
-pub fn snapshot_bytes(cfg: &Inkling2LoopConfig, mtp: bool) -> u64 {
-    ring_bytes(cfg) + conv_state_bytes(cfg) + if mtp { draft_slot_bytes(cfg) } else { 0 }
+/// Bytes of the trained DFlash2 draft's context a snapshot keeps: K and V of its five layers for the 2048 positions before the cut
+/// ([`crate::draft::Draft::window_snapshot_bytes`]).
+pub fn dflash_window_bytes() -> u64 {
+    crate::draft::Draft::window_snapshot_bytes()
+}
+
+/// One prefix-cache snapshot of a slot: the rings, the conv state of all four streams and each attached drafter's state: the pack's own
+/// drafter's rings and `f_rnn` (`dspark`), and the DFlash2 draft's context window (`dflash2`). The KV pages are shared by reference.
+pub fn snapshot_bytes(cfg: &Inkling2LoopConfig, dspark: bool, dflash2: bool) -> u64 {
+    ring_bytes(cfg)
+        + conv_state_bytes(cfg)
+        + if dspark { draft_slot_bytes(cfg) } else { 0 }
+        + if dflash2 { dflash_window_bytes() } else { 0 }
 }
 
 /// The tokens one slot's block table addresses: the context in pages.
@@ -487,7 +496,14 @@ mod tests {
         // the drafter adds its rings and f_rnn a slot
         let d = memory_profile(&c, &shipped_bits(), &o).unwrap();
         assert_eq!(d.drafter_state_bytes_per_slot(), draft_slot_bytes(&c));
-        assert_eq!(snapshot_bytes(&c, true), snapshot_bytes(&c, false) + draft_slot_bytes(&c));
+        assert_eq!(snapshot_bytes(&c, true, false), snapshot_bytes(&c, false, false) + draft_slot_bytes(&c));
+        // the trained DFlash2 draft adds its context window, alone or beside the pack's drafter
+        assert_eq!(snapshot_bytes(&c, false, true), snapshot_bytes(&c, false, false) + dflash_window_bytes());
+        assert_eq!(
+            snapshot_bytes(&c, true, true),
+            snapshot_bytes(&c, false, false) + draft_slot_bytes(&c) + dflash_window_bytes()
+        );
+        assert_eq!(dflash_window_bytes(), 5 * 2 * 2048 * 8 * 128 * 2);
         // no all-reduce: no staging or partial buffer, no vocabulary shard
         let step = step_items(&c, &off).unwrap();
         assert!(step.iter().all(|x| !x.0.contains("oneshot") && !x.0.contains("exchange") && x.0 != "partial"));

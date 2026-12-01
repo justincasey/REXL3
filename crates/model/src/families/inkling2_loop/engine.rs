@@ -426,14 +426,6 @@ pub fn refuse_unsupported_with(o: &ServeOptions, var: &dyn Fn(&str) -> Option<St
                 .into(),
         ));
     }
-    if dflash2_wanted(o) && !matches!(o.prefix_cache.request(), CacheRequest::Off) {
-        // the draft's context rings are not in the snapshot yet: a restore would draft on a ring that no longer matches the sequence
-        return Err(ModelError::Config(
-            "Inkling 2 Mini: --spec dflash2 with a prefix cache would draft on rings a snapshot does not carry (a restored slot's context \
-             would be stale): pass --prefix-cache off"
-                .into(),
-        ));
-    }
     if o.drafting && o.spec == SpecMode::Mtp {
         return Err(ModelError::Config("Inkling 2 Mini: --spec mtp: this pack has a block drafter, not an MTP head; pass --spec dspark".into()));
     }
@@ -450,14 +442,15 @@ pub fn refuse_unsupported_with(o: &ServeOptions, var: &dyn Fn(&str) -> Option<St
 }
 
 /// The key namespace of this pack's snapshots: the pack's identity (its fingerprint), the KV format, the page size, the window of the
-/// rings and whether the snapshot carries the block drafter's state (its layout differs). A different pack or cache format is a different
-/// namespace, so entries are never shared across them.
-pub fn prefix_namespace(pack_fingerprint: &str, drafter: bool) -> u64 {
+/// rings and which drafters' state the snapshot carries (its layout differs). A different pack or cache format is a different namespace, so
+/// entries are never shared across them.
+pub fn prefix_namespace(pack_fingerprint: &str, drafter: bool, dflash2: bool) -> u64 {
     let text = format!(
-        "rexl3-inkling2-loop-prefix-cache-v1|{pack_fingerprint}|kv=int8|page={}|ring={}|state=bf16-rings+bf16-conv|drafter={}",
+        "rexl3-inkling2-loop-prefix-cache-v1|{pack_fingerprint}|kv=int8|page={}|ring={}|state=bf16-rings+bf16-conv|drafter={}|dflash2={}",
         memory::PAGE_TOKENS,
         gb_cuda::inkling2_attn::RING_ROWS,
-        if drafter { "dspark-rings+frnn" } else { "none" }
+        if drafter { "dspark-rings+frnn" } else { "none" },
+        if dflash2 { "window-2048" } else { "none" }
     );
     text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
@@ -524,7 +517,7 @@ pub fn plan_with_free(
             cap(slots),
             vr,
             o.prefix_cache.request(),
-            memory::snapshot_bytes(cfg, drafter),
+            memory::snapshot_bytes(cfg, drafter, dflash2),
             0,
             max_context as u64,
         )
@@ -551,7 +544,7 @@ pub fn plan_with_free(
             "inkling2_loop: --prefix-cache on, and the plan leaves {:.2} GiB beside the KV pool: not enough for a cache (a snapshot slot is \
              {:.0} MiB); lower --max-model-len or --slots, lower the floor (REXL3_MEMORY_FLOOR_GIB) or start with --prefix-cache auto|off",
             gib(p.spare_bytes),
-            memory::snapshot_bytes(cfg, drafter) as f64 / 1048576.0
+            memory::snapshot_bytes(cfg, drafter, dflash2) as f64 / 1048576.0
         )));
     }
     // the pool holds the cache's pages on top of the pages admission hands out
@@ -875,7 +868,10 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     super::bootmem::stage("vision_tower");
     let mut backend = Inkling2LoopBackend::new(rank, sp.model.prefill_rows, sp.model.slots, sp.model.window_rows)?;
     if cache.enabled() {
-        backend = backend.with_prefix_cache(prefix_namespace(&crate::fingerprint::fingerprint(&ck), sp.drafter), cache)?;
+        backend = backend.with_prefix_cache(
+            prefix_namespace(&crate::fingerprint::fingerprint(&ck), sp.drafter, sp.dflash2),
+            cache,
+        )?;
     }
     super::bootmem::stage("prefix_cache_arena");
     let admission = sp
@@ -1454,11 +1450,12 @@ mod tests {
 
     #[test]
     fn the_prefix_namespace_follows_the_pack() {
-        let a = prefix_namespace("sha256:aa", false);
-        assert_eq!(a, prefix_namespace("sha256:aa", false));
-        assert_ne!(a, prefix_namespace("sha256:bb", false));
-        // a snapshot that carries the drafter's state is another layout
-        assert_ne!(a, prefix_namespace("sha256:aa", true));
+        let a = prefix_namespace("sha256:aa", false, false);
+        assert_eq!(a, prefix_namespace("sha256:aa", false, false));
+        assert_ne!(a, prefix_namespace("sha256:bb", false, false));
+        // a snapshot that carries either drafter's state is another layout
+        assert_ne!(a, prefix_namespace("sha256:aa", true, false));
+        assert_ne!(a, prefix_namespace("sha256:aa", false, true));
     }
 
     /// The cache and the image tower together: the tower's weights and one encode's buffers and the features in flight come out of the

@@ -16,31 +16,45 @@
 //!   last page of every global visit (K and V). A shared page is never written again through either holder: a position `< len` is
 //!   written once, and every later row lands past it.
 //!
-//! The fixed bytes of a slot are [`super::super::memory::snapshot_bytes`]: 168,919,040 B of rings and 1,916,928 B of conv state,
-//! 170,835,968 B, checked against the plan at [`Inkling2LoopRank::enable_snapshots`].
+//! * the pack drafter's rings and `f_rnn` when it is attached, and the trained DFlash2 draft's context rows when it is: the positions
+//!   `max(0, len - 2048)..len` of its ring, K and V of every draft layer, into per-layer `[snapshots][2048][kv_heads x head_dim]` bf16
+//!   buffers ([`Draft::save_window`]). No snapshot is taken while an attached drafter's context is not at `len` (a refused slot): the slot's
+//!   state is left as it is rather than snapshotting a stale ring.
+//!
+//! The fixed bytes of a slot are [`super::super::memory::snapshot_bytes`]: 168,919,040 B of rings and 1,916,928 B of conv state, plus each
+//! attached drafter's part (the pack drafter's 8,458,752 B, the DFlash2 draft's 41,943,040 B window), checked against the plan at
+//! [`Inkling2LoopRank::enable_snapshots`].
 
-use super::{draft_err, DevBuf, Inkling2LoopRank, KvError, ModelError};
+use super::{draft_err, DevBuf, Inkling2LoopRank, KvError, ModelError, Pick};
+use crate::draft::{Draft, LAYERS};
+use crate::families::inkling2_loop::memory;
+use gb_cuda::dflash2::DraftCtxLayout;
+use gb_cuda::inkling2::conv;
 use gb_cuda::inkling2::dspark::mini::MiniDrafter;
 use gb_cuda::inkling2::dspark::SlotBook;
-use crate::families::inkling2_loop::memory;
-use gb_cuda::inkling2::conv;
 use gb_cuda::inkling2_attn::{LayerKind, Ring};
 
 /// The window a sliding visit reads back: the positions before a row that its attention reaches.
 const WINDOW: usize = 1024;
 
-/// A held snapshot: the tokens it covers, the pages it holds a reference to and the drafter's book of the slot (None without a drafter).
+/// A held snapshot: the tokens it covers, the pages it holds a reference to, the pack drafter's book of the slot (None without that
+/// drafter) and the DFlash2 draft's context rows (`None` without that draft).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SnapMeta {
     len: usize,
     pages: Vec<u32>,
     book: Option<SlotBook>,
+    /// The DFlash2 draft's rows the snapshot keeps: positions `lo..lo + n` of the slot's ring, `n <= [`DraftCtxLayout::WINDOW`].
+    window: Option<(usize, usize)>,
 }
 
-/// The snapshot slots: one device buffer of `held.len()` slots of `bytes` each.
+/// The snapshot slots: one device buffer of `held.len()` slots of `bytes` each, and the DFlash2 draft's windows beside it (one K and one V
+/// buffer per draft layer, `[slots][WINDOW][kv_heads x head_dim]` bf16, the layout [`Draft::save_window`] writes).
 pub(super) struct SnapPool {
     buf: DevBuf,
     bytes: usize,
+    dk: Vec<DevBuf>,
+    dv: Vec<DevBuf>,
     held: Vec<Option<SnapMeta>>,
 }
 
@@ -52,13 +66,20 @@ struct Layout {
     out_conv: usize,
     rings: usize,
     visits: usize,
-    /// The drafter's part (its two rings and `f_rnn`, [`MiniDrafter::save_slot`]), last in the slot; 0 without a drafter.
+    /// The pack drafter's part (its two rings and `f_rnn`, [`MiniDrafter::save_slot`]), last in the slot's own region; 0 without it.
     draft: usize,
+    /// The DFlash2 draft's window (K and V of its five layers, [`Draft::window_snapshot_bytes`]); 0 without the draft.
+    dflash: usize,
 }
 
 impl Layout {
     fn total(&self) -> usize {
-        self.rings * self.ring + self.visits * (self.kv_conv + 2 * self.out_conv) + self.draft
+        self.rings * self.ring + self.visits * (self.kv_conv + 2 * self.out_conv) + self.draft + self.dflash
+    }
+
+    /// Bytes of one snapshot slot's own region: the windows are per-layer buffers of the whole pool, so they are not carved from it.
+    fn pool(&self) -> usize {
+        self.total() - self.dflash
     }
 }
 
@@ -84,7 +105,8 @@ impl Inkling2LoopRank {
             out_conv: conv::STATE_ROWS * self.d.hidden * 2,
             rings,
             visits: self.d.visits,
-            draft: if self.draft.is_some() { MiniDrafter::slot_snapshot_bytes() } else { 0 },
+            draft: if self.has_dspark() { MiniDrafter::slot_snapshot_bytes() } else { 0 },
+            dflash: if self.has_dflash() { Draft::window_snapshot_bytes() as usize } else { 0 },
         }
     }
 
@@ -98,17 +120,30 @@ impl Inkling2LoopRank {
         if self.snaps.is_some() || slots == 0 {
             return Err(ModelError::Config(format!("inkling2_loop: snapshot slots enabled twice or with {slots} slots")));
         }
-        let bytes = self.snapshot_bytes();
-        let priced = memory::snapshot_bytes(&self.cfg, self.draft.is_some());
+        let lay = self.snap_layout();
+        let bytes = lay.total();
+        let priced = memory::snapshot_bytes(&self.cfg, self.has_dspark(), self.has_dflash());
         if bytes as u64 != priced {
             return Err(ModelError::Config(format!(
                 "inkling2_loop: a snapshot holds {bytes} bytes, the memory model priced {priced}"
             )));
         }
+        let region = lay.pool();
         let total = slots
-            .checked_mul(bytes)
-            .ok_or_else(|| ModelError::Config(format!("inkling2_loop: {slots} snapshot slots of {bytes} bytes overflow")))?;
-        self.snaps = Some(SnapPool { buf: DevBuf::zeroed(total)?, bytes, held: vec![None; slots] });
+            .checked_mul(region)
+            .ok_or_else(|| ModelError::Config(format!("inkling2_loop: {slots} snapshot slots of {region} bytes overflow")))?;
+        // one K and one V buffer a draft layer, each holding every snapshot slot's window (the layout `Draft::save_window` writes); every
+        // slot is written by a snapshot before a restore reads it, so they are not zeroed
+        let (mut dk, mut dv) = (Vec::new(), Vec::new());
+        if lay.dflash > 0 {
+            let per = lay.dflash / (2 * LAYERS);
+            debug_assert_eq!(per * 2 * LAYERS, lay.dflash);
+            for _ in 0..LAYERS {
+                dk.push(DevBuf::alloc(slots * per)?);
+                dv.push(DevBuf::alloc(slots * per)?);
+            }
+        }
+        self.snaps = Some(SnapPool { buf: DevBuf::zeroed(total)?, bytes: region, dk, dv, held: vec![None; slots] });
         Ok(bytes as u64)
     }
 
@@ -156,14 +191,8 @@ impl Inkling2LoopRank {
         }
         debug_assert_eq!(off + lay.draft, (idx + 1) * pool.bytes);
         let mut saved = None;
-        if let Some(dr) = self.draft.as_mut() {
-            let Some(sd) = dr.dspark.as_mut() else {
-                // the DFlash2 draft's rings are not part of a snapshot, which is why `--spec dflash2` refuses a cache (`engine::refuse_unsupported`)
-                return Err(ModelError::Config(
-                    "Inkling 2 Mini: the DFlash2 draft's context is not carried in a prefix-cache snapshot".into(),
-                ));
-            };
-            let d = &mut sd.d;
+        if let Some(dr) = self.draft.as_mut().filter(|dr| dr.dspark.is_some()) {
+            let d = &mut dr.dspark.as_mut().expect("filtered").d;
             if save {
                 saved = Some(d.save_slot(slot, &mut pool.buf, off, st).map_err(draft_err)?);
             } else {
@@ -172,6 +201,17 @@ impl Inkling2LoopRank {
             }
         }
         Ok(saved)
+    }
+
+    /// Saves the DFlash2 draft's context rows a snapshot keeps: positions `max(0, len - WINDOW)..len` of `slot`'s ring into snapshot
+    /// `idx`'s per-layer buffers. `None` without the draft.
+    fn save_dflash_window(&mut self, slot: usize, len: usize, idx: usize) -> Result<Option<(usize, usize)>, ModelError> {
+        let (Some(pool), Some(dr)) = (self.snaps.as_mut(), self.draft.as_mut()) else { return Ok(None) };
+        let Some(f) = dr.dflash2.as_mut() else { return Ok(None) };
+        let lo = len.saturating_sub(DraftCtxLayout::WINDOW);
+        let n = len - lo;
+        f.d.save_window(slot, lo, n, &mut pool.dk, &mut pool.dv, idx, &self.st)?;
+        Ok(Some((lo, n)))
     }
 
     /// A snapshot of `slot` after its first `len` tokens (the pending commits applied first): its state into a free snapshot slot and
@@ -195,14 +235,18 @@ impl Inkling2LoopRank {
             )));
         }
         // a drafter that is not at the snapshot's length (a slot it was refused) is no state to restore: no snapshot of it
-        if self.draft.as_ref().is_some_and(|dr| dr.len_of(crate::families::inkling2_loop::model::Pick::Dspark, slot) != Some(len)
-            && dr.len_of(crate::families::inkling2_loop::model::Pick::Dflash2, slot) != Some(len)) {
-            eprintln!("rexl3 level=warn event=inkling2_loop_snapshot_skipped slot={slot} len={len} reason=\"the drafter's context is not at the snapshot's length\"");
+        let unsynced = self.draft.as_ref().is_some_and(|dr| {
+            (dr.dspark.is_some() && dr.len_of(Pick::Dspark, slot) != Some(len))
+                || (dr.dflash2.is_some() && dr.len_of(Pick::Dflash2, slot) != Some(len))
+        });
+        if unsynced {
+            eprintln!("rexl3 level=warn event=inkling2_loop_snapshot_skipped slot={slot} len={len} reason=\"a drafter's context is not at the snapshot's length\"");
             return Ok(None);
         }
         let book = self.move_state(slot, idx, true, None)?;
+        let window = self.save_dflash_window(slot, len, idx)?;
         let pages = self.tables.retain_prefix(slot, need);
-        self.snaps.as_mut().expect("checked above").held[idx] = Some(SnapMeta { len, pages: pages.clone(), book });
+        self.snaps.as_mut().expect("checked above").held[idx] = Some(SnapMeta { len, pages: pages.clone(), book, window });
         Ok(Some((idx as u32, pages)))
     }
 
@@ -213,8 +257,8 @@ impl Inkling2LoopRank {
         self.check_slot(slot)?;
         self.apply_pending()?;
         let pool = self.snaps.as_ref().ok_or_else(|| ModelError::Request("the prefix cache is not enabled".into()))?;
-        let book = match pool.held.get(snap as usize) {
-            Some(Some(m)) if m.len == len && m.pages == pages => m.book,
+        let (book, window) = match pool.held.get(snap as usize) {
+            Some(Some(m)) if m.len == len && m.pages == pages => (m.book, m.window),
             other => {
                 return Err(ModelError::Request(format!(
                     "snapshot {snap} of {len} tokens and {} pages is not held (it holds {:?})",
@@ -257,7 +301,23 @@ impl Inkling2LoopRank {
                     sd.d.copy_plane_page(src as u32, dst as u32, &self.st).map_err(draft_err)?;
                 }
             }
-            self.move_state(slot, snap as usize, false, book).map(|_| ())
+            self.move_state(slot, snap as usize, false, book).map(|_| ())?;
+            if let Some((lo, n)) = window {
+                let (p, st) = (self.snaps.as_ref().expect("enabled"), &self.st);
+                let f = self.draft.as_mut().and_then(|dr| dr.dflash2.as_mut()).ok_or_else(|| {
+                    ModelError::Request("a snapshot holds the DFlash2 draft's window and this rank has no DFlash2 draft".into())
+                })?;
+                f.d.load_window(slot, lo, n, &p.dk, &p.dv, snap as usize, st)?;
+                f.end[slot] = len;
+            } else if let Some(f) = self.draft.as_mut().and_then(|dr| dr.dflash2.as_mut()) {
+                // the snapshot holds no draft state (the draft was not at its length): this slot drafts nothing from it until its next
+                // sequence, rather than drafting on a ring no snapshot carried
+                eprintln!(
+                    "rexl3 level=warn event=inkling2_loop_restore_no_draft_state slot={slot} snapshot={snap} len={len}"
+                );
+                f.end[slot] = 0;
+            }
+            Ok(())
         })();
         if let Err(e) = run {
             self.end_slot(slot);

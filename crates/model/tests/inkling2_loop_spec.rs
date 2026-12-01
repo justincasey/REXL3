@@ -8,7 +8,9 @@
 //! * `graph_replay_equals_eager_with_taps_on`: a replayed window writes the eager window's taps (and answers its logits and candidates);
 //! * `the_drafter_follows_prefill_and_commits`: the drafter's length after prefill, after commits of 1, 3, 8 rows and a rollback; the requests it
 //!   refuses; proposals are deterministic and independent of their batch;
-//! * `draft_equals_the_forced_replay`: a prompt prefilled in one chunk and in two gives the same drafts, round after round of verified windows.
+//! * `draft_equals_the_forced_replay`: a prompt prefilled in one chunk and in two gives the same drafts, round after round of verified windows;
+//! * `a_dflash2_snapshot_restores_the_context_window` (needs `REXL3_INKLING2_LOOP_DRAFT_DIR`): a snapshot carries the trained DFlash2 draft's
+//!   context window (a wrapped one included), and the restored slot drafts what the slot it was taken from drafts.
 //!
 //! The ranks load the pack once each and the tests run one at a time (the weights are 14 GB a rank). Lines starting `LOOP_SPEC_` are the measured
 //! values. Needs `REXL3_INKLING2_LOOP_DIR` and `LOOP_LONG_IDS_FILE` (1,100 to 2,000 ids); without a device or the variables a test returns.
@@ -451,7 +453,7 @@ fn snapshot_rank(env: &Env) -> Inkling2LoopRank {
     let opts = ModelOptions { slots: 4, kv_pages: 48, max_context: 4096, prefill_rows: 2000, window_rows: 16 };
     let mut rank = rank_with(env, true, opts);
     let bytes = rank.enable_snapshots(2).unwrap();
-    let priced = gb_model::families::inkling2_loop::memory::snapshot_bytes(&rank.cfg, true);
+    let priced = gb_model::families::inkling2_loop::memory::snapshot_bytes(&rank.cfg, true, false);
     assert_eq!(bytes, priced, "a snapshot slot holds the bytes the memory model priced");
     println!("LOOP_SPEC_snapshot_bytes {bytes} priced {priced}");
     rank
@@ -494,6 +496,90 @@ fn a_snapshot_restores_the_drafters_proposals() {
         rank.end_slot(0);
         rank.end_slot(1);
     }
+}
+
+/// The trained DFlash2 draft's pack, when the environment names one (the published checkpoint or an EXL3 copy): the test that restores its
+/// context window runs only then, as the other family's draft tests do.
+fn dflash_dir() -> Option<PathBuf> {
+    match std::env::var_os("REXL3_INKLING2_LOOP_DRAFT_DIR").map(PathBuf::from) {
+        Some(d) if d.join("config.json").exists() => Some(d),
+        _ => {
+            eprintln!("REXL3_INKLING2_LOOP_DRAFT_DIR is not set (or has no config.json): not run");
+            None
+        }
+    }
+}
+
+/// [`snapshot_rank`] with the trained DFlash2 draft attached instead of the pack's own, and 2 snapshot slots of both states' bytes.
+fn snapshot_rank_dflash(env: &Env, dir: &Path) -> Inkling2LoopRank {
+    use gb_model::draft::{Draft, DraftGeom, BLOCK};
+    let cfg = Inkling2LoopConfig::from_json(&serde_json::from_str(&std::fs::read_to_string(env.dir.join("config.json")).unwrap()).unwrap())
+        .unwrap();
+    let (ck, inv) = inventory::scan(&env.dir).unwrap();
+    let w = bind::bind(&cfg, &inv).unwrap();
+    let head_bits = w.unembed.bits() as usize;
+    let dw = device::load(&cfg, &env.dir, &ck, &inv, &w).unwrap();
+    let opts = ModelOptions { slots: 4, kv_pages: 48, max_context: 4096, prefill_rows: 2000, window_rows: 16 };
+    let mut rank = Inkling2LoopRank::new(cfg.clone(), dw, opts.clone()).unwrap();
+    let pack = gb_model::pack::Pack::open(dir).unwrap();
+    let (draft, _) = Draft::load_geom_quant(
+        &pack,
+        DraftGeom::INKLING2_MINI,
+        head_bits,
+        cfg.vocab.next_multiple_of(128),
+        opts.slots,
+        2048,
+        BLOCK,
+        0,
+    )
+    .unwrap();
+    rank.attach_dflash(draft).unwrap();
+    let bytes = rank.enable_snapshots(2).unwrap();
+    let priced = gb_model::families::inkling2_loop::memory::snapshot_bytes(&cfg, false, true);
+    assert_eq!(bytes, priced, "a snapshot slot holds the DFlash2 window the memory model priced");
+    println!("LOOP_SPEC_dflash_snapshot_bytes {bytes} priced {priced}");
+    rank
+}
+
+#[test]
+fn a_dflash2_snapshot_restores_the_context_window() {
+    let _g = serial();
+    let Some(env) = env() else { return };
+    let Some(ddir) = dflash_dir() else { return };
+    // 3,000 tokens: the window is the last 2,048, and it wraps the draft's 2,560-row ring (lo 952, 1,608 rows before the wrap)
+    let (cap, w) = (gb_cuda::dflash2::DraftCtxLayout::DEFAULT_CAP, gb_cuda::dflash2::DraftCtxLayout::WINDOW);
+    let p: Vec<u32> = env.tokens.iter().cycle().take(3000).copied().collect();
+    let n = p.len();
+    let lo = n - w;
+    assert!(lo % cap + w > cap, "the window wraps the ring");
+    let mut rank = snapshot_rank_dflash(&env, &ddir);
+    rank.begin_slot(0).unwrap();
+    prefill_range(&mut rank, 0, &p, 0, n);
+    assert_eq!(rank.draft_len(0), Some(n), "the draft's context after the prefill");
+    let want = rank.dflash().unwrap().ring_window_hash(0, lo, w).unwrap();
+    let (snap, pages) = rank.take_snapshot(0, n).unwrap().expect("a snapshot of the prefill");
+    rank.restore_prefix(1, snap, &pages, n).unwrap();
+    rank.flush().unwrap();
+    assert_eq!(rank.draft_len(1), Some(n), "the restore left the draft's context empty");
+    assert_eq!(
+        rank.dflash().unwrap().ring_window_hash(1, lo, w).unwrap(),
+        want,
+        "the restored context window is the snapshot's, bit for bit"
+    );
+    // the restored slot drafts what the slot the snapshot was taken from drafts, and its proposals are not empty
+    let anchor = env.tokens[5];
+    let first = equal_proposals(&mut rank, 0, 1, n, anchor, "after the restore");
+    assert!(first.iter().any(|&t| t != 0));
+    let (drafts, acc, next) = verify_round(&mut rank, 0, 1, n, anchor, "the restore's first round");
+    assert_eq!(drafts, first);
+    let after = n + acc + 1;
+    equal_proposals(&mut rank, 0, 1, after, next, "after the commit");
+    assert_eq!(rank.draft_len(0), Some(after), "slot 0's context after the commit");
+    assert_eq!(rank.draft_len(1), Some(after), "slot 1's context after the commit");
+    println!("LOOP_SPEC_dflash_snapshot cut {n} lo {lo} pages {} drafts {first:?} accepted {acc}", pages.len());
+    rank.release_prefix(snap, &pages);
+    rank.end_slot(0);
+    rank.end_slot(1);
 }
 
 #[test]
