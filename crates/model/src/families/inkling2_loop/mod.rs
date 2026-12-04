@@ -166,7 +166,7 @@ fn read_config(dir: &Path) -> Result<Value, FamilyError> {
 fn pack_bits(dir: &Path, cfg: &Inkling2LoopConfig) -> Result<weights::PackBits, String> {
     let inv = inventory::from_pack(dir)?;
     let w = bind::bind(cfg, &inv).map_err(|e| e.to_string())?;
-    w.census().pack_bits()
+    Ok(w.pack_bits())
 }
 
 /// The memory model of the Mini's rank, ready to be evaluated at any serving settings. The widths it prices the tower's weights at are

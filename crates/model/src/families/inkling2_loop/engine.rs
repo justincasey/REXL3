@@ -728,7 +728,7 @@ pub fn build(fam: &FamilyPlan, ctx: &BuildCtx<'_>, cfg: &Inkling2LoopConfig) -> 
     let (ck, inv) = inventory::scan(&fam.dir).map_err(ModelError::Config)?;
     refuse_images_without_tower(o, &inv)?;
     let w = bind::bind(cfg, &inv).map_err(|e| ModelError::Config(e.to_string()))?;
-    let bits = w.census().pack_bits().map_err(ModelError::Config)?;
+    let bits = w.pack_bits();
     // the config against the kernels (target, drafter, tower), before any weight is read
     refuse_pack(cfg, o)?;
     // the trained DFlash2 draft is loaded BEFORE the plan: its bytes are then the device's own (the plan reads the free memory the device
@@ -944,7 +944,7 @@ mod tests {
 
     /// The widths of the shipped pack (the weights test's): 7,944 routed tensors at 4 bits and 1,272 at 5, 6-bit attention.
     fn shipped_bits() -> PackBits {
-        PackBits { routed: BTreeMap::from([(4, 7944), (5, 1272)]), attention: 6, unembed: 6, vision: 6, drafter: 4 }
+        PackBits::uniform(&cfg(), BTreeMap::from([(4, 7944), (5, 1272)]), 6, 6, 6, 4)
     }
 
     fn options(slots: usize, max_len: usize) -> ServeOptions {
@@ -998,7 +998,7 @@ mod tests {
         let dir = std::path::PathBuf::from(dir);
         let c = Inkling2LoopConfig::from_dir(&dir).unwrap();
         let inv = inventory::from_pack(&dir).unwrap();
-        let bits = bind::bind(&c, &inv).unwrap().census().pack_bits().unwrap();
+        let bits = bind::bind(&c, &inv).unwrap().pack_bits();
         assert_eq!(loaded_weight_bytes(&c, &bits), 14_552_899_328);
     }
 

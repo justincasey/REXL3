@@ -412,7 +412,7 @@ mod tests {
     /// The widths of the shipped pack: 7,944 routed tensors at 4 bits and 1,272 at 5 (the port spec A.3, from the census), 6-bit
     /// attention, unembed and vision, a 4-bit drafter.
     fn shipped_bits() -> PackBits {
-        PackBits { routed: BTreeMap::from([(4, 7944), (5, 1272)]), attention: 6, unembed: 6, vision: 6, drafter: 4 }
+        PackBits::uniform(&cfg(), BTreeMap::from([(4, 7944), (5, 1272)]), 6, 6, 6, 4)
     }
 
     fn opts(mtp: bool) -> MemoryOptions {

@@ -17,8 +17,8 @@
 //! **Mixed K.** The pack's EXL3 widths are not in the config (`quantization_config` names only the method): each group's width and
 //! codebook are the ones its own trellis and marker say. The bind accepts any whole width per group, so one MoE layer holds 4-bit and
 //! 5-bit experts side by side, and one expert holds a 5-bit `down_proj` beside 4-bit `gate_proj` and `up_proj`. What it found is
-//! reported as a [`KCensus`] (per group kind, per layer, and per expert class), which also gives the widths the weight model needs
-//! ([`KCensus::pack_bits`]). Whether a kernel serves a given width or a given mix is the kernels' to say, not the bind's.
+//! reported as a [`KCensus`] (per group kind, per layer, and per expert class), and the weight model's widths come from
+//! [`Inkling2LoopWeights::pack_bits`], per group, so a pack whose groups mix widths plans at those widths. Whether a kernel serves a given width or a given mix is the kernels' to say, not the bind's.
 //!
 //! | what | form |
 //! |---|---|
@@ -31,7 +31,7 @@
 
 use super::config::Inkling2LoopConfig;
 use super::inventory::{GroupInfo, PackInventory};
-use super::weights::PackBits;
+use super::weights::{AttnWidths, DrafterWidths, PackBits, VisionWidths};
 use gb_exl3::Codebook;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -347,26 +347,6 @@ impl KCensus {
         c
     }
 
-    /// The widths in the form the weight model takes. A pack whose attention, unembed, vision or drafter groups mix widths is not
-    /// one the closed-form weight model describes: an error naming the kind.
-    pub fn pack_bits(&self) -> Result<PackBits, String> {
-        let one = |what: &str, m: &BTreeMap<u8, u64>| match m.len() {
-            1 => Ok(*m.keys().next().expect("one entry")),
-            0 => Err(format!("the pack has no {what} groups")),
-            _ => Err(format!(
-                "the {what} groups mix widths {:?}: no single width for the weight model",
-                m.keys().collect::<Vec<_>>()
-            )),
-        };
-        Ok(PackBits {
-            routed: self.routed.clone(),
-            attention: one("attention", &self.attention)?,
-            unembed: one("unembed", &self.unembed)?,
-            vision: one("vision", &self.vision)?,
-            drafter: one("drafter", &self.drafter)?,
-        })
-    }
-
     /// Mean bits per routed expert weight (every projection has the same element count).
     pub fn routed_mean_bits(&self) -> f64 {
         let n: u64 = self.routed.values().sum();
@@ -460,6 +440,60 @@ impl Inkling2LoopWeights {
     /// The widths and codebooks this pack carries.
     pub fn census(&self) -> KCensus {
         KCensus::of(self)
+    }
+
+    /// The widths the weight model prices, per group: attention and the drafter layer by layer, the tower block by block, so a pack
+    /// whose groups mix widths binds and plans at those widths.
+    pub fn pack_bits(&self) -> PackBits {
+        let mut routed = BTreeMap::new();
+        for layer in &self.layers {
+            for e in &layer.experts {
+                for l in [&e.gate, &e.up, &e.down] {
+                    *routed.entry(l.bits()).or_default() += 1;
+                }
+            }
+        }
+        let attention = self
+            .layers
+            .iter()
+            .map(|l| {
+                let a = &l.attn;
+                AttnWidths { wq: a.wq.bits(), wr: a.wr.bits(), gate: a.gate.bits(), wk: a.wk.bits(), wv: a.wv.bits(), wo: a.wo.bits() }
+            })
+            .collect();
+        let vision = VisionWidths {
+            blocks: self
+                .vision
+                .layers
+                .iter()
+                .map(|l| [l.q.bits(), l.k.bits(), l.v.bits(), l.out.bits(), l.c_fc.bits(), l.c_proj.bits()])
+                .collect(),
+            proj_in: self.vision.proj_in.bits(),
+            proj_out: self.vision.proj_out.bits(),
+        };
+        let drafter = DrafterWidths {
+            layers: self
+                .drafter
+                .layers
+                .iter()
+                .map(|l| {
+                    [
+                        l.q_proj.bits(),
+                        l.k_proj.bits(),
+                        l.v_proj.bits(),
+                        l.o_proj.bits(),
+                        l.k_proj_ctx.bits(),
+                        l.v_proj_ctx.bits(),
+                        l.gate_proj.bits(),
+                        l.up_proj.bits(),
+                        l.down_proj.bits(),
+                    ]
+                })
+                .collect(),
+            rnn_proj: self.drafter.markov.rnn_proj.bits(),
+            hidden_out: self.drafter.markov.hidden_out.bits(),
+        };
+        PackBits { routed, attention, unembed: self.unembed.bits(), vision, drafter }
     }
 }
 
@@ -886,9 +920,14 @@ mod tests {
         assert_eq!((layer1.experts[3].gate.bits(), layer1.experts[3].down.bits()), (4, 5));
         // mean routed width: (39 x 4 + 9 x 5) / 48
         assert!((k.routed_mean_bits() - (39.0 * 4.0 + 9.0 * 5.0) / 48.0).abs() < 1e-12);
-        // the widths the weight model takes
-        let bits = k.pack_bits().unwrap();
-        assert_eq!((bits.attention, bits.unembed, bits.vision, bits.drafter), (6, 6, 6, 4));
+        // the widths the weight model takes: the fixture's single widths, per group
+        let bits = w.pack_bits();
+        assert!(bits.attention.iter().all(|a| *a == AttnWidths::uniform(6)));
+        assert_eq!(bits.unembed, 6);
+        assert_eq!((bits.vision.proj_in, bits.vision.proj_out), (6, 6));
+        assert!(bits.vision.blocks.iter().all(|b| *b == [6; 6]));
+        assert_eq!((bits.drafter.rnn_proj, bits.drafter.hidden_out), (4, 4));
+        assert!(bits.drafter.layers.iter().all(|l| *l == [4; 9]));
         assert_eq!(bits.routed, counts(&[(4, 39), (5, 9)]));
     }
 
@@ -939,15 +978,23 @@ mod tests {
         assert_eq!((ctl.attn.down.shape.clone(), ctl.mlp.gain.shape.clone()), (vec![64, 4608], vec![2304, 64]));
     }
 
-    /// The closed-form weight model (`weights::weight_bytes`, which reproduces the memory-fit notes on the real pack) against the bytes the bind
-    /// actually claims on the fixture, component by component: the formula's shapes are the pack's.
-    #[test]
-    fn bind_claimed_bytes_equal_the_weight_model_component_by_component() {
+    /// Make one group's trellis say `bits` (the bind checks its `(k, n)`; the trellis' bytes follow the width).
+    fn set_group_width(t: &mut PackInventory, prefix: &str, bits: u8) {
+        let g = t.groups.get_mut(prefix).unwrap();
+        g.bits = gb_exl3::Bits::from_twice(2 * bits).unwrap();
+        let (a, b) = (g.k / 16, g.n / 16);
+        g.trellis.shape = vec![a, b, 16 * bits as usize];
+        g.trellis.bytes = (a * b * 16 * bits as usize * 2) as u64;
+    }
+
+    /// The closed-form weight model (`weights::weight_bytes`, which reproduces the memory-fit notes on the real pack) against the bytes the
+    /// bind actually claims, component by component, and against the plan's text bytes: the device's own, the model less the tower and the
+    /// drafter, less the codebook marker a group loses, plus the loader's f32 copies of two norms.
+    fn assert_model_matches_claimed(c: &Inkling2LoopConfig, w: &Inkling2LoopWeights) -> super::super::weights::WeightBytes {
         use super::super::weights::weight_bytes;
-        let c = fixture_cfg();
-        let w = bind(&c, inv()).unwrap();
-        let k = w.census();
-        let model = weight_bytes(&c, &k.pack_bits().unwrap());
+        use super::super::engine::loaded_weight_bytes;
+        let bits = w.pack_bits();
+        let model = weight_bytes(c, &bits);
         let plain = |ts: &[&Tensor]| ts.iter().map(|t| t.bytes()).sum::<u64>();
         let lin = |ls: &[&Linear]| ls.iter().map(|l| l.bytes()).sum::<u64>();
         let (mut routed, mut attn, mut glue) = (0, 0, 0);
@@ -1007,6 +1054,45 @@ mod tests {
         assert_eq!(model.drafter, drafter, "drafter");
         assert_eq!((model.embedding, model.unembed), (w.embed.bytes(), w.unembed.bytes()));
         assert_eq!(model.total(), w.bytes());
+        // the plan's text bytes: the device holds the pack's groups less their markers, plus the two f32 norm copies
+        let groups = bits.routed.values().sum::<u64>() + c.layers as u64 * 6 + 1;
+        let h = c.hidden as u64;
+        assert_eq!(
+            loaded_weight_bytes(c, &bits),
+            w.bytes() - vision - drafter - 4 * groups + (h * 4 - h * 2) + h * 4,
+            "the plan prices what the loader holds"
+        );
+        model
+    }
+
+    #[test]
+    fn bind_claimed_bytes_equal_the_weight_model_component_by_component() {
+        let c = fixture_cfg();
+        assert_model_matches_claimed(&c, &bind(&c, inv()).unwrap());
+    }
+
+    /// A pack whose attention groups mix EXL3 widths (6 and 7) binds, and the model prices and plans every group at its own width.
+    #[test]
+    fn bind_accepts_a_mixed_attention_pack_and_prices_and_plans_each_group() {
+        use super::super::weights::{exl3_bytes, weight_bytes};
+        let c = fixture_cfg();
+        let mut t = inv().clone();
+        set_group_width(&mut t, "model.llm.layers.0.attn.wk_dv", 7);
+        set_group_width(&mut t, "model.llm.layers.1.attn.gate_attn", 7);
+        let w = bind(&c, &t).unwrap();
+        let bits = w.pack_bits();
+        assert_eq!((bits.attention[0].wk, bits.attention[1].gate), (7, 7));
+        assert_eq!((bits.attention[0].wq, bits.attention[1].wq), (6, 6));
+        assert!(bits.attention[1..].iter().all(|a| a.wo == 6));
+        assert_eq!(w.census().attention, counts(&[(6, 10), (7, 2)]));
+        // the model prices the pack to the byte, and the plan prices the loader's bytes
+        let model = assert_model_matches_claimed(&c, &w);
+        // the two 7-bit groups' delta against a uniform 6-bit pack, group by group
+        let uniform = weight_bytes(&c, &PackBits::uniform(&c, bits.routed.clone(), 6, 6, 6, 4));
+        let (h, q, kv) = (c.hidden as u64, (c.heads * c.head_dim) as u64, (c.kv_heads * c.head_dim) as u64);
+        let delta = (exl3_bytes(h, kv, 7, false) - exl3_bytes(h, kv, 6, false))
+            + (exl3_bytes(h, q, 7, false) - exl3_bytes(h, q, 6, false));
+        assert_eq!(model.attention - uniform.attention, delta);
     }
 
     #[test]
@@ -1090,12 +1176,13 @@ mod tests {
     }
 
     #[test]
-    fn bind_the_k_census_refuses_a_weight_model_it_cannot_describe() {
+    fn bind_a_mixed_width_attention_group_is_claimed_at_its_own_width() {
         let c = fixture_cfg();
         let mut t = inv().clone();
-        t.groups.get_mut("model.llm.layers.0.attn.wq_du").unwrap().bits = gb_exl3::Bits::from_twice(8).unwrap();
-        let k = bind(&c, &t).unwrap().census();
-        assert_eq!(k.attention, counts(&[(4, 1), (6, 11)]));
-        assert!(k.pack_bits().unwrap_err().contains("attention groups mix widths [4, 6]"));
+        set_group_width(&mut t, "model.llm.layers.0.attn.wq_du", 4);
+        let w = bind(&c, &t).unwrap();
+        assert_eq!(w.census().attention, counts(&[(4, 1), (6, 11)]));
+        assert_eq!(w.pack_bits().attention[0].wq, 4);
+        assert_model_matches_claimed(&c, &w);
     }
 }
