@@ -35,7 +35,7 @@ pub struct SnapPool {
 impl SnapPool {
     /// Bytes of one snapshot slot for a model with (`with_draft`) or without a draft. The memory plan and the allocation both use this.
     pub fn bytes_per_slot(cfg: &QwenConfig, with_draft: bool) -> u64 {
-        cfg.state_bytes_per_seq() + if with_draft { Draft::window_snapshot_bytes() } else { 0 }
+        cfg.state_bytes_per_seq() + if with_draft { crate::draft::DraftGeom::QWEN38.window_snapshot_bytes() } else { 0 }
     }
 
     pub fn new(cfg: &QwenConfig, slots: usize, with_draft: bool) -> Result<Self, ModelError> {
@@ -131,7 +131,7 @@ mod tests {
         // 48 x (48 x 128 x 128 x 4 + 3 x 10240 x 2)
         assert_eq!(c.state_bytes_per_seq(), 153_944_064);
         // 5 layers x (K, V) x 2,048 positions x (8 kv heads x 128 x 2 bytes)
-        assert_eq!(Draft::window_snapshot_bytes(), 41_943_040);
+        assert_eq!(crate::draft::DraftGeom::QWEN38.window_snapshot_bytes(), 41_943_040);
         assert_eq!(SnapPool::bytes_per_slot(&c, true), 195_887_104);
         assert_eq!(SnapPool::bytes_per_slot(&c, false), 153_944_064);
     }

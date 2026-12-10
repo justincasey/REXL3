@@ -23,20 +23,39 @@ use std::path::Path;
 /// The slot bookkeeping of a draft context and the first prompt row it absorbs: the same host logic as GLM's (no device state).
 pub use crate::families::glm::dflash::{ctx_from, CtxBook, WINDOW};
 
-/// The trunk layers the draft taps (its config's `dflash_config.target_layer_ids`), in the order the fc reads them.
+/// The trunk layers the Qwen3.8-Flash-Next draft taps (its config's `dflash_config.target_layer_ids`), in the order the fc reads
+/// them. The `qwen4_moe` pack's own draft taps [`DraftGeom::FLASH_NEXT_QWEN4_MOE`]'s layers instead, and the model reads the geometry
+/// it loaded ([`FlashNextModel::dflash_tap_layers`]).
 pub const TAP_LAYERS: [usize; TAPS] = DraftGeom::FLASH_NEXT.tap_layers;
 
-/// Which tap column the output of trunk layer `layer` goes to, if any.
-pub fn tap_of(layer: usize) -> Option<usize> {
-    TAP_LAYERS.iter().position(|&l| l == layer)
+/// Which tap column the output of trunk layer `layer` goes to under `taps`, if any.
+pub fn tap_of_in(taps: &[usize; TAPS], layer: usize) -> Option<usize> {
+    taps.iter().position(|&l| l == layer)
+}
+
+/// The geometry a Flash-Next target of this shape drafts with: the `qwen4_moe` trunk (hidden 2048) takes its own DFlash2 pack, every
+/// other Flash-Next shape the Qwen3.8-Flash-Next one. A shape with neither geometry refuses the draft by name in [`check_dir`].
+pub fn geometry_for(cfg: &FlashNextConfig) -> Result<&'static DraftGeom, ModelError> {
+    let g = if cfg.hidden == DraftGeom::FLASH_NEXT_QWEN4_MOE.hidden {
+        &DraftGeom::FLASH_NEXT_QWEN4_MOE
+    } else {
+        &DraftGeom::FLASH_NEXT
+    };
+    if g.hidden != cfg.hidden || g.vocab != cfg.vocab {
+        return Err(ModelError::Config(format!(
+            "no DFlash2 draft geometry of this engine drafts for a target of hidden size {} and vocabulary {}",
+            cfg.hidden, cfg.vocab
+        )));
+    }
+    Ok(g)
 }
 
 /// The structural check of the draft in `dir` for a Flash-Next target of `cfg` ([`crate::draft::check_draft_pack`]): its fingerprint and
 /// geometry, or every mismatch by name.
 pub fn check_dir(dir: &Path, cfg: &FlashNextConfig) -> Result<DraftCheck, ModelError> {
-    let expect = DraftExpect { hidden: cfg.hidden, vocab: cfg.vocab, tap_layers: TAP_LAYERS, target_layers: cfg.layers };
-    crate::draft::check_draft_pack(dir, &DraftGeom::FLASH_NEXT, &expect)
-        .map_err(|e| ModelError::Config(format!("{}: {e}", dir.display())))
+    let geom = geometry_for(cfg)?;
+    let expect = DraftExpect { hidden: cfg.hidden, vocab: cfg.vocab, tap_layers: geom.tap_layers, target_layers: cfg.layers };
+    crate::draft::check_draft_pack(dir, geom, &expect).map_err(|e| ModelError::Config(format!("{}: {e}", dir.display())))
 }
 
 #[cfg(test)]
@@ -46,8 +65,13 @@ mod tests {
     #[test]
     fn the_taps_are_the_geometrys_layers_in_fc_order() {
         assert_eq!(TAP_LAYERS, [5, 15, 25, 35, 45]);
-        assert_eq!((0..48).filter_map(tap_of).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
-        assert_eq!((tap_of(5), tap_of(45), tap_of(47)), (Some(0), Some(4), None));
+        assert_eq!((0..48).filter_map(|l| tap_of_in(&TAP_LAYERS, l)).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
+        assert_eq!((tap_of_in(&TAP_LAYERS, 5), tap_of_in(&TAP_LAYERS, 45), tap_of_in(&TAP_LAYERS, 47)), (Some(0), Some(4), None));
+        // the qwen4_moe draft taps its own layers, not the Qwen3.8 draft's
+        assert_eq!(
+            (0..48).filter_map(|l| tap_of_in(&DraftGeom::FLASH_NEXT_QWEN4_MOE.tap_layers, l)).collect::<Vec<_>>(),
+            vec![19, 23, 27, 31, 35]
+        );
     }
 
     /// Our 4.00 bpw quantization (`REXL3_FN_DRAFT_DIR`, CPU, headers only) for the shipped target's config: accepted on its structure

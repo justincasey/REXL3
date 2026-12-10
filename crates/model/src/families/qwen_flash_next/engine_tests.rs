@@ -182,7 +182,11 @@ fn the_listed_draft_pair_is_validated_under_the_pairs_name() {
 #[test]
 fn the_drafter_line_names_the_targets_own_pair_and_never_another_targets() {
     use crate::fingerprint::{FLASH_NEXT_DFLASH2_Q4_FP, QFN305_FP, VALIDATED_GLM53_DRAFT};
-    let c = crate::draft::DraftCheck { fingerprint: FLASH_NEXT_DFLASH2_Q4_FP.into(), geometry: "qwen38-flash-next" };
+    let c = crate::draft::DraftCheck {
+        fingerprint: FLASH_NEXT_DFLASH2_Q4_FP.into(),
+        geometry: "qwen38-flash-next",
+        geom: crate::draft::DraftGeom::FLASH_NEXT,
+    };
     assert_eq!(c.how(QFN305_FP), "listed (Qwen3.8-Flash-Next-EXL3-3.05bpw + Qwen3.8-Flash-Next-DFlash2 REXL3 4.00bpw)");
     assert_eq!(c.how(VALIDATED_GLM53_DRAFT[0].1), "structural (qwen38-flash-next)");
     assert_eq!(c.how("sha256:unlisted"), "structural (qwen38-flash-next)");

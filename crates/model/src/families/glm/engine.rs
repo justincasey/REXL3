@@ -787,9 +787,10 @@ mod tests {
     /// gets a structural draft too. The shipped pair's facts keep their exact text.
     #[test]
     fn the_pack_check_names_the_targets_own_pair_and_never_another_targets() {
-        use crate::draft::DraftCheck;
+        use crate::draft::{DraftCheck, DraftGeom};
         use crate::fingerprint::{validated_pack, GLM53_DFLASH2_FP, VALIDATED_GLM53_DRAFT, VALIDATED_TEXT};
-        let published = DraftCheck { fingerprint: GLM53_DFLASH2_FP.into(), geometry: "glm53-flash" };
+        let published =
+            DraftCheck { fingerprint: GLM53_DFLASH2_FP.into(), geometry: "glm53-flash", geom: DraftGeom::GLM53_FLASH };
         // the shipped pair, byte for byte
         let glm = VALIDATED_GLM53_DRAFT[0].1;
         let glm_alone = validated_pack(glm, None).unwrap();

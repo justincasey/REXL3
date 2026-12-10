@@ -418,7 +418,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     boot::fact("ngram_warm", warm_word(want_warm, mode));
     boot::fact("prefill_contract", prefill_contract);
     let kv_tokens_cap = o.kv_tokens.unwrap_or(max_context).min(max_context) as u64;
-    let snapshot_bytes = prefix::snapshot_bytes_with(&cfg, with_mtp, draft.is_some());
+    let snapshot_bytes = prefix::snapshot_bytes_with(&cfg, with_mtp, draft.as_ref().map(|d| &d.draft.geom));
     // the cache is sized from the window, for `auto` and an explicit `--prefix-cache-mib` alike (`docs/PREFIX_CACHE_SIZING.md` section 5)
     let plan_at = |slots: usize| {
         plan_memory_cached_windowed(
@@ -627,7 +627,7 @@ fn load_checked_draft(
     let (draft, bytes) = crate::draft::Draft::declare_geom(
         &mut ctx,
         pack,
-        crate::draft::DraftGeom::FLASH_NEXT,
+        check.geom,
         head_bits,
         cfg.vocab,
         slots,
@@ -635,7 +635,7 @@ fn load_checked_draft(
         crate::draft::BLOCK,
     )?;
     ctx.finish()?;
-    let ring = gb_cuda::dflash2::DraftCtxLayout::qwen38(slots).total_bytes() as u64;
+    let ring = gb_cuda::dflash2::DraftCtxLayout::for_kv(slots, check.geom.kv_heads).total_bytes() as u64;
     let after = MemInfo::read().map(|m| m.available);
     let total_bytes = match (before, after) {
         (Some(b), Some(a)) => b.saturating_sub(a).max(bytes as u64),

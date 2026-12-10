@@ -274,7 +274,7 @@ fn two_sequences_draft_in_one_round_and_equal_their_serial_runs() {
 fn a_snapshot_keeps_the_drafts_window() {
     let Some(f) = fixture() else { return };
     let mut m = model(&f);
-    let snap = prefix::snapshot_bytes_with(&m.cfg, false, true);
+    let snap = prefix::snapshot_bytes_with(&m.cfg, false, Some(&crate::draft::DraftGeom::FLASH_NEXT));
     let page = prefix::page_bytes(&m.cfg, false);
     let mut arena =
         SnapshotArena::new(&m, CacheBudget { snapshot_slots: 2, page_blocks: 16, snapshot_bytes: snap, page_bytes: page })

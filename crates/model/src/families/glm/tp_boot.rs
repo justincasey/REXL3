@@ -986,7 +986,7 @@ pub fn build_leader(
     if let Some(d) = &draft {
         // the snapshot slots of rank 0 also keep the draft's window: out of what the plan left spare (the slots' own bytes are the
         // group's Hello fact, the same on every rank)
-        let windows = p.cache.snapshot_slots as u64 * crate::draft::Draft::window_snapshot_bytes();
+        let windows = p.cache.snapshot_slots as u64 * crate::draft::DraftGeom::GLM53_FLASH.window_snapshot_bytes();
         if p.cache.enabled() && p.spare_bytes < windows {
             return Err(ModelError::Config(format!(
                 "rank 0's {} prefix-cache entries keep the DFlash2 draft's window ({:.2} GiB in all) and the plan leaves {:.2} GiB spare: lower \

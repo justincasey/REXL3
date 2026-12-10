@@ -66,9 +66,13 @@ impl DraftCtxLayout {
     pub const DEFAULT_CAP: usize = 2560;
     pub const WINDOW: usize = 2048;
 
+    /// A draft of `kv_heads` KV heads (5 layers x 128, cap 2560, window 2048), the shape the draft geometry names.
+    pub fn for_kv(slots: usize, kv_heads: usize) -> Self {
+        Self { layers: 5, slots, cap: Self::DEFAULT_CAP, kv_heads, head_dim: 128, window: Self::WINDOW }
+    }
     /// Qwen3.8 draft: 5 layers, 8 kv heads x 128, cap 2560, window 2048.
     pub fn qwen38(slots: usize) -> Self {
-        Self { layers: 5, slots, cap: Self::DEFAULT_CAP, kv_heads: 8, head_dim: 128, window: Self::WINDOW }
+        Self::for_kv(slots, 8)
     }
     /// bf16 elements of one layer's K (or V) buffer for one slot.
     pub fn elems_per_slot_layer(&self) -> usize {

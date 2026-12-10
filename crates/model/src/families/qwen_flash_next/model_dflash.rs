@@ -12,7 +12,7 @@
 use super::FlashNextModel;
 use crate::draft::{Absorb, Draft, DraftReq, Picked, TAPS};
 use crate::error::ModelError;
-use crate::families::qwen_flash_next::dflash::{tap_of, CtxBook, WINDOW};
+use crate::families::qwen_flash_next::dflash::{CtxBook, WINDOW};
 use gb_cuda::dflash2::DraftCtxLayout;
 use gb_cuda::{fn_mhc, DevBuf};
 use gb_sampling::Sampling;
@@ -21,6 +21,8 @@ use std::collections::BTreeSet;
 /// The DFlash2 draft and what the model keeps for it.
 pub struct DflashState {
     pub draft: Draft,
+    /// The trunk layers this draft taps (its geometry's `target_layer_ids`), in the order its fc reads them.
+    taps_at: [usize; crate::draft::TAPS],
     /// bf16 `[rows, TAPS * hidden]`: the taps of every row of the last forward (a prompt chunk or a window), until the next forward.
     taps: DevBuf,
     books: Vec<CtxBook>,
@@ -97,10 +99,10 @@ impl FlashNextModel {
                 draft.geom.hidden
             )));
         }
-        if super::super::dflash::TAP_LAYERS.iter().any(|&l| l >= layers) {
+        if draft.geom.tap_layers.iter().any(|&l| l >= layers) {
             return Err(ModelError::Config(format!(
                 "the draft taps layers {:?} of a model of {layers} layers",
-                super::super::dflash::TAP_LAYERS
+                draft.geom.tap_layers
             )));
         }
         if draft.slots < self.opts.slots {
@@ -137,8 +139,10 @@ impl FlashNextModel {
             )));
         }
         let rows = self.rows;
+        let taps_at = draft.geom.tap_layers;
         self.dflash = Some(DflashState {
             draft,
+            taps_at,
             taps: DevBuf::zeroed(tap_buffer_bytes(rows, h) as usize)?,
             books: vec![CtxBook::new(); self.opts.slots],
             from: vec![0; self.opts.slots],
@@ -180,7 +184,8 @@ impl FlashNextModel {
 
     /// The forward's tap after trunk layer `layer` (a device launch on the model's stream; inside a window graph when one is captured).
     pub(super) fn dflash_tap(&mut self, layer: usize, rows: usize) -> Result<(), ModelError> {
-        let Some(t) = tap_of(layer) else { return Ok(()) };
+        let Some(d) = self.dflash.as_ref() else { return Ok(()) };
+        let Some(t) = super::super::dflash::tap_of_in(&d.taps_at, layer) else { return Ok(()) };
         let Some(d) = self.dflash.as_mut() else { return Ok(()) };
         let (h, hc) = (self.cfg.hidden, self.cfg.hc_streams);
         fn_mhc::hc_tap(&self.x_streams, &mut d.taps, h, hc, TAPS * h, t * h, rows, &self.stream)?;

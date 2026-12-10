@@ -112,10 +112,10 @@ impl Layout {
 pub fn snapshot_bytes(cfg: &FlashNextConfig, mtp: bool) -> u64 {
     Layout::from_config(cfg, mtp).bytes() as u64
 }
-/// [`snapshot_bytes`] of a model that drafts with a DFlash2 draft when `draft`: each snapshot also keeps the draft's context window
-/// (K and V of its 5 layers for the last 2,048 positions, `Draft::window_snapshot_bytes`).
-pub fn snapshot_bytes_with(cfg: &FlashNextConfig, mtp: bool, draft: bool) -> u64 {
-    snapshot_bytes(cfg, mtp) + if draft { crate::draft::Draft::window_snapshot_bytes() } else { 0 }
+/// [`snapshot_bytes`] of a model that drafts with a DFlash2 draft of geometry `draft`: each snapshot also keeps the draft's context
+/// window (K and V of its 5 layers for the last 2,048 positions, [`crate::draft::DraftGeom::window_snapshot_bytes`]).
+pub fn snapshot_bytes_with(cfg: &FlashNextConfig, mtp: bool, draft: Option<&crate::draft::DraftGeom>) -> u64 {
+    snapshot_bytes(cfg, mtp) + draft.map_or(0, |g| g.window_snapshot_bytes())
 }
 pub fn page_bytes(cfg: &FlashNextConfig, mtp: bool) -> u64 {
     let layers = cfg.full_layers() + usize::from(mtp);
@@ -179,7 +179,7 @@ impl SnapshotArena {
     /// The KV allocation must include `budget.page_blocks` above the admission share.
     pub fn new(m: &FlashNextModel, budget: CacheBudget) -> Result<Self, ModelError> {
         let layout = Layout::from_model(m);
-        let draft = m.has_dflash();
+        let draft = m.dflash().map(|d| &d.draft.geom);
         if !budget.enabled()
             || budget.snapshot_bytes != snapshot_bytes_with(&m.cfg, m.mtp_kv.is_some(), draft)
             || budget.page_bytes != page_bytes(&m.cfg, m.mtp_kv.is_some())
@@ -191,8 +191,8 @@ impl SnapshotArena {
             .checked_mul(layout.bytes())
             .ok_or_else(|| ModelError::Config("prefix arena size overflow".into()))?;
         let (mut draft_k, mut draft_v) = (Vec::new(), Vec::new());
-        if draft {
-            let per = budget.snapshot_slots * gb_cuda::dflash2::DraftCtxLayout::WINDOW * crate::draft::Draft::RING_ROW_BYTES;
+        if let Some(g) = draft {
+            let per = budget.snapshot_slots * gb_cuda::dflash2::DraftCtxLayout::WINDOW * g.kv_heads * crate::draft::HEAD_DIM * 2;
             for _ in 0..crate::draft::LAYERS {
                 draft_k.push(DevBuf::alloc(per)?);
                 draft_v.push(DevBuf::alloc(per)?);

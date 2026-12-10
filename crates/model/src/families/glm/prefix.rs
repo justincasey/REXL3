@@ -168,7 +168,7 @@ impl SnapLayout {
             kda_conv: (d.conv_slot_elems() * 2) as u64,
             ring_layers: cfg.mla_layers().len() + usize::from(mtp),
             carry: if mtp { (cfg.hidden * 2) as u64 } else { 0 },
-            draft_window: if draft { crate::draft::Draft::window_snapshot_bytes() } else { 0 },
+            draft_window: if draft { crate::draft::DraftGeom::GLM53_FLASH.window_snapshot_bytes() } else { 0 },
         })
     }
     /// Bytes of the ring tails of one snapshot (every indexer layer at the most rows a tail can have).

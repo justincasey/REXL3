@@ -92,6 +92,10 @@ pub struct DraftGeom {
     pub config_causal: bool,
     pub hidden: usize,
     pub intermediate: usize,
+    /// Query heads of the draft's own attention (head_dim is 128 for every geometry built).
+    pub heads: usize,
+    /// KV heads of it (the draft's context ring is sized by this).
+    pub kv_heads: usize,
     pub mask_token: i32,
     pub eps: f32,
     pub rope_theta: f64,
@@ -108,6 +112,8 @@ impl DraftGeom {
         config_causal: false,
         hidden: 5120,
         intermediate: 17408,
+        heads: 32,
+        kv_heads: 8,
         mask_token: 248070,
         eps: 1e-6,
         rope_theta: 1e7,
@@ -122,6 +128,8 @@ impl DraftGeom {
         config_causal: false,
         hidden: 4096,
         intermediate: 12288,
+        heads: 32,
+        kv_heads: 8,
         mask_token: 154856,
         eps: 1e-5,
         rope_theta: 1e4,
@@ -137,23 +145,56 @@ impl DraftGeom {
         config_causal: false,
         hidden: 2560,
         intermediate: 7680,
+        heads: 32,
+        kv_heads: 8,
         mask_token: 248077,
         eps: 1e-6,
         rope_theta: 1e4,
         block_causal: false,
     };
 
+    /// `Blackfrost-AI/Cyber-Frost-35B-DFlash2`: the `qwen4_moe` trunk's draft. Its `config.json` (`hidden_size` 2048,
+    /// `intermediate_size` 6144, 16 query heads over 2 KV of 128, `mask_token_id` 248077, `rms_norm_eps` 1e-6, `rope_theta` 1e7,
+    /// `is_causal: true`), tapping the completed zero-based layers 19, 23, 27, 31 and 35 of the 40-layer target.
+    pub const FLASH_NEXT_QWEN4_MOE: Self = Self {
+        name: "qwen4-moe-flash-next",
+        vocab: 248320,
+        tap_layers: [19, 23, 27, 31, 35],
+        config_causal: true,
+        hidden: 2048,
+        intermediate: 6144,
+        heads: 16,
+        kv_heads: 2,
+        mask_token: 248077,
+        eps: 1e-6,
+        rope_theta: 1e7,
+        block_causal: true,
+    };
+
     /// Every geometry this engine runs, for [`structural_check`].
-    pub const KNOWN: &'static [DraftGeom] = &[Self::QWEN38, Self::GLM53_FLASH, Self::FLASH_NEXT];
+    pub const KNOWN: &'static [DraftGeom] = &[Self::QWEN38, Self::GLM53_FLASH, Self::FLASH_NEXT, Self::FLASH_NEXT_QWEN4_MOE];
 
     /// Width of one fc input row: the [`TAPS`] tapped hidden rows side by side.
     pub const fn fc_in(&self) -> usize {
         TAPS * self.hidden
     }
 
-    /// The draft's query/key prep: the shared head layout with this draft's norm epsilon and rope theta.
+    /// Bytes of the context window a prefix-cache snapshot keeps: K and V of the draft's [`LAYERS`] for the last
+    /// [`DraftCtxLayout::WINDOW`] positions.
+    pub const fn window_snapshot_bytes(&self) -> u64 {
+        (LAYERS * 2 * DraftCtxLayout::WINDOW * self.kv_heads * HEAD_DIM * 2) as u64
+    }
+
+    /// The draft's query/key prep: its own head layout, norm epsilon and rope theta (head_dim 128 for every geometry, which is
+    /// `DFLASH2_DRAFT`'s rest: rotary over the whole head, no gate).
     fn attn_prep(&self) -> glue::AttnPrepCfg {
-        glue::AttnPrepCfg { eps: self.eps, theta: self.rope_theta as f32, ..glue::AttnPrepCfg::DFLASH2_DRAFT }
+        glue::AttnPrepCfg {
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            eps: self.eps,
+            theta: self.rope_theta as f32,
+            ..glue::AttnPrepCfg::DFLASH2_DRAFT
+        }
     }
 }
 
@@ -591,10 +632,10 @@ impl Draft {
             layers.push(DraftLayer {
                 input_norm: f32_dev(ctx, pack, &format!("{p}input_layernorm.weight"), &[hidden])?,
                 post_norm: f32_dev(ctx, pack, &format!("{p}post_attention_layernorm.weight"), &[hidden])?,
-                q: load_linear(ctx, pack, &format!("{p}self_attn.q_proj"), hidden, Q_HEADS * HEAD_DIM, &mut bytes)?,
-                k: load_linear(ctx, pack, &format!("{p}self_attn.k_proj"), hidden, KV_HEADS * HEAD_DIM, &mut bytes)?,
-                v: load_linear(ctx, pack, &format!("{p}self_attn.v_proj"), hidden, KV_HEADS * HEAD_DIM, &mut bytes)?,
-                o: load_linear(ctx, pack, &format!("{p}self_attn.o_proj"), Q_HEADS * HEAD_DIM, hidden, &mut bytes)?,
+                q: load_linear(ctx, pack, &format!("{p}self_attn.q_proj"), hidden, geom.heads * HEAD_DIM, &mut bytes)?,
+                k: load_linear(ctx, pack, &format!("{p}self_attn.k_proj"), hidden, geom.kv_heads * HEAD_DIM, &mut bytes)?,
+                v: load_linear(ctx, pack, &format!("{p}self_attn.v_proj"), hidden, geom.kv_heads * HEAD_DIM, &mut bytes)?,
+                o: load_linear(ctx, pack, &format!("{p}self_attn.o_proj"), geom.heads * HEAD_DIM, hidden, &mut bytes)?,
                 q_norm: f32_dev(ctx, pack, &format!("{p}self_attn.q_norm.weight"), &[HEAD_DIM])?,
                 k_norm: f32_dev(ctx, pack, &format!("{p}self_attn.k_norm.weight"), &[HEAD_DIM])?,
                 gate: load_linear(ctx, pack, &format!("{p}mlp.gate_proj"), hidden, intermediate, &mut bytes)?,
@@ -607,7 +648,7 @@ impl Draft {
         let sel_proj = f16_dev(ctx, pack, "candidate_selector.hidden_projection.weight", &[SELECTOR_RANK, hidden], &mut bytes)?;
         let pred = codebook(ctx, pack, "candidate_selector.predecessor_codebook", &[vocab, SELECTOR_RANK], &mut bytes)?;
         let succ = codebook(ctx, pack, "candidate_selector.successor_codebook", &[vocab, SELECTOR_RANK], &mut bytes)?;
-        let layout = DraftCtxLayout::qwen38(slots);
+        let layout = DraftCtxLayout::for_kv(slots, geom.kv_heads);
         let cache = DraftCache::new(layout)?;
         bytes += layout.total_bytes();
         // decode workspace for every draft shape at up to 128 rows; prefill scratch for the fc over a whole chunk
@@ -615,9 +656,9 @@ impl Draft {
         let exl3 = fc.exl3().is_some() || layers.iter().any(|l| l.q.exl3().is_some());
         let shapes: Vec<(usize, usize)> = if exl3 {
             vec![
-                (hidden, Q_HEADS * HEAD_DIM),
-                (hidden, KV_HEADS * HEAD_DIM),
-                (Q_HEADS * HEAD_DIM, hidden),
+                (hidden, geom.heads * HEAD_DIM),
+                (hidden, geom.kv_heads * HEAD_DIM),
+                (geom.heads * HEAD_DIM, hidden),
                 (hidden, intermediate),
                 (intermediate, hidden),
                 (fc_in, hidden),
@@ -651,27 +692,27 @@ impl Draft {
             max_ctx_rows,
             fc_in: z(max_ctx_rows * fc_in * 2)?,
             ctx: z(max_ctx_rows * hidden * 2)?,
-            kproj: z(max_ctx_rows * KV_HEADS * HEAD_DIM * 2)?,
-            vproj: z(max_ctx_rows * KV_HEADS * HEAD_DIM * 2)?,
+            kproj: z(max_ctx_rows * geom.kv_heads * HEAD_DIM * 2)?,
+            vproj: z(max_ctx_rows * geom.kv_heads * HEAD_DIM * 2)?,
             ctx_pos: z(max_ctx_rows * 4)?,
             ctx_slot: z(max_ctx_rows * 4)?,
             absorb_stage: HostStage::new(),
             absorb_stage_stream: None,
             ws: z(ws_bytes)?,
             pws: z(pws_bytes)?,
-            attn_ws: z(dflash2::attn_workspace_bytes(max_seqs, DraftCtxLayout::WINDOW, Q_HEADS, block))?,
+            attn_ws: z(dflash2::attn_workspace_bytes(max_seqs, DraftCtxLayout::WINDOW, geom.heads, block))?,
             x: z(nb * hidden * 2)?,
             x2: z(nb * hidden * 2)?,
             h: z(nb * hidden * 2)?,
             y: z(nb * hidden * 2)?,
             o: z(nb * hidden * 2)?,
             dynv: z(nb * 4 * (hidden / CONV_GROUP) * 2)?,
-            qb: z(nb * Q_HEADS * HEAD_DIM * 2)?,
-            kb: z(nb * KV_HEADS * HEAD_DIM * 2)?,
-            vb: z(nb * KV_HEADS * HEAD_DIM * 2)?,
-            q2: z(nb * Q_HEADS * HEAD_DIM * 2)?,
-            k2: z(nb * KV_HEADS * HEAD_DIM * 2)?,
-            att: z(nb * Q_HEADS * HEAD_DIM * 2)?,
+            qb: z(nb * geom.heads * HEAD_DIM * 2)?,
+            kb: z(nb * geom.kv_heads * HEAD_DIM * 2)?,
+            vb: z(nb * geom.kv_heads * HEAD_DIM * 2)?,
+            q2: z(nb * geom.heads * HEAD_DIM * 2)?,
+            k2: z(nb * geom.kv_heads * HEAD_DIM * 2)?,
+            att: z(nb * geom.heads * HEAD_DIM * 2)?,
             g: z(nb * intermediate * 2)?,
             u: z(nb * intermediate * 2)?,
             sw: z(nb * intermediate * 2)?,
@@ -708,12 +749,19 @@ impl Draft {
         self.max_ctx_rows
     }
 
-    /// Bytes of one ring row (one position's K or V, all kv heads) of one draft layer.
+    /// Bytes of one ring row of the 8-KV geometries (Qwen3.8, GLM-5.3): what a family whose draft is one of those sizes its
+    /// snapshot buffers with. The draft itself sizes its own ring from [`Draft::ring_row_bytes`].
     pub const RING_ROW_BYTES: usize = KV_HEADS * HEAD_DIM * 2;
 
-    /// Bytes of the context window a prefix-cache snapshot keeps: K and V of every draft layer for the last [`DraftCtxLayout::WINDOW`] positions.
-    pub const fn window_snapshot_bytes() -> u64 {
-        (LAYERS * 2 * DraftCtxLayout::WINDOW * Self::RING_ROW_BYTES) as u64
+    /// Bytes of one ring row (one position's K or V, all kv heads) of one draft layer: this draft geometry's.
+    pub fn ring_row_bytes(&self) -> usize {
+        self.geom.kv_heads * HEAD_DIM * 2
+    }
+
+    /// Bytes of the context window a prefix-cache snapshot keeps: K and V of every draft layer for the last
+    /// [`DraftCtxLayout::WINDOW`] positions.
+    pub fn window_snapshot_bytes(&self) -> u64 {
+        self.geom.window_snapshot_bytes()
     }
 
     /// The ring segments (`(ring byte offset, bytes, offset in the window copy)`) of positions `lo..lo + n` of `slot`: one, or two when the
@@ -721,9 +769,9 @@ impl Draft {
     fn ring_segments(&self, slot: usize, lo: usize, n: usize) -> Vec<(usize, usize, usize)> {
         let l = &self.cache.layout;
         let first = n.min(l.cap - lo % l.cap);
-        let mut v = vec![((slot * l.cap + lo % l.cap) * Self::RING_ROW_BYTES, first * Self::RING_ROW_BYTES, 0)];
+        let mut v = vec![((slot * l.cap + lo % l.cap) * self.ring_row_bytes(), first * self.ring_row_bytes(), 0)];
         if first < n {
-            v.push((slot * l.cap * Self::RING_ROW_BYTES, (n - first) * Self::RING_ROW_BYTES, first * Self::RING_ROW_BYTES));
+            v.push((slot * l.cap * self.ring_row_bytes(), (n - first) * self.ring_row_bytes(), first * self.ring_row_bytes()));
         }
         v
     }
@@ -764,7 +812,7 @@ impl Draft {
         assert!(n <= DraftCtxLayout::WINDOW && dk.len() == LAYERS && dv.len() == LAYERS);
         for (layer, (k, v)) in dk.iter_mut().zip(dv.iter_mut()).enumerate() {
             for (off, bytes, at) in self.ring_segments(slot, lo, n) {
-                let dst = snap * DraftCtxLayout::WINDOW * Self::RING_ROW_BYTES + at;
+                let dst = snap * DraftCtxLayout::WINDOW * self.ring_row_bytes() + at;
                 k.copy_range_from(dst, self.cache.k(layer), off, bytes, stream)?;
                 v.copy_range_from(dst, self.cache.v(layer), off, bytes, stream)?;
             }
@@ -786,10 +834,11 @@ impl Draft {
     ) -> Result<(), ModelError> {
         assert!(n <= DraftCtxLayout::WINDOW && dk.len() == LAYERS && dv.len() == LAYERS);
         let segs = self.ring_segments(slot, lo, n);
+        let row = self.ring_row_bytes();
         for (layer, (k, v)) in dk.iter().zip(dv.iter()).enumerate() {
             let (rk, rv) = self.cache.kv_mut(layer);
             for &(off, bytes, at) in &segs {
-                let src = snap * DraftCtxLayout::WINDOW * Self::RING_ROW_BYTES + at;
+                let src = snap * DraftCtxLayout::WINDOW * row + at;
                 rk.copy_range_from(off, k, src, bytes, stream)?;
                 rv.copy_range_from(off, v, src, bytes, stream)?;
             }
@@ -1157,8 +1206,8 @@ impl Draft {
                 slot_a,
                 p_a,
                 n,
-                Q_HEADS,
-                KV_HEADS,
+                geom.heads,
+                geom.kv_heads,
                 DraftCtxLayout::DEFAULT_CAP,
                 DraftCtxLayout::WINDOW,
                 block,
@@ -1352,8 +1401,8 @@ pub fn config_mismatches(cfg: &serde_json::Value, g: &DraftGeom) -> Vec<String> 
     want("hidden_size", &[&["hidden_size"]], g.hidden as f64);
     want("intermediate_size", &[&["intermediate_size"]], g.intermediate as f64);
     want("num_hidden_layers", &[&["num_hidden_layers"]], LAYERS as f64);
-    want("num_attention_heads", &[&["num_attention_heads"]], Q_HEADS as f64);
-    want("num_key_value_heads", &[&["num_key_value_heads"]], KV_HEADS as f64);
+    want("num_attention_heads", &[&["num_attention_heads"]], g.heads as f64);
+    want("num_key_value_heads", &[&["num_key_value_heads"]], g.kv_heads as f64);
     want("head_dim", &[&["head_dim"]], HEAD_DIM as f64);
     want("rms_norm_eps", &[&["rms_norm_eps"]], g.eps as f64);
     want("rope_theta", &[&["rope_parameters", "rope_theta"], &["rope_theta"]], g.rope_theta);
@@ -1419,10 +1468,10 @@ pub fn tensor_mismatches(pack: &Pack, g: &DraftGeom) -> Vec<String> {
         plain(&format!("{p}post_attention_layernorm.weight"), &["BF16"], &[h], &mut bad);
         plain(&format!("{p}self_attn.q_norm.weight"), &["BF16"], &[HEAD_DIM], &mut bad);
         plain(&format!("{p}self_attn.k_norm.weight"), &["BF16"], &[HEAD_DIM], &mut bad);
-        linear(&format!("{p}self_attn.q_proj"), h, Q_HEADS * HEAD_DIM, &mut bad);
-        linear(&format!("{p}self_attn.k_proj"), h, KV_HEADS * HEAD_DIM, &mut bad);
-        linear(&format!("{p}self_attn.v_proj"), h, KV_HEADS * HEAD_DIM, &mut bad);
-        linear(&format!("{p}self_attn.o_proj"), Q_HEADS * HEAD_DIM, h, &mut bad);
+        linear(&format!("{p}self_attn.q_proj"), h, g.heads * HEAD_DIM, &mut bad);
+        linear(&format!("{p}self_attn.k_proj"), h, g.kv_heads * HEAD_DIM, &mut bad);
+        linear(&format!("{p}self_attn.v_proj"), h, g.kv_heads * HEAD_DIM, &mut bad);
+        linear(&format!("{p}self_attn.o_proj"), g.heads * HEAD_DIM, h, &mut bad);
         linear(&format!("{p}mlp.gate_proj"), h, g.intermediate, &mut bad);
         linear(&format!("{p}mlp.up_proj"), h, g.intermediate, &mut bad);
         linear(&format!("{p}mlp.down_proj"), g.intermediate, h, &mut bad);
@@ -1479,10 +1528,12 @@ impl DraftExpect {
 
 /// A `--draft` pack that passed [`check_draft_pack`]: its fingerprint and the geometry it matched. Whether it is listed depends on the
 /// target it drafts for ([`DraftCheck::pair`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DraftCheck {
     pub fingerprint: String,
     pub geometry: &'static str,
+    /// The geometry the pack matched: what the draft is declared at (heads, kv heads, widths, taps).
+    pub geom: DraftGeom,
 }
 
 impl DraftCheck {
@@ -1547,7 +1598,7 @@ pub fn check_draft_pack(dir: &std::path::Path, geom: &DraftGeom, expect: &DraftE
     let pack = Pack::open(dir)
         .map_err(|e| DraftCheckError { geometry: geom.name, mismatches: vec![format!("{}: {e}", dir.display())] })?;
     check_draft(&pack, geom, expect)?;
-    Ok(DraftCheck { fingerprint: crate::fingerprint::fingerprint(&pack.ck), geometry: geom.name })
+    Ok(DraftCheck { fingerprint: crate::fingerprint::fingerprint(&pack.ck), geometry: geom.name, geom: *geom })
 }
 
 /// The structural check of the boot's pack gate, which knows the target's config but not its family: [`check_draft`] against each geometry
@@ -1650,10 +1701,10 @@ mod tests {
             put(format!("{p}post_attention_layernorm.weight"), &[h]);
             put(format!("{p}self_attn.q_norm.weight"), &[HEAD_DIM]);
             put(format!("{p}self_attn.k_norm.weight"), &[HEAD_DIM]);
-            put(format!("{p}self_attn.q_proj.weight"), &[Q_HEADS * HEAD_DIM, h]);
-            put(format!("{p}self_attn.k_proj.weight"), &[KV_HEADS * HEAD_DIM, h]);
-            put(format!("{p}self_attn.v_proj.weight"), &[KV_HEADS * HEAD_DIM, h]);
-            put(format!("{p}self_attn.o_proj.weight"), &[h, Q_HEADS * HEAD_DIM]);
+            put(format!("{p}self_attn.q_proj.weight"), &[g.heads * HEAD_DIM, h]);
+            put(format!("{p}self_attn.k_proj.weight"), &[g.kv_heads * HEAD_DIM, h]);
+            put(format!("{p}self_attn.v_proj.weight"), &[g.kv_heads * HEAD_DIM, h]);
+            put(format!("{p}self_attn.o_proj.weight"), &[h, g.heads * HEAD_DIM]);
             put(format!("{p}mlp.gate_proj.weight"), &[g.intermediate, h]);
             put(format!("{p}mlp.up_proj.weight"), &[g.intermediate, h]);
             put(format!("{p}mlp.down_proj.weight"), &[h, g.intermediate]);

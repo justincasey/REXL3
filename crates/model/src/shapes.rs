@@ -166,6 +166,8 @@ impl DraftConfig {
             config_causal: self.config_causal,
             hidden: self.hidden,
             intermediate: self.intermediate,
+            heads: self.heads,
+            kv_heads: self.kv_heads,
             mask_token: self.mask_token as i32,
             eps: self.rms_eps as f32,
             rope_theta: self.rope_theta,

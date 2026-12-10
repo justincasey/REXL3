@@ -1007,7 +1007,11 @@ mod tests {
         assert!(VALIDATED.iter().chain(VALIDATED_GLM53_DRAFT).all(|(_, t, x)| *t != d && *x != d));
         assert!(VALIDATED_TEXT.iter().all(|(_, t)| *t != d));
         // the boot gate reports it as the listed draft beside its own target only (no flag); beside another target it is structural
-        let c = crate::draft::DraftCheck { fingerprint: d.into(), geometry: "qwen38-flash-next" };
+        let c = crate::draft::DraftCheck {
+            fingerprint: d.into(),
+            geometry: "qwen38-flash-next",
+            geom: crate::draft::DraftGeom::FLASH_NEXT,
+        };
         assert_eq!(c.how(t), format!("listed ({name})"));
         assert_eq!(c.how(VALIDATED_GLM53_DRAFT[0].1), "structural (qwen38-flash-next)");
     }
