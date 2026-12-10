@@ -12,15 +12,116 @@ use crate::memory::MemoryOptions;
 use crate::pack::Pack;
 use crate::plan::{choose_slots, plan_memory_cached_windowed, MIN_TOKENS_PER_SLOT};
 use crate::serve::{gib, PrefixCacheOption, ServeOptions};
-use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts};
+use gb_engine::{boot, BudgetPolicy, Drafter, Engine, EngineConfig, NoDrafts};
 use gb_exl3::checkpoint::{read_header_checked, scan, Checkpoint};
-use gb_sched::{CostModel, ModelMemory};
+use gb_sched::{CostModel, DraftCost, ModelMemory, RoundCost, StepCost};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const WINDOW_ROWS: usize = super::memory::WINDOW_ROWS;
-pub const STEP_MS: &[(usize, f64)] =
-    &[(1, 29.0), (2, 34.1), (3, 38.7), (4, 43.6), (5, 47.9), (6, 52.0), (8, 59.2), (16, 85.0), (32, 130.0), (64, 220.0)];
+/// The verify step by rows of ONE stream, in milliseconds as the engine thread waits for it (`step_verified` wall: the window's graphs,
+/// the commit it folds in, the greedy gather and the readback), for `EngineConfig::cost` (the `legacy` policy's table). MEASURED on the
+/// head (`rexl3_round_rows_*` counters of the server's `/metrics`, the decode screen's six prompts at short context): 28.6 / 32.4 /
+/// 35.9 / 39.2 / 42.7 / 46.1 / 49.8 / 53.0 / 57.4 / 63.5 / 69.7 ms for 1..11 rows. The rows from 16 are the earlier hand-coded table's
+/// (not measured: one-stream rounds stop at 11, and `STEP_GRID` prices several streams' rows).
+pub const STEP_MS: &[(usize, f64)] = &[
+    (1, 28.6),
+    (2, 32.4),
+    (3, 35.9),
+    (4, 39.2),
+    (5, 42.7),
+    (6, 46.1),
+    (7, 49.8),
+    (8, 53.0),
+    (9, 57.4),
+    (10, 63.5),
+    (11, 69.7),
+    (16, 90.0),
+    (32, 130.0),
+    (64, 220.0),
+];
+/// The verify step by (streams, total rows) in milliseconds as the engine thread waits for it, for the policies that price a round
+/// (`RoundCost::verify`). MEASURED the same way (`rexl3_round_rows_*` of `/metrics`: the decode screen for one stream, the 2- and
+/// 4-stream concurrency sweeps for the rest, five runs each over 4 policies), the cells with at least four rounds; the few with fewer (a
+/// stream's first rows, 3 streams past 10 rows) are read along their neighbours. A window past 8 rows costs a step more (8 to 9 rows:
+/// +4.4 ms at one stream, +7 to +9 at two or more, the second 8-row tile of the decode kernels), then about 3.5 ms a row at several
+/// streams (up to 6 at one).
+const STEP_GRID: &[(usize, usize, f64)] = &[
+    (1, 1, 28.6),
+    (1, 2, 32.4),
+    (1, 3, 35.9),
+    (1, 4, 39.2),
+    (1, 5, 42.7),
+    (1, 6, 46.1),
+    (1, 7, 49.8),
+    (1, 8, 53.0),
+    (1, 9, 57.4),
+    (1, 10, 63.5),
+    (1, 11, 69.7),
+    (2, 2, 36.0),
+    (2, 3, 40.0),
+    (2, 4, 43.6),
+    (2, 5, 48.0),
+    (2, 6, 49.5),
+    (2, 7, 53.4),
+    (2, 8, 57.2),
+    (2, 9, 64.3),
+    (2, 10, 67.8),
+    (3, 3, 41.5),
+    (3, 4, 46.0),
+    (3, 5, 50.4),
+    (3, 6, 54.9),
+    (3, 7, 57.3),
+    (3, 8, 61.1),
+    (3, 9, 69.8),
+    (3, 10, 73.8),
+    (3, 12, 78.6),
+    (4, 4, 45.0),
+    (4, 5, 50.0),
+    (4, 6, 55.0),
+    (4, 7, 60.0),
+    (4, 8, 62.3),
+    (4, 9, 70.4),
+    (4, 10, 74.8),
+    (4, 11, 77.6),
+    (4, 12, 81.3),
+    (4, 13, 83.9),
+    (4, 14, 87.6),
+    (4, 15, 90.5),
+    (4, 17, 96.5),
+    (4, 18, 100.2),
+    (4, 19, 106.8),
+];
+/// A draft chain of `k` MTP steps for one stream costs `MTP_CHAIN_BASE_MS + 1.2 * k` ms in the draft phase (the catch-up rows, the
+/// replay and the host read, then one head step each). MEASURED: draft-phase wall per round at fixed k = 1..7 (`REXL3_MTP_ADAPT=0
+/// REXL3_MTP_CONF=0`, 1,600 tokens over four prompts): 1.49 / 2.75 / 3.90 / 5.08 / 6.34 / 7.39 / 8.66 ms. A chain of several streams
+/// runs every stream's row in each step, about 0.2 ms more a step for each stream past the first (2 streams, 4 asked: 5 to 6 ms; 4
+/// streams, 5 asked: 9 to 10 ms): the planner prices a draft by its streams (`layers`) and the picks asked in all (`MTP_HEAD_MS`, 1.2 ms
+/// a pick to 6, concave past it: several streams share each step).
+const MTP_CHAIN_BASE_MS: f64 = 0.28;
+const MTP_HEAD_MS: &[(usize, f64)] =
+    &[(1, 1.2), (2, 2.4), (3, 3.6), (4, 4.8), (5, 6.0), (6, 7.2), (8, 8.6), (12, 10.5), (16, 12.5), (32, 19.0)];
+/// The budget policy a Flash-Next server runs unless `REXL3_SPEC_BUDGET` says otherwise. `plan`: the round is priced BEFORE the chain,
+/// so the streams worth drafting and the picks asked are decided up front -- with the multi-stream chain (one head step carries every
+/// stream's row, so a pick is shared work) that is the fit. MEASURED on this line's 4-stream decode shape (same binary, four rounds after
+/// a warm-up): legacy 166, scored 175, margin 187-189, plan 194-196 tok/s, with decode_c1 unchanged (89.6-89.9). Only how many drafts are
+/// verified depends on it, never which token is committed.
+const DEFAULT_BUDGET: BudgetPolicy = BudgetPolicy::Plan;
+
+/// What a round costs, as the engine's budget policies read it (`Engine::with_budget`): the (streams, rows) verify grid above, and the
+/// MTP chain as a draft over its streams and the picks asked. Measured at a short context and not corrected for a longer one (the context
+/// terms are 0): at the lengths the decode screen runs, the attention of the 12 full-attention layers is not what a window waits for.
+pub(super) fn round_cost(mtp: bool) -> RoundCost {
+    let layers: Vec<(usize, f64)> = (1..=4).map(|n| (n, MTP_CHAIN_BASE_MS + 0.2 * (n - 1) as f64)).collect();
+    RoundCost {
+        verify: StepCost::from_grid(STEP_GRID.to_vec()),
+        tree_verify: None,
+        draft: mtp.then(|| DraftCost::new(layers, MTP_HEAD_MS.to_vec(), 0.0)),
+        kv_ms_per_token: 0.0,
+        kv_pass_ms_per_token: 0.0,
+        fixed_ms: 0.0,
+    }
+}
 
 /// Budget from reclaimable MemAvailable, not the smaller CUDA MemFree. The model
 /// has not been loaded yet, so its weight regions must be deducted before the KV plan
@@ -410,7 +511,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
         model.enable_dflash(d.draft, d.weight_bytes, d.sub_head_bytes)?;
     }
     let mtp_k = if o.drafting && o.spec.uses_mtp() && model.has_mtp() {
-        std::env::var("REXL3_MTP_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(6).min(WINDOW_ROWS - 1)
+        std::env::var("REXL3_MTP_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(7).min(WINDOW_ROWS - 1)
     } else {
         0
     };
@@ -434,10 +535,17 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     let engine = Engine::new(
         backend,
         admission,
-        EngineConfig { max_rows: WINDOW_ROWS, max_drafts: 7, cost: CostModel::from_table(STEP_MS.to_vec()), drafting },
+        EngineConfig { max_rows: WINDOW_ROWS, max_drafts: mtp_k.max(7), cost: CostModel::from_table(STEP_MS.to_vec()), drafting },
         make,
     );
-    Ok(engine.with_prefix_cache(flash_next_prefix_config(&|name| std::env::var(name).ok())?))
+    let engine = engine.with_prefix_cache(flash_next_prefix_config(&|name| std::env::var(name).ok())?);
+    // REXL3_SPEC_BUDGET picks the policy that trims each round's verify rows (`legacy`, `curve`, `plan`, `margin`, `scored`), and
+    // REXL3_SPEC_LEARN=1 lets it learn its priors from the traffic; only how many drafts ride a window depends on them, never which
+    // token is committed
+    let policy = crate::costs::budget_policy_from_env(DEFAULT_BUDGET)?;
+    let learn = crate::costs::spec_learn_from_env()?;
+    boot::fact("spec_budget", format!("{policy:?}").to_lowercase());
+    Ok(engine.with_budget(policy, round_cost(mtp_k > 0)).with_learning(learn))
 }
 
 /// The DFlash2 draft directory this boot drafts with: `--draft` when drafting is on. `--spec mtp` names the pack's MTP head, so it is
