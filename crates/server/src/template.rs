@@ -329,6 +329,7 @@ impl ChatTemplate {
         String::from_utf8(out.out).map_err(|e| TemplateError::Render(e.to_string()))
     }
     pub fn new(source: &str) -> Result<Self, TemplateError> {
+        let source = strip_generation_tags(source);
         let mut env = Environment::new();
         env.set_syntax(
             SyntaxConfig::builder()
@@ -557,4 +558,47 @@ pub fn lexical_reads(src: &str) -> std::collections::BTreeSet<String> {
         }
     }
     reads.into_iter().filter(|(n, pos)| assigned.get(n).is_none_or(|a| pos < a)).map(|(n, _)| n).collect()
+}
+
+fn strip_generation_tags(source: &str) -> String {
+    // HuggingFace `transformers` templates wrap the assistant span in `{% generation %}...{% endgeneration %}` for
+    // training-time loss masking. Inference has no such mask, so the pair is a no-op; minijinja has no such statement.
+    // Drop only a tag whose trimmed body is exactly `generation` or `endgeneration`; everything else is preserved byte for byte.
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("{%") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let Some(end) = after.find("%}") else {
+            out.push_str(after);
+            return out;
+        };
+        let tag = &after[..end + 2];
+        let inner = tag
+            .trim_start_matches("{%")
+            .trim_end_matches("%}")
+            .trim()
+            .trim_start_matches('-')
+            .trim_end_matches('-')
+            .trim();
+        if inner != "generation" && inner != "endgeneration" {
+            out.push_str(tag);
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+
+#[cfg(test)]
+mod generation_tag_tests {
+    use super::ChatTemplate;
+
+    #[test]
+    fn generation_tags_are_a_no_op_for_inference() {
+        ChatTemplate::new("A{%- generation -%}B{%- endgeneration -%}C").expect("generation tags are stripped");
+        assert_eq!(super::strip_generation_tags("A{% generation %}B{% endgeneration %}C"), "ABC");
+        assert_eq!(super::strip_generation_tags("{% if x %}keep{% endif %}"), "{% if x %}keep{% endif %}");
+    }
 }
