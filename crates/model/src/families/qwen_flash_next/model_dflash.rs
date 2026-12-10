@@ -68,10 +68,21 @@ pub fn tap_buffer_bytes(rows: usize, hidden: usize) -> u64 {
 /// Sampled walks stay complete: this cutoff was calibrated only for greedy decoding.
 const GREEDY_MIN_MARGIN: f32 = 2.0;
 
+/// `REXL3_DFLASH_MARGIN`: the greedy margin below which a draft round stops paying verify rows for the picks behind the first one
+/// (unset or empty: [`GREEDY_MIN_MARGIN`]; `0` keeps every pick the drafter made). The block runs whole either way, so a cut only
+/// decides how many of its picks ride in the verify window.
+fn greedy_min_margin() -> f32 {
+    match std::env::var("REXL3_DFLASH_MARGIN").ok().as_deref().map(str::trim) {
+        None | Some("") => GREEDY_MIN_MARGIN,
+        Some(v) => v.parse::<f32>().ok().filter(|m| *m >= 0.0).unwrap_or(GREEDY_MIN_MARGIN),
+    }
+}
+
 /// Keep at least the first pick, but do not pay target verify rows beyond the first low-margin pick.
 fn truncate_low_margin(mut p: Picked, sampling: Sampling) -> Picked {
-    if sampling.temperature == 0.0 && !p.tokens.is_empty() {
-        let keep = p.margin.iter().enumerate().find(|(_, &m)| m < GREEDY_MIN_MARGIN).map_or(p.tokens.len(), |(i, _)| i + 1);
+    let min_margin = greedy_min_margin();
+    if sampling.temperature == 0.0 && !p.tokens.is_empty() && min_margin > 0.0 {
+        let keep = p.margin.iter().enumerate().find(|(_, &m)| m < min_margin).map_or(p.tokens.len(), |(i, _)| i + 1);
         p.tokens.truncate(keep);
         p.score.truncate(keep);
         p.margin.truncate(keep);
@@ -160,6 +171,11 @@ impl FlashNextModel {
 
     pub fn dflash(&self) -> Option<&DflashState> {
         self.dflash.as_ref()
+    }
+
+    /// The draft state and its scratch, for the probe test (`dflash_probe`): the serving path never takes it mutably.
+    pub fn dflash_mut(&mut self) -> Option<&mut DflashState> {
+        self.dflash.as_mut()
     }
 
     /// The slot's draft context bookkeeping.
@@ -272,6 +288,53 @@ impl FlashNextModel {
             }
         }
         b.ready(tokens - 1)
+    }
+
+    /// Probe only: one round's [`Picked`] per asking sequence, before the greedy margin trim ([`Draft::propose_batch_scored`] as
+    /// `dflash_draft` calls it). The probe test compares these against a reference forward.
+    pub fn dflash_probe(&mut self, asks: &[DflashAsk<'_>]) -> Result<Vec<Picked>, ModelError> {
+        for a in asks {
+            if !self.dflash_ready(a.slot, a.tokens.len()) {
+                return Err(ModelError::Request(format!(
+                    "slot {} cannot draft at position {}",
+                    a.slot,
+                    a.tokens.len().saturating_sub(1)
+                )));
+            }
+        }
+        self.dflash_absorb_pending()?;
+        let greedy = Sampling { temperature: 0.0, ..Sampling::default() };
+        let samplings: Vec<Sampling> = asks.iter().map(|a| a.sampling.unwrap_or(greedy)).collect();
+        let reqs: Vec<DraftReq> = asks
+            .iter()
+            .zip(&samplings)
+            .map(|(a, s)| DraftReq {
+                anchor: *a.tokens.last().expect("checked above"),
+                slot: a.slot,
+                p: a.tokens.len() - 1,
+                sampling: s,
+                want: a.depth.clamp(1, crate::draft::DRAFTS),
+                coverage: self.dflash.as_ref().map_or(1.0, |d| d.draft.coverage(&a.tokens[a.tokens.len().saturating_sub(64)..])),
+            })
+            .collect();
+        let FlashNextModel { dflash, w, stream, cfg, .. } = self;
+        let d = dflash.as_mut().expect("checked by dflash_ready");
+        let mut out = Vec::with_capacity(reqs.len());
+        for chunk in reqs.chunks(d.draft.max_seqs) {
+            out.extend(d.draft.propose_batch_scored(&w.embed, &w.lm_head, cfg.vocab, chunk, stream)?);
+        }
+        d.rounds += 1;
+        Ok(out)
+    }
+
+    /// Probe only: the last round's trace ([`crate::draft::Draft::trace_download`]).
+    pub fn dflash_trace(
+        &self,
+    ) -> Result<Option<(Vec<u16>, Vec<Vec<u16>>, Vec<u16>)>, ModelError> {
+        match self.dflash.as_ref() {
+            Some(d) => d.draft.trace_download(&self.stream),
+            None => Ok(None),
+        }
     }
 
     /// One draft round for the asking sequences (every one must be [`FlashNextModel::dflash_ready`]): their drafts, in ask order.

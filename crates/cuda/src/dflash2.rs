@@ -1358,10 +1358,27 @@ mod tests {
             rows: usize,
             causal: bool,
         ) -> (f64, Vec<u16>) {
+            run_attn_case_heads(st, ps, slots_of, seed, bench_iters, rows, causal, 32, 8)
+        }
+
+        /// [`run_attn_case_vis`] at a query/KV head shape: every geometry the attention is instantiated for (32 over 8, the Qwen3.8 and
+        /// GLM drafts, GQA 4; 16 over 2, the qwen4_moe draft, GQA 8) against the same f64 reference, which scores every query head.
+        #[allow(clippy::too_many_arguments)]
+        fn run_attn_case_heads(
+            st: &Stream,
+            ps: &[usize],
+            slots_of: &[usize],
+            seed: u64,
+            bench_iters: usize,
+            rows: usize,
+            causal: bool,
+            nq_heads: usize,
+            n_kv_heads: usize,
+        ) -> (f64, Vec<u16>) {
             let n_seq = ps.len();
-            let layout = DraftCtxLayout::qwen38(4);
+            let layout = DraftCtxLayout::for_kv(4, n_kv_heads);
             let mut rng = Rng(seed);
-            let (kvw, qw) = (8 * 128, 32 * 128);
+            let (kvw, qw) = (n_kv_heads * 128, nq_heads * 128);
             // stale garbage everywhere first: anything the kernel wrongly reads shows up
             let mut kc_h: Vec<u16> =
                 rng.vec(layout.bytes_per_layer_buffer() / 2, -50.0, 50.0).iter().map(|&x| f32_to_bf16(x)).collect();
@@ -1393,19 +1410,24 @@ mod tests {
             let slots: Vec<i32> = slots_of.iter().map(|&s| s as i32).collect();
             let pv: Vec<i32> = ps.iter().map(|&p| p as i32).collect();
             let (dslots, dp) = (DevBuf::from_slice(&slots).unwrap(), DevBuf::from_slice(&pv).unwrap());
-            let mut ws = DevBuf::alloc(attn_workspace_bytes(n_seq, 2048, 32, rows)).unwrap();
+            let mut ws = DevBuf::alloc(attn_workspace_bytes(n_seq, 2048, nq_heads, rows)).unwrap();
             ws.memset_async(0xFF, st).unwrap(); // NaN bytes: the kernel must not read what it did not write
             let mut out = DevBuf::zeroed(n_seq * rows * qw * 2).unwrap();
             let run = |ws: &mut DevBuf, out: &mut DevBuf| {
-                attn_vis(&dq, &dbk, &dbv, &dkc, &dvc, &dslots, &dp, n_seq, 32, 8, layout.cap, 2048, rows, causal, ws, out, st)
-                    .unwrap();
+                attn_vis(
+                    &dq, &dbk, &dbv, &dkc, &dvc, &dslots, &dp, n_seq, nq_heads, n_kv_heads, layout.cap, 2048, rows, causal, ws, out,
+                    st,
+                )
+                .unwrap();
             };
             run(&mut ws, &mut out);
             st.sync().unwrap();
             let got: Vec<u16> = out.to_vec().unwrap();
+            // the CPU reference at this head shape (its `D` is the 32-over-8 draft's)
+            let dims = cpu::Dims { q_heads: nq_heads, kv_heads: n_kv_heads, ..cpu::Dims::QWEN38 };
             for s in 0..n_seq {
                 let want = cpu::attention_vis(
-                    &D,
+                    &dims,
                     &q[s * rows * qw..(s + 1) * rows * qw],
                     &bk[s * rows * kvw..(s + 1) * rows * kvw],
                     &bv[s * rows * kvw..(s + 1) * rows * kvw],
@@ -1454,7 +1476,7 @@ mod tests {
             let (_, causal) = run_attn_case_vis(&st, &[100], &[1], 330, 0, 8, true);
             assert_ne!(bidir, causal, "the visibility flag changed nothing");
             // the last row sees every block row either way: its bits agree
-            let qw = 32 * 128;
+            let qw = 32 * 128;  // 32 query heads: run_attn_case_vis's shape
             assert_eq!(bidir[7 * qw..], causal[7 * qw..], "the last row of the block sees the same keys under both visibilities");
         }
 
@@ -1464,6 +1486,23 @@ mod tests {
             // P = 0 (block only), tiny, window not yet full, exactly at the window, past it, past the ring capacity
             run_attn_case(&st, &[0, 7, 100, 2047], &[0, 1, 2, 3], 21, 0);
             run_attn_case(&st, &[2048, 2049, 2600, 5000], &[3, 2, 1, 0], 22, 0);
+        }
+
+        /// The qwen4_moe draft's shape (16 query heads over 2 KV, GQA 8): every query head of the KV head must be scored. At GQA 4 the
+        /// score pass covers all 4 heads with its 256 threads; at GQA 8 it covers 8 in two head groups, and a kernel that scores only
+        /// the first four leaves the rest reading unwritten shared memory (garbage, NaN on a fresh launch) — the CPU reference scores
+        /// all of them, so this fails there.
+        #[test]
+        fn attn_gqa8_scores_every_query_head_against_the_reference() {
+            let Some(st) = dev() else { return };
+            // the trained block only: a 16-row block at GQA 8 needs 98 KB of dynamic shared memory beside the tile, past the 101,376
+            // bytes a GB10 allows per block, and the launcher refuses it ([`gb_dflash_attn_vis`])
+            let rows = 8;
+            for (i, &p) in [0usize, 1, 7, 63, 100, 2047, 2048, 2561].iter().enumerate() {
+                run_attn_case_heads(&st, &[p], &[i % 4], 400 + i as u64, 0, rows, true, 16, 2);
+            }
+            run_attn_case_heads(&st, &[0, 7, 100, 2047], &[0, 1, 2, 3], 421, 0, rows, true, 16, 2);
+            run_attn_case_heads(&st, &[2048, 2049, 2600, 5000], &[3, 2, 1, 0], 422, 0, rows, true, 16, 2);
         }
 
         #[test]

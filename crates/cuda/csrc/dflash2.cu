@@ -253,49 +253,56 @@ __global__ void __launch_bounds__(AT)
         }
         __syncthreads();
 
-        // ---- scores: thread = (key, q head); loops over the block's rows ----
+        // ---- scores: thread = (key, q head of a 4-head group) ----
+        // AT threads over KT keys is 4 query heads a pass, so a kv head with GQA 8 (the qwen4_moe draft: 16 over 2) needs two
+        // head groups or queries 4..7 of the kv head are never scored and the softmax reads unwritten `Ss` (garbage, NaN on the
+        // first launch after a prefill). A GQA-4 draft runs the loop once with the same arithmetic and the same writes as before.
         {
-            const int key = tid & (KT - 1), hq = tid >> 6;
-            float sc[ROWS];
-#pragma unroll
-            for (int i = 0; i < ROWS; ++i) sc[i] = 0.f;
+            const int key = tid & (KT - 1), hg = tid >> 6;
             const uint32_t* krow = tile + key * KSTRIDE_W;
 #pragma unroll
-            for (int dc = 0; dc < HD / 32; ++dc) {
-                float kv[32];
+            for (int hb = 0; hb < GQA / 4; ++hb) {
+                const int hq = hb * 4 + hg;
+                float sc[ROWS];
 #pragma unroll
-                for (int w = 0; w < 16; ++w) {
-                    const uint32_t word = krow[dc * 16 + w];
-                    kv[2 * w] = bf_lo(word);
-                    kv[2 * w + 1] = bf_hi(word);
+                for (int i = 0; i < ROWS; ++i) sc[i] = 0.f;
+#pragma unroll
+                for (int dc = 0; dc < HD / 32; ++dc) {
+                    float kv[32];
+#pragma unroll
+                    for (int w = 0; w < 16; ++w) {
+                        const uint32_t word = krow[dc * 16 + w];
+                        kv[2 * w] = bf_lo(word);
+                        kv[2 * w + 1] = bf_hi(word);
+                    }
+#pragma unroll
+                    for (int i = 0; i < ROWS; ++i) {
+                        const float4* qp = reinterpret_cast<const float4*>(Qs + (hq * ROWS + i) * HD + dc * 32);
+                        float a = sc[i];
+#pragma unroll
+                        for (int w = 0; w < 8; ++w) {
+                            const float4 qv = qp[w];
+                            a = __fmaf_rn(qv.x, kv[4 * w], a);
+                            a = __fmaf_rn(qv.y, kv[4 * w + 1], a);
+                            a = __fmaf_rn(qv.z, kv[4 * w + 2], a);
+                            a = __fmaf_rn(qv.w, kv[4 * w + 3], a);
+                        }
+                        sc[i] = a;
+                    }
                 }
 #pragma unroll
                 for (int i = 0; i < ROWS; ++i) {
-                    const float4* qp = reinterpret_cast<const float4*>(Qs + (hq * ROWS + i) * HD + dc * 32);
-                    float a = sc[i];
-#pragma unroll
-                    for (int w = 0; w < 8; ++w) {
-                        const float4 qv = qp[w];
-                        a = __fmaf_rn(qv.x, kv[4 * w], a);
-                        a = __fmaf_rn(qv.y, kv[4 * w + 1], a);
-                        a = __fmaf_rn(qv.z, kv[4 * w + 2], a);
-                        a = __fmaf_rn(qv.w, kv[4 * w + 3], a);
+                    bool vis;
+                    if (is_blk) {
+                        // causal: block keys 0..=i; bidirectional: every real block row. Keys `block..63` of the tile are padding and
+                        // never visible either way.
+                        vis = causal ? (key <= i) : (key < ROWS);
+                    } else {
+                        const int kp = kpos0 + key;
+                        vis = (kp < P) && (kp + window >= P + i);
                     }
-                    sc[i] = a;
+                    Ss[(hq * ROWS + i) * SSTRIDE + key] = vis ? sc[i] : -INFINITY;
                 }
-            }
-#pragma unroll
-            for (int i = 0; i < ROWS; ++i) {
-                bool vis;
-                if (is_blk) {
-                    // causal: block keys 0..=i; bidirectional: every real block row. Keys `block..63` of the tile are padding and
-                    // never visible either way.
-                    vis = causal ? (key <= i) : (key < ROWS);
-                } else {
-                    const int kp = kpos0 + key;
-                    vis = (kp < P) && (kp + window >= P + i);
-                }
-                Ss[(hq * ROWS + i) * SSTRIDE + key] = vis ? sc[i] : -INFINITY;
             }
         }
         __syncthreads();
@@ -567,7 +574,8 @@ GB_EXPORT size_t gb_dflash_attn_workspace_bytes(int n_seq, int window, int n_q_h
 
 // q: bf16 [n_seq*rows, n_q_heads, 128] (q_norm + rope applied); block_k, block_v: bf16 [n_seq*rows, n_kv_heads, 128] (k_norm + rope for k);
 // kc, vc: bf16 [n_slots, cap, n_kv_heads, 128] (this layer's ring); slots, P: i32 [n_seq] (cache slot, position of block row 0 = number of
-// committed context tokens); out: bf16 [n_seq*rows, n_q_heads*128]. n_q_heads == 4 * n_kv_heads. window: 2048. cap >= window.
+// committed context tokens); out: bf16 [n_seq*rows, n_q_heads*128]. n_q_heads == 4 or 8 * n_kv_heads (the Qwen3.8/GLM drafts' 32 over 8, the qwen4_moe draft's
+// 16 over 2). window: 2048. cap >= window.
 // rows: the draft block, 8 (the trained value) or 16 (the depth study's; REXL3_DRAFT_BLOCK).
 // `causal`: 1 for block rows that see block rows 0..=t (the Qwen3.8 draft, as the engine has always run it), 0 for a bidirectional block
 // (every row sees every block row; the GLM-5.3-Flash draft, whose config says `is_causal: false`). The context keys are the same either way.
@@ -576,8 +584,11 @@ GB_EXPORT int gb_dflash_attn_vis(const void* q, const void* block_k, const void*
                                  void* ws, void* out, void* stream) {
     if (n_seq <= 0) return 0;
     const int gqa = n_kv_heads > 0 ? n_q_heads / n_kv_heads : 0;
-    if (gqa * n_kv_heads != n_q_heads || (gqa != 4 && gqa != 8) || cap < window || window <= 0 || !attn_rows_ok(rows)
-        || (causal != 0 && causal != 1))
+    // A 16-row block at GQA 8 caches 128 queries' Q in dynamic shared memory (NQ * (HD + SSTRIDE + 3) * 4 = 98 KB beside the 16 KB
+    // K/V tile), past the 101,376-byte dynamic limit every GB10 (sm_121) reports; the qwen4_moe draft's trained block is 8 and every
+    // geometry this engine serves runs 8, so the combination is refused here rather than failing the launch opt-in one layer down.
+    if (gqa * n_kv_heads != n_q_heads || (gqa != 4 && gqa != 8) || (gqa == 8 && rows == 16) || cap < window || window <= 0
+        || !attn_rows_ok(rows) || (causal != 0 && causal != 1))
         return (int)cudaErrorInvalidValue;
     if (rows == 16)
         return gqa == 4 ? attn_launch<16, 4>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws,

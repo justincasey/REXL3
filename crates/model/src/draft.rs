@@ -465,6 +465,29 @@ pub struct Draft {
     pub capture_lattice: bool,
     /// f32 `[max_seqs * DRAFTS, k, k]`: the lattice's edge terms, allocated on first capture.
     edge: Option<DevBuf>,
+    /// A probe round's tensors ([`Draft::trace_on`]): what a differential against a reference forward reads. `None` when serving.
+    trace: Option<DraftTrace>,
+}
+
+/// One probe round's tensors, in the draft's own bits: the block's input after the embedding (`block_in`), every layer's residual
+/// stream after its two conv finishes (`layers`), and the post-norm rows the head and the selector read (`post_norm`). All are bf16
+/// `[rows][hidden]`. Only the probe test allocates this; a serving draft carries `None` and pays nothing.
+pub struct DraftTrace {
+    pub rows: usize,
+    block_in: DevBuf,
+    layers: Vec<DevBuf>,
+    post_norm: DevBuf,
+}
+
+impl DraftTrace {
+    fn alloc(rows: usize, hidden: usize, layers: usize) -> Result<Self, ModelError> {
+        Ok(Self {
+            rows,
+            block_in: DevBuf::zeroed(rows * hidden * 2)?,
+            layers: (0..layers).map(|_| DevBuf::zeroed(rows * hidden * 2)).collect::<Result<Vec<_>, _>>()?,
+            post_norm: DevBuf::zeroed(rows * hidden * 2)?,
+        })
+    }
 }
 
 /// A projection `k -> n`: the pack's EXL3 group `name` when it has one, otherwise its bf16 tensor `name.weight` (`[n, k]`).
@@ -740,8 +763,44 @@ impl Draft {
             head_rounds: [0; 2],
             capture_lattice: false,
             edge: None,
+            trace: None,
         };
         Ok((d, bytes))
+    }
+
+    /// Probe only: allocate the round trace and copy the block's input, every layer's residual and the post-norm rows into it on the
+    /// next [`Draft::propose_batch_scored`]. `rows` must be the round's rows (sequences x block). A serving draft never calls this.
+    pub fn trace_on(&mut self, rows: usize) -> Result<(), ModelError> {
+        self.trace = Some(DraftTrace::alloc(rows, self.geom.hidden, LAYERS)?);
+        Ok(())
+    }
+
+    /// Probe only: the last traced round's tensors (block input, one per layer, post-norm), bf16 bits. Synchronises.
+    pub fn trace_download(&self, stream: &Stream) -> Result<Option<(Vec<u16>, Vec<Vec<u16>>, Vec<u16>)>, ModelError> {
+        let Some(t) = self.trace.as_ref() else { return Ok(None) };
+        stream.sync()?;
+        let n = t.rows * self.geom.hidden;
+        let mut block_in = vec![0u16; n];
+        t.block_in.download(&mut block_in)?;
+        let mut layers = Vec::with_capacity(t.layers.len());
+        for b in &t.layers {
+            let mut v = vec![0u16; n];
+            b.download(&mut v)?;
+            layers.push(v);
+        }
+        let mut post_norm = vec![0u16; n];
+        t.post_norm.download(&mut post_norm)?;
+        Ok(Some((block_in, layers, post_norm)))
+    }
+
+    /// Probe only: one layer's context K ring of `slot`, every position the ring holds, bf16 bits (`[cap][kv_heads][128]`).
+    pub fn debug_ring_k(&self, slot: usize, layer: usize, stream: &Stream) -> Result<Vec<u16>, ModelError> {
+        stream.sync()?;
+        let l = self.cache.layout;
+        let n = l.cap * l.kv_heads * l.head_dim;
+        let mut v = vec![0u16; n];
+        self.cache.k(layer).download_range(slot * n * 2, &mut v)?;
+        Ok(v)
     }
 
     /// The most context rows one absorb call takes (a prefill chunk).
@@ -1155,6 +1214,7 @@ impl Draft {
             sub,
             head_rounds,
             edge,
+            trace,
             ..
         } = self;
         let rows = n * block;
@@ -1164,6 +1224,9 @@ impl Draft {
         let mut ff = |w: &DraftLinear, a: &DevBuf, b: &mut DevBuf, m: usize, ws: &mut DevBuf| w.forward(a, b, m, ws, pws, stream);
         unsafe {
             glue::embed(cp(embed), cp(ids_d), mp(x), rows, hidden, vocab, stream)?;
+            if let Some(t) = trace.as_ref() {
+                glue::copy_rows(cp(x), hidden, mp(&t.block_in), hidden, rows, hidden, stream)?;
+            }
         }
         for (l, layer) in layers.iter().enumerate() {
             unsafe {
@@ -1241,9 +1304,17 @@ impl Draft {
             ff(&layer.down, sw, o, rows, ws)?;
             dflash2::dynconv(o, dynv, &layer.mlp_conv.base, 1, n, block, hidden, CONV_GROUP, Some(x), x2, stream)?;
             std::mem::swap(x, x2);
+            if let Some(t) = trace.as_ref() {
+                unsafe {
+                    glue::copy_rows(cp(x), hidden, mp(&t.layers[l]), hidden, rows, hidden, stream)?;
+                }
+            }
         }
         unsafe {
             glue::rmsnorm(cp(x), cp(norm), mp(h), rows, hidden, eps, stream)?;
+            if let Some(t) = trace.as_ref() {
+                glue::copy_rows(cp(h), hidden, mp(&t.post_norm), hidden, rows, hidden, stream)?;
+            }
             // rows 1..=want of each sequence's block feed the target's head and the selector, packed
             let mut at = 0usize;
             for (s, &want) in wants.iter().enumerate() {
