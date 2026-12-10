@@ -423,7 +423,15 @@ impl<M: FlashNextRuntime> FlashNextBackend<M> {
                         drafted[i] = tokens;
                     }
                 }
-                Err(e) => self.record("DFlash2 draft round", &e),
+                Err(e) => {
+                    // A draft that cannot run leaves the round serial: say so once (the engine retries, so an unbroken silence here
+                    // looked exactly like "the arbiter prefers no drafts" for a whole build)
+                    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("rexl3 level=warn event=draft_error reason=\"DFlash2 draft round: {e}\" once=true");
+                    }
+                    self.record("DFlash2 draft round", &e)
+                }
             }
         }
         let spec = self.spec.as_mut().expect("made above");

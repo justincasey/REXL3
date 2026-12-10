@@ -148,7 +148,8 @@ __global__ void __launch_bounds__(32 * 8)
 //    not change with the block, so rows 0..7 of a 16-block are the 8-block's bits exactly (attn_block16_levels_1_to_7_
 //    equal_block8 pins it: the deeper levels must not move the trained ones).
 // ---------------------------------------------------------------------------------------------------------------
-constexpr int GQA = 4;
+// Query heads per KV head of the draft the attention is built for: 4 (the Qwen3.8 draft: 32 over 8) or 8 (the qwen4_moe draft: 16
+// over 2). A template parameter of the kernel so both keep their own shared-memory tile and loop bounds.
 constexpr int KT = 64;          // keys per chunk
 constexpr int AT = 256;         // threads
 constexpr int KSTRIDE_W = 65;   // K tile row stride in 32-bit words (odd: conflict free per-thread row reads)
@@ -160,7 +161,7 @@ constexpr float LOG2E = 1.4426950408889634f;
 constexpr int TPB = 2;      // tiles (of KT keys) per block; the block keeps a running softmax across them
 constexpr int QSUB = 32;    // queries the softmax and P.V passes handle at once (one pass at the trained block 8)
 
-template <int ROWS>
+template <int ROWS, int GQA>
 __global__ void __launch_bounds__(AT)
     attn_split_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ bk, const __nv_bfloat16* __restrict__ bv,
                       const __nv_bfloat16* __restrict__ kc, const __nv_bfloat16* __restrict__ vc, const int* __restrict__ slots,
@@ -535,7 +536,7 @@ static int attn_nchunks(int window) { return (window + KT * TPB - 1) / (KT * TPB
 // (`REXL3_DRAFT_BLOCK`). Anything else is refused at the launcher, as before.
 static bool attn_rows_ok(int rows) { return rows == 8 || rows == 16; }
 
-template <int ROWS>
+template <int ROWS, int GQA>
 static int attn_launch(const void* q, const void* block_k, const void* block_v, const void* kc, const void* vc, const void* slots,
                        const void* P, int n_seq, int n_q_heads, int n_kv_heads, int cap, int window, int causal, void* ws,
                        void* out, void* stream) {
@@ -543,12 +544,12 @@ static int attn_launch(const void* q, const void* block_k, const void* block_v, 
     // Qs, Ss, s_alpha, s_m, s_l: dynamic shared (NQ=64 of a 16-block is past the 48 KB static limit); the tile stays static
     const size_t smem = (size_t)(NQ * HD + NQ * SSTRIDE + 3 * NQ) * sizeof(float);
     if (smem > 48 * 1024) {  // past the default dynamic limit: opt the kernel in (no allocation, no stream sync)
-        cudaError_t e = cudaFuncSetAttribute(attn_split_kernel<ROWS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+        cudaError_t e = cudaFuncSetAttribute(attn_split_kernel<ROWS, GQA>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
         if (e != cudaSuccess) return (int)e;
     }
     const int nchunks = attn_nchunks(window);
     dim3 grid(nchunks + 1, n_kv_heads, n_seq);
-    attn_split_kernel<ROWS><<<grid, AT, smem, gb_stream(stream)>>>(
+    attn_split_kernel<ROWS, GQA><<<grid, AT, smem, gb_stream(stream)>>>(
         (const __nv_bfloat16*)q, (const __nv_bfloat16*)block_k, (const __nv_bfloat16*)block_v, (const __nv_bfloat16*)kc,
         (const __nv_bfloat16*)vc, (const int*)slots, (const int*)P, (float*)ws, cap, window, nchunks, n_kv_heads, n_q_heads,
         causal);
@@ -574,11 +575,18 @@ GB_EXPORT int gb_dflash_attn_vis(const void* q, const void* block_k, const void*
                                  const void* P, int n_seq, int n_q_heads, int n_kv_heads, int cap, int window, int rows, int causal,
                                  void* ws, void* out, void* stream) {
     if (n_seq <= 0) return 0;
-    if (n_q_heads != GQA * n_kv_heads || cap < window || window <= 0 || !attn_rows_ok(rows) || (causal != 0 && causal != 1))
+    const int gqa = n_kv_heads > 0 ? n_q_heads / n_kv_heads : 0;
+    if (gqa * n_kv_heads != n_q_heads || (gqa != 4 && gqa != 8) || cap < window || window <= 0 || !attn_rows_ok(rows)
+        || (causal != 0 && causal != 1))
         return (int)cudaErrorInvalidValue;
     if (rows == 16)
-        return attn_launch<16>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws, out, stream);
-    return attn_launch<8>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws, out, stream);
+        return gqa == 4 ? attn_launch<16, 4>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws,
+                                              out, stream)
+                        : attn_launch<16, 8>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws,
+                                             out, stream);
+    return gqa == 4
+               ? attn_launch<8, 4>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws, out, stream)
+               : attn_launch<8, 8>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws, out, stream);
 }
 
 // The causal block (the Qwen3.8 draft's): `gb_dflash_attn_vis` with causal = 1.
