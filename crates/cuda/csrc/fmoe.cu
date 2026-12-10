@@ -17,10 +17,18 @@
 //     rotation. The last group of a down column block combines all experts per token in top-k order.
 #include "common.cuh"
 #include "exl3_linear_decode.cuh"
+#include "pdl.cuh"
 #include <cstdlib>
 #include <cstring>
 
 namespace fmoe {
+
+// Flash-Next decode launches (gbp_pdl::kFlash, the fmoe forward only): a kernel launched with the programmatic-dependent-launch
+// attribute may start before its predecessor finishes, so it calls pdl_wait() before it reads anything an earlier kernel wrote
+// (a no-op in a launch without the attribute). Only timing changes, never a bit.
+using gbp_pdl::pdl_wait;
+using gbp_pdl::pdl_trigger;
+inline bool flash_pdl() { return gbp_pdl::on(gbp_pdl::kFlash); }
 
 constexpr int GT = 8;             // tokens a group (mma n8)
 constexpr int WARPS = 4;          // warps a block
@@ -281,6 +289,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) route_kernel(const void* __rest
                                                               const __nv_bfloat16* __restrict__ shared_gate,
                                                               const int* __restrict__ own, void* route_base, int emax,
                                                               int T, int NE, int K) {
+    pdl_wait();     // the logits and the shared gate are the router linears' outputs
+    pdl_trigger();  // gate_up may launch: it reads the route only after its own pdl_wait
     __shared__ int s_exp[ROUTE_EMAX];
     __shared__ float s_wt[ROUTE_EMAX];
     __shared__ int s_rank[ROUTE_EMAX];
@@ -460,6 +470,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) route_group_kernel(const void* 
                                                                     const float* __restrict__ expert_bias, float scale,
                                                                     const int* __restrict__ own, void* route_base, int emax,
                                                                     int T, int NE, int K, int n_group, int topk_group) {
+    pdl_wait();
+    pdl_trigger();
     __shared__ int s_exp[ROUTE_EMAX];
     __shared__ float s_wt[ROUTE_EMAX];
     __shared__ int s_rank[ROUTE_EMAX];
@@ -658,6 +670,8 @@ struct GateUpArgs {
 };
 
 __global__ void __launch_bounds__(WARPS * 32, 4) gate_up_kernel(GateUpArgs a) {
+    pdl_wait();     // the route (expert groups) and the activations are the predecessors' outputs
+    pdl_trigger();  // every block has started once the successor launches; it waits for this grid before it reads
     extern __shared__ __align__(16) half smem_x[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const Route r = route_view(const_cast<void*>(a.route), a.emax);
@@ -798,6 +812,8 @@ struct DownArgs {
 };
 
 __global__ void __launch_bounds__(WARPS * 32, 4) down_kernel(DownArgs a) {
+    pdl_wait();
+    pdl_trigger();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const Route r = route_view(const_cast<void*>(a.route), a.emax);
     const int NBD = a.H >> 7, KCD = a.I >> 7;
@@ -988,6 +1004,8 @@ __global__ void __launch_bounds__(256) cast_f32_bf16_kernel(const float* src, __
 // instantiations' launch bounds (and SASS) as they were.
 template <int NKC, bool ROWS = false>
 __global__ void __launch_bounds__(NKC * 32, ROWS ? 2 : 0) gate_up_kernel_smem(GateUpArgs a) {
+    pdl_wait();     // the route (expert groups) and the activations are the predecessors' outputs
+    pdl_trigger();  // every block has started once the successor launches; it waits for this grid before it reads
     extern __shared__ __align__(16) half smem_x[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     if (warp >= NKC) return;
@@ -1905,12 +1923,12 @@ static int fmoe_run(const void* x, const void* logits, int logits_f32, const voi
     // original slots for the -0.0 fill. Grids below stay at the fixed E upper bound, preserving graph capture.
     const int* route_own = own && !fill_unowned ? own : nullptr;
     if (group)
-        route_group_kernel<<<1, ROUTE_THREADS, 0, st>>>(logits, logits_f32, (const __nv_bfloat16*)shared_gate,
-                                                        expert_bias, routed_scaling, route_own, w.route, emax, T, NE, top_k,
-                                                        n_group, topk_group);
+        gbp_pdl::launch_pdl(flash_pdl(), route_group_kernel, dim3(1), dim3(ROUTE_THREADS), 0, st, logits, logits_f32,
+                            (const __nv_bfloat16*)shared_gate, expert_bias, routed_scaling, route_own, w.route, emax, T, NE,
+                            top_k, n_group, topk_group);
     else
-        route_kernel<<<1, ROUTE_THREADS, 0, st>>>(logits, logits_f32, (const __nv_bfloat16*)shared_gate, route_own,
-                                                 w.route, emax, T, NE, top_k);
+        gbp_pdl::launch_pdl(flash_pdl(), route_kernel, dim3(1), dim3(ROUTE_THREADS), 0, st, logits, logits_f32,
+                            (const __nv_bfloat16*)shared_gate, route_own, w.route, emax, T, NE, top_k);
     int rc = GB_CHECK_LAUNCH();
     if (rc) return rc;
 
@@ -1936,7 +1954,7 @@ static int fmoe_run(const void* x, const void* logits, int logits_f32, const voi
         ga.xrows = T < GT ? T : GT;
         const size_t smem_rs = (size_t)KC * ga.xrows * (kblocks * 128 + 8) * sizeof(half) + (size_t)(KC + 1) * ga.xrows * 128 * sizeof(float);
         if (smem_rs <= 48 * 1024) {
-            gate_up_kernel_smem<10, true><<<E * (I / 128), 320, smem_rs, st>>>(ga);
+            gbp_pdl::launch_pdl(flash_pdl(), gate_up_kernel_smem<10, true>, dim3(E * (I / 128)), dim3(320), smem_rs, st, ga);
             rc = GB_CHECK_LAUNCH();
             if (rc) return rc;
             goto down_launch;
@@ -1950,33 +1968,33 @@ static int fmoe_run(const void* x, const void* logits, int logits_f32, const voi
             switch (KC) {
                 case 2:
                     if (smem_gu > 48 * 1024) cudaFuncSetAttribute(gate_up_kernel_smem<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_gu);
-                    gate_up_kernel_smem<2><<<grid_gu, 64, smem_gu, st>>>(ga);
+                    gbp_pdl::launch_pdl(flash_pdl(), gate_up_kernel_smem<2>, dim3(grid_gu), dim3(64), smem_gu, st, ga);
                     break;
                 case 4:
                     if (smem_gu > 48 * 1024) cudaFuncSetAttribute(gate_up_kernel_smem<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_gu);
-                    gate_up_kernel_smem<4><<<grid_gu, 128, smem_gu, st>>>(ga);
+                    gbp_pdl::launch_pdl(flash_pdl(), gate_up_kernel_smem<4>, dim3(grid_gu), dim3(128), smem_gu, st, ga);
                     break;
                 case 5:
                     if (smem_gu > 48 * 1024) cudaFuncSetAttribute(gate_up_kernel_smem<5>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_gu);
-                    gate_up_kernel_smem<5><<<grid_gu, 160, smem_gu, st>>>(ga);
+                    gbp_pdl::launch_pdl(flash_pdl(), gate_up_kernel_smem<5>, dim3(grid_gu), dim3(160), smem_gu, st, ga);
                     break;
                 case 8:
                     if (smem_gu > 48 * 1024) cudaFuncSetAttribute(gate_up_kernel_smem<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_gu);
-                    gate_up_kernel_smem<8><<<grid_gu, 256, smem_gu, st>>>(ga);
+                    gbp_pdl::launch_pdl(flash_pdl(), gate_up_kernel_smem<8>, dim3(grid_gu), dim3(256), smem_gu, st, ga);
                     break;
                 case 10:
                     if (smem_gu > 48 * 1024) cudaFuncSetAttribute(gate_up_kernel_smem<10>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_gu);
-                    gate_up_kernel_smem<10><<<grid_gu, 320, smem_gu, st>>>(ga);
+                    gbp_pdl::launch_pdl(flash_pdl(), gate_up_kernel_smem<10>, dim3(grid_gu), dim3(320), smem_gu, st, ga);
                     break;
                 case 16:
                     if (smem_gu > 48 * 1024) cudaFuncSetAttribute(gate_up_kernel_smem<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_gu);
-                    gate_up_kernel_smem<16><<<grid_gu, 512, smem_gu, st>>>(ga);
+                    gbp_pdl::launch_pdl(flash_pdl(), gate_up_kernel_smem<16>, dim3(grid_gu), dim3(512), smem_gu, st, ga);
                     break;
                 // KC=20 needs 640 threads; that leaves only 96 registers/thread on Ada and spills the fused kernel.
                 // Keep the bit-identical four-warp legacy path for this shape instead of emitting local-memory traffic.
                 case 20:
                 default:
-                    gate_up_kernel<<<(jobs_a + WARPS - 1) / WARPS, WARPS * 32, smem_a, st>>>(ga);
+                    gbp_pdl::launch_pdl(flash_pdl(), gate_up_kernel, dim3((jobs_a + WARPS - 1) / WARPS), dim3(WARPS * 32), smem_a, st, ga);
                     break;
             }
             rc = GB_CHECK_LAUNCH();
@@ -1984,7 +2002,7 @@ static int fmoe_run(const void* x, const void* logits, int logits_f32, const voi
             goto down_launch;
         }
     }
-    gate_up_kernel<<<(jobs_a + WARPS - 1) / WARPS, WARPS * 32, smem_a, st>>>(ga);
+    gbp_pdl::launch_pdl(flash_pdl(), gate_up_kernel, dim3((jobs_a + WARPS - 1) / WARPS), dim3(WARPS * 32), smem_a, st, ga);
     rc = GB_CHECK_LAUNCH();
     if (rc) return rc;
 
@@ -1992,7 +2010,7 @@ down_launch:
     DownArgs da{(const half*)w.xd, w.route, emax, dT, dSv, ktab, (float*)w.partd, (float*)w.y, (int*)w.cntd,
                 (int*)w.cntc, (__nv_bfloat16*)out, H, I, own, pairs, fill_unowned};
     const int jobs_b = E * (H / 128) * (I / 128);
-    down_kernel<<<(jobs_b + WARPS - 1) / WARPS, WARPS * 32, 0, st>>>(da);
+    gbp_pdl::launch_pdl(flash_pdl(), down_kernel, dim3((jobs_b + WARPS - 1) / WARPS), dim3(WARPS * 32), 0, st, da);
     return GB_CHECK_LAUNCH();
 }
 
