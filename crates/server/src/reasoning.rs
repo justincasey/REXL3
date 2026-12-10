@@ -7,6 +7,35 @@
 
 const CLOSE: &str = "</think>";
 
+/// Drop tokenizer special-token markers (`<|...|>`) from a decoded piece while keeping `keep` (the reasoning close
+/// marker). The stream decoder runs with `skip_special = false` while a reply starts in reasoning so the close marker
+/// reaches the splitter; this removes the other structural tokens it then surfaces (`<|im_end|>`, `<|im_start|>`, ...).
+pub fn strip_special_markers(text: &str, keep: &str) -> String {
+    if !text.contains("<|") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("<|") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        if !keep.is_empty() && after.starts_with(keep) {
+            out.push_str(keep);
+            rest = &after[keep.len()..];
+            continue;
+        }
+        match after.find("|>") {
+            Some(j) => rest = &after[j + 2..],
+            None => {
+                out.push_str(after);
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Split {
     pub reasoning: String,
@@ -132,6 +161,16 @@ fn partial_tag_len(s: &str, close: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn special_markers_are_dropped_but_the_close_marker_survives() {
+        let text = strip_special_markers("17*23 = 391.</think>391<|im_end|>", CLOSE);
+        assert_eq!(text, "17*23 = 391.</think>391");
+        let mut s = ReasoningSplitter::new(true);
+        let split = s.push(&text);
+        assert_eq!(split.reasoning, "17*23 = 391.");
+        assert_eq!(split.content, "391");
+    }
 
     fn run(parts: &[&str], starts: bool) -> Split {
         let mut sp = ReasoningSplitter::new(starts);

@@ -946,7 +946,10 @@ async fn start(
     let reasoning_caps = s.reasoning_caps.clone();
     let handle = s.handle.clone();
     let stops = p.stop.clone();
-    let skip = p.skip_special;
+    // A reply that starts inside the thinking block must see the close marker: it is a special token, and the
+    // default skip-special decode drops it before the splitter can act on it. Other structural tokens are stripped
+    // after decoding (strip_special_markers).
+    let skip = p.skip_special && !starts_in_reasoning;
     let want_ids = p.return_token_ids;
     let stall = s.handle.write_stall;
     tokio::spawn(async move {
@@ -998,6 +1001,11 @@ async fn start(
                     n_tokens += ids.len();
                     thinking.push(&ids);
                     let piece = dec.push(&tok, &ids);
+                    let piece = if starts_in_reasoning {
+                        crate::reasoning::strip_special_markers(&piece, reasoning_caps.close())
+                    } else {
+                        piece
+                    };
                     decoded_bytes = decoded_bytes.saturating_add(piece.len());
                     if decoded_bytes > 8 << 20 {
                         handle.cancel(ticket);
@@ -1065,6 +1073,11 @@ async fn start(
         }
         if !stopped_by_string {
             let tail = dec.finish(&tok);
+            let tail = if starts_in_reasoning {
+                crate::reasoning::strip_special_markers(&tail, reasoning_caps.close())
+            } else {
+                tail
+            };
             let mut split = rs.push(&tail);
             let fin = rs.finish();
             split.reasoning.push_str(&fin.reasoning);

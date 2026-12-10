@@ -151,6 +151,8 @@ pub struct ToolSplitter {
     max_calls: Option<usize>,
     /// Calls completed so far.
     n_calls: usize,
+    /// The current call omitted the `<tool_call>` wrapper and began at `<function=`.
+    bare: bool,
 }
 
 /// A family's parser for the inside of one tool-call block: `None` when it is not a call the family's template would produce.
@@ -252,7 +254,7 @@ impl ToolSplitter {
 
     /// A splitter for a family's own markers and block syntax.
     pub fn with_syntax(schemas: ToolSchemas, syntax: ToolSyntax) -> Self {
-        Self { schemas, syntax, buf: String::new(), in_call: false, closed: false, max_calls: None, n_calls: 0 }
+        Self { schemas, syntax, buf: String::new(), in_call: false, closed: false, max_calls: None, n_calls: 0, bare: false }
     }
 
     /// Close the splitter once its first call completes (`parallel_tool_calls: false`): later text, and any later call, is dropped,
@@ -344,7 +346,8 @@ impl ToolSplitter {
         let (mut out, mut calls) = (String::new(), Vec::new());
         loop {
             if self.in_call {
-                let Some(e) = self.buf.find(close) else {
+                let close_marker = if self.bare { "</function>" } else { close };
+                let Some(e) = self.buf.find(close_marker) else {
                     if self.closed && self.syntax.open == DSML_OPEN {
                         let call = (self.syntax.parse)(&self.buf, &self.schemas);
                         self.buf.clear();
@@ -357,8 +360,9 @@ impl ToolSplitter {
                     break;
                 };
                 let block: String = self.buf[..e].to_string();
-                self.buf = self.buf[e + close.len()..].to_string();
+                self.buf = self.buf[e + close_marker.len()..].to_string();
                 self.in_call = false;
+                let bare = std::mem::replace(&mut self.bare, false);
                 match parse(&block, &self.schemas) {
                     Some(c) => {
                         calls.push(c);
@@ -369,6 +373,7 @@ impl ToolSplitter {
                             break;
                         }
                     }
+                    None if bare => out.push_str(&format!("{block}</function>")), // keep an unparsed bare block visible
                     None => out.push_str(&format!("{open}{block}{close}")), // not a call we understand: keep it visible
                 }
             } else if let Some(o) = self.buf.find(open) {
@@ -376,9 +381,19 @@ impl ToolSplitter {
                 out.push_str(self.buf[..o].trim_end());
                 self.buf = self.buf[o + open.len()..].to_string();
                 self.in_call = true;
+            } else if self.syntax.open == OPEN && self.buf.contains("<function=") {
+                // Some models emit the function block without the `<tool_call>` wrapper; accept it.
+                let o = self.buf.find("<function=").unwrap();
+                out.push_str(self.buf[..o].trim_end());
+                self.buf = self.buf[o..].to_string();
+                self.in_call = true;
+                self.bare = true;
             } else {
                 // hold back a possible marker prefix and any trailing whitespace (it may precede a marker)
                 let mut partial = partial_marker(&self.buf, open);
+                if self.syntax.open == OPEN {
+                    partial = partial.max(partial_marker(&self.buf, "<function="));
+                }
                 if open == DSML_OPEN {
                     for w in [
                         "<｜DSML｜ calls>",
@@ -422,6 +437,12 @@ impl ToolSplitter {
         let rest = std::mem::take(&mut self.buf);
         if self.in_call {
             self.in_call = false;
+            if std::mem::replace(&mut self.bare, false) {
+                if let Some(c) = (self.syntax.parse)(&rest, &self.schemas) {
+                    return (String::new(), vec![c]);
+                }
+                return (rest, Vec::new());
+            }
             if self.syntax.open == DSML_OPEN {
                 if let Some(c) = (self.syntax.parse)(&rest, &self.schemas) {
                     return (String::new(), vec![c]);
@@ -496,6 +517,28 @@ mod tests {
         let b = "\n<function=f>\n<parameter=code>\nline one\nline two\n</parameter>\n</function>\n";
         let c = parse_call(b, &ToolSchemas::default()).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&c.arguments).unwrap()["code"], json!("line one\nline two"));
+    }
+
+    #[test]
+    fn accepts_a_bare_function_block_without_the_tool_call_wrapper() {
+        let bare = "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>";
+        let full = format!("I'll check.\n{bare}");
+        for step in [1usize, 3, 1000] {
+            let mut sp = ToolSplitter::new(schemas());
+            let (mut text, mut calls) = (String::new(), Vec::new());
+            let chars: Vec<char> = full.chars().collect();
+            for ch in chars.chunks(step) {
+                let (t, c) = sp.push(&ch.iter().collect::<String>());
+                text.push_str(&t);
+                calls.extend(c);
+            }
+            let (t, c) = sp.finish();
+            text.push_str(&t);
+            calls.extend(c);
+            assert_eq!(text, "I'll check.", "step {step}");
+            assert_eq!(calls.len(), 1, "step {step}");
+            assert_eq!(serde_json::from_str::<Value>(&calls[0].arguments).unwrap()["city"], json!("Paris"));
+        }
     }
 
     #[test]
