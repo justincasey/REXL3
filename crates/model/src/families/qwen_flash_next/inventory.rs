@@ -29,6 +29,29 @@ pub fn ngram_row_words_for(row: usize, bits: usize) -> usize {
     1 + row * bits / 16
 }
 
+/// How a pack's n-gram sidecar stores its rows: the two layouts [`NgramTable`](super::ngram::NgramTable) reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NgramLayout {
+    /// `exl3_ngram_trellis` (`qwen4_exp`): `shard_N.trellis` rows of `1 + row * bits / 16` I16 words, `head_offsets`,
+    /// `head_vocab_sizes`, `layer_multipliers` and an F16 `head_bias`.
+    Trellis { bits: usize },
+    /// `qwen4_ngram_bf16` (`qwen4_moe`): `shard_N.weight` rows of `row` BF16 values, and the plural
+    /// `ngram_heads_offsets` / `ngram_heads_vocab_sizes` / `layer_multipliers` under the embedding; no bias, no codebook.
+    Bf16,
+}
+
+/// The names of every `shard_N<ext>` tensor of a PLE stage, from 0 until the first gap.
+fn ngram_shards(t: &Tensors, p: &str, ext: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    loop {
+        let name = format!("{p}.{NGRAM_SHARD}{}.{ext}", names.len());
+        if !t.contains_key(&name) {
+            return names;
+        }
+        names.push(name);
+    }
+}
+
 /// Expand the compact table (`experts N`, then rows of name pattern, dtype, shape, layers; `{L}` takes each listed layer, `{E}`
 /// each expert id below N, a shape of `-` is a scalar). The format is the one GLM's `PackInventory::from_table` reads.
 pub fn expand_table(text: &str) -> Result<Tensors, String> {
@@ -182,8 +205,11 @@ impl Check<'_> {
         self.plain(&format!("{p}.mlp.shared_expert_gate.weight"), &[1, h]);
     }
 
-    /// The PLE stage's weights and the n-gram table; returns the table's shard count and code width (bits).
-    fn ple(&mut self, p: &str, c: &FlashNextConfig) -> Option<(usize, usize)> {
+    /// The PLE stage's weights and the n-gram table; returns the table's shard count and row layout. The table is
+    /// either the packed EXL3 one (`shard_N.trellis`, a `head_bias` and the per-head spans under `ngram_embedding`) or the
+    /// BF16 one (`shard_N.weight`, and the plural `ngram_heads_*` names under `ple_embedding`); the names of the other
+    /// layout are claimed by neither.
+    fn ple(&mut self, p: &str, c: &FlashNextConfig) -> Option<(usize, NgramLayout)> {
         let (h, wide, heads) = (c.hidden, c.hc_streams * c.hidden, (c.ngram_size - 1) * c.heads_per_ngram);
         let row = c.ple_embed_dim / heads.max(1); // the table row is ple_embed_dim / heads (160 or 128)
         self.plain(&format!("{p}.ple.key_proj.weight"), &[wide, c.ple_embed_dim]);
@@ -193,29 +219,59 @@ impl Check<'_> {
             self.plain(&format!("{p}.ple.{n}.weight"), &[wide]);
         }
         let t = format!("{p}.ple.ple_embedding.ngram_embedding");
-        self.plain(&format!("{t}.head_bias"), &[heads, row]);
-        self.plain(&format!("{t}.head_offsets"), &[heads]);
-        self.plain(&format!("{t}.head_vocab_sizes"), &[heads]);
-        self.plain(&format!("{t}.layer_multipliers"), &[c.ngram_size]);
-        // the shards: one width for all, a whole number of bits per code
-        let shards: Vec<&Vec<usize>> =
-            (0..).map_while(|i| self.t.get(&format!("{p}.{NGRAM_SHARD}{i}.trellis")).map(|(_, s)| s)).collect();
-        for i in 0..shards.len() {
-            self.claimed.insert(format!("{p}.{NGRAM_SHARD}{i}.trellis"));
-        }
-        let words = shards.first().map(|s| s.get(1).copied().unwrap_or(0));
-        let bits = words.and_then(|w| (1..=8).find(|&b| ngram_row_words_for(row, b) == w));
-        match (shards.len(), bits) {
-            (0, _) => self.errors.push(format!("{p}.{NGRAM_SHARD}0.trellis: missing (the n-gram table, {NGRAM_FILE})")),
-            (_, None) => {
-                self.errors.push(format!("{p}.{NGRAM_SHARD}0.trellis: rows of {words:?} words are not 1 + {row} K / 16"))
+        let embed = format!("{p}.ple.ple_embedding");
+        let trellis = ngram_shards(self.t, p, "trellis");
+        let bf16 = ngram_shards(self.t, p, "weight");
+        match (trellis.is_empty(), bf16.is_empty()) {
+            (true, true) => {
+                self.errors.push(format!("{p}.{NGRAM_SHARD}0.{{trellis,weight}}: missing (the n-gram table, {NGRAM_FILE})"));
+                None
             }
-            (n, Some(_)) if shards.iter().any(|s| s.len() != 2 || Some(s[1]) != words) => {
-                self.errors.push(format!("{p}.{NGRAM_SHARD}*: the {n} shards differ in row width"))
+            (false, false) => {
+                self.errors.push(format!("{p}.{NGRAM_SHARD}*: the table is packed (.trellis) and BF16 (.weight) at once"));
+                None
             }
-            _ => {}
+            (false, true) => {
+                self.plain(&format!("{t}.head_bias"), &[heads, row]);
+                self.plain(&format!("{t}.head_offsets"), &[heads]);
+                self.plain(&format!("{t}.head_vocab_sizes"), &[heads]);
+                self.plain(&format!("{t}.layer_multipliers"), &[c.ngram_size]);
+                // the shards: one width for all, a whole number of bits per code
+                for n in &trellis {
+                    self.claimed.insert(n.clone());
+                }
+                let shards: Vec<&Vec<usize>> = trellis.iter().map(|n| &self.t[n].1).collect();
+                let words = shards.first().map(|s| s.get(1).copied().unwrap_or(0));
+                let bits = words.and_then(|w| (1..=8).find(|&b| ngram_row_words_for(row, b) == w));
+                match bits {
+                    None => self.errors.push(format!("{}: rows of {words:?} words are not 1 + {row} K / 16", trellis[0])),
+                    Some(_) if shards.iter().any(|s| s.len() != 2 || Some(s[1]) != words) => {
+                        self.errors.push(format!("{p}.{NGRAM_SHARD}*: the {} shards differ in row width", trellis.len()))
+                    }
+                    Some(_) => {}
+                }
+                bits.map(|bits| (trellis.len(), NgramLayout::Trellis { bits }))
+            }
+            (true, false) => {
+                // the BF16 names sit one level up, beside the table they build, and are plural
+                self.plain(&format!("{embed}.ngram_heads_offsets"), &[heads]);
+                self.plain(&format!("{embed}.ngram_heads_vocab_sizes"), &[heads]);
+                self.plain(&format!("{embed}.layer_multipliers"), &[c.ngram_size]);
+                for n in &bf16 {
+                    self.claimed.insert(n.clone());
+                }
+                match bf16.iter().find(|n| self.t[*n].1.len() != 2 || self.t[*n].1[1] != row) {
+                    Some(n) => {
+                        self.errors.push(format!(
+                            "{n}: shape {:?}, a row is {row} BF16 values (ple_embed_dim / {heads} heads)",
+                            self.t[n].1
+                        ));
+                        None
+                    }
+                    None => Some((bf16.len(), NgramLayout::Bf16)),
+                }
+            }
         }
-        Some((shards.len(), bits?))
     }
 }
 
@@ -268,8 +324,8 @@ pub fn check_with_claims(cfg: &FlashNextConfig, tensors: &Tensors) -> (Vec<Strin
     (ck.errors, ck.claimed)
 }
 
-/// The n-gram table of a pack that passed [`check`]: (shards, code bits).
-pub fn ngram_table(cfg: &FlashNextConfig, tensors: &Tensors) -> Option<(usize, usize)> {
+/// The n-gram table of a pack that passed [`check`]: (shards, row layout).
+pub fn ngram_table(cfg: &FlashNextConfig, tensors: &Tensors) -> Option<(usize, NgramLayout)> {
     let p = format!("model.language_model.layers.{}", cfg.ple_layer_ids.first()? - 1);
     Check { t: tensors, errors: Vec::new(), claimed: Default::default() }.ple(&p, cfg)
 }
@@ -277,7 +333,7 @@ pub fn ngram_table(cfg: &FlashNextConfig, tensors: &Tensors) -> Option<(usize, u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::families::qwen_flash_next::config::tests::FLASH_NEXT_CONFIG;
+    use crate::families::qwen_flash_next::config::tests::{qwen4_moe, FLASH_NEXT_CONFIG};
 
     pub const TABLE: &str = include_str!("../../../../../testdata/qwen_flash_next/tensor_inventory.tsv");
 
@@ -292,13 +348,76 @@ mod tests {
         let errors = check(&cfg(), &t);
         assert!(errors.is_empty(), "{:#?}", &errors[..errors.len().min(10)]);
         // the table: 128 shards of 2,500,012 rows at 5 bits (320,001,536 rows of 102 B, 32.6 GB)
-        assert_eq!(ngram_table(&cfg(), &t), Some((128, 5)));
+        assert_eq!(ngram_table(&cfg(), &t), Some((128, NgramLayout::Trellis { bits: 5 })));
         let rows: usize = (0..128).map(|i| t[&format!("model.language_model.layers.1.{NGRAM_SHARD}{i}.trellis")].1[0]).sum();
         assert_eq!(rows, 320_001_536);
         // and GLM's reader accepts the same table: every EXL3 linear parses, the only refusals are the table's shards
         let inv = crate::families::glm::PackInventory::from_table(TABLE).unwrap();
         assert_eq!(inv.refused.len(), 128);
         assert!(inv.refused.keys().all(|n| n.contains(NGRAM_SHARD)));
+    }
+
+    /// The PLE stage's tensors at the `qwen4_moe` widths, with `qwen4_ngram_bf16` table rows (two shards).
+    fn qwen4_moe_ple_tensors(c: &FlashNextConfig) -> Tensors {
+        let p = format!("model.language_model.layers.{}", c.ple_layer_ids[0] - 1);
+        let (h, wide, heads) = (c.hidden, c.hc_streams * c.hidden, (c.ngram_size - 1) * c.heads_per_ngram);
+        let row = c.ple_embed_dim / heads;
+        let e = format!("{p}.ple.ple_embedding");
+        let mut t = Tensors::new();
+        let mut put = |name: String, dtype: &str, shape: Vec<usize>| {
+            t.insert(name, (dtype.to_string(), shape));
+        };
+        put(format!("{p}.ple.key_proj.weight"), "F16", vec![wide, c.ple_embed_dim]);
+        put(format!("{p}.ple.value_proj.weight"), "F16", vec![h, c.ple_embed_dim]);
+        put(format!("{p}.ple.conv1d.weight"), "F16", vec![wide, 1, c.ple_conv_kernel]);
+        for n in ["norm_key", "norm_query", "norm_conv"] {
+            put(format!("{p}.ple.{n}.weight"), "F16", vec![wide]);
+        }
+        for i in 0..2 {
+            put(format!("{p}.{NGRAM_SHARD}{i}.weight"), "BF16", vec![4, row]);
+        }
+        put(format!("{e}.ngram_heads_offsets"), "I64", vec![heads]);
+        put(format!("{e}.ngram_heads_vocab_sizes"), "I64", vec![heads]);
+        put(format!("{e}.layer_multipliers"), "I64", vec![c.ngram_size]);
+        t
+    }
+
+    /// A `qwen4_ngram_bf16` table is claimed by its own keys (`shard_N.weight`, the plural `ngram_heads_*` names) and
+    /// never by the packed layout's; a row of another width, or both layouts at once, is refused by name.
+    #[test]
+    fn the_bf16_ngram_table_is_claimed_by_its_own_names_and_refused_at_another_row_width() {
+        let c = qwen4_moe();
+        assert!(c.is_qwen4_moe());
+        let p = format!("model.language_model.layers.{}", c.ple_layer_ids[0] - 1);
+        let e = format!("{p}.ple.ple_embedding");
+        let check_ple = |t: &Tensors| {
+            let mut ck = Check { t, errors: Vec::new(), claimed: Default::default() };
+            let table = ck.ple(&p, &c);
+            (table, ck.errors, ck.claimed)
+        };
+
+        let (table, errors, claimed) = check_ple(&qwen4_moe_ple_tensors(&c));
+        assert_eq!(table, Some((2, NgramLayout::Bf16)));
+        assert!(errors.is_empty(), "{errors:?}");
+        for name in [format!("{p}.{NGRAM_SHARD}0.weight"), format!("{e}.ngram_heads_offsets")] {
+            assert!(claimed.contains(&name), "{name} is not claimed");
+        }
+        assert!(
+            !claimed.iter().any(|n| n.ends_with(".trellis") || n.contains(".head_bias") || n.ends_with(".head_offsets")),
+            "a BF16 table claims a packed-layout name: {claimed:?}"
+        );
+
+        let mut t = qwen4_moe_ple_tensors(&c);
+        t.insert(format!("{p}.{NGRAM_SHARD}1.weight"), ("BF16".into(), vec![4, 64]));
+        let (table, errors, _) = check_ple(&t);
+        assert_eq!(table, None);
+        assert!(errors.iter().any(|m| m.contains(&format!("shard_1.weight")) && m.contains("BF16 values")), "{errors:?}");
+
+        let mut t = qwen4_moe_ple_tensors(&c);
+        t.insert(format!("{p}.{NGRAM_SHARD}0.trellis"), ("I16".into(), vec![4, 161]));
+        let (table, errors, _) = check_ple(&t);
+        assert_eq!(table, None);
+        assert!(errors.iter().any(|m| m.contains("at once")), "{errors:?}");
     }
 
     /// Each edit of the table is refused by naming the tensor it broke.

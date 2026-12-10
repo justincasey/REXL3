@@ -1,8 +1,11 @@
 //! Host n-gram sidecar reader and per-request token context.
 //!
 //! `NgramTable::open(dir, cfg)` mmaps only the n-gram safetensors file, validates its metadata,
-//! and keeps packed rows on the host; `gather(history, 2, output)` returns interleaved u16 words
-//! for the PLE device decoder. `row_ids` is pure and shared by the oracle test. `warm` streams
+//! and keeps its rows on the host; `gather(history, 2, output)` returns interleaved u16 words
+//! for the PLE device decoder. Two layouts are read: `exl3_ngram_trellis` (packed code words and
+//! a per-head `head_bias`, decoded by `ple::rows_for`) and `qwen4_ngram_bf16` (the BF16 rows
+//! themselves, widened to f16 here, which the PLE stage uploads as its embedding). `row_ids` is
+//! pure and shared by the oracle test. `warm` streams
 //! the whole file on a completion-tracked worker: readiness waits for its successful completion
 //! (`finish_warm` / `warm_preflight`) before serving, so cold mapped-table faults never hit the
 //! first decode rounds. The file's pages are reclaimable page cache, not an anonymous/device
@@ -166,17 +169,47 @@ pub fn row_ids(
 const GATHER_PARALLEL_FROM: usize = 64;
 /// The most threads a gather uses (enough outstanding faults to keep the disk busy; the GB10 has 20 cores).
 const GATHER_THREADS: usize = 64;
+
+/// A BF16 `RowFormat::Bf16` row value as the f16 bit pattern the PLE stage stores: the f32 the bf16 denotes, rounded to
+/// nearest even exactly as `__float2half_rn` (a value past the f16 range becomes an infinity).
+#[inline]
+fn widen_bf16(b: u16) -> u16 {
+    gb_cuda::dsv4_kvq4::half_bits(f32::from_bits((b as u32) << 16))
+}
+
 /// The threads of a read-ahead (fewer than a gather's: it shares the cores with the running chunk's host work).
 const READAHEAD_THREADS: usize = 8;
 /// Set while a read-ahead worker runs (one table a process).
 static READAHEAD_BUSY: AtomicBool = AtomicBool::new(false);
 
+/// How a sidecar stores its table rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowFormat {
+    /// `exl3_ngram_trellis`: an f16 scale and `row * K / 16` u16 code words per row, which [`gather`](NgramTable::gather)
+    /// returns as packed words for `ple::rows_for` to decode against the table's `head_bias`.
+    Trellis,
+    /// `qwen4_ngram_bf16` (a `qwen4_moe` pack): `row` BF16 values per row and no codebook, bias or device decode;
+    /// [`gather`](NgramTable::gather) returns the rows widened to f16, the PLE embedding itself.
+    Bf16,
+}
+
 pub struct NgramTable {
     map: Mapped,
     path: PathBuf,
+    /// The layout the sidecar declared (`__metadata__.format`).
+    pub format: RowFormat,
+    /// Start of a packed table's first shard, whose rows then follow at one stride; the BF16 layout reads
+    /// [`Self::shard_bases`] instead.
     base: usize,
+    /// Rows a shard holds; a row id's shard is `id / shard_rows` and its row in it `id % shard_rows`.
+    shard_rows: usize,
+    /// Where each BF16 shard's rows start: a row is `shard_bases[id / shard_rows]`, not a stride away, so a file whose
+    /// small parameter tensors sit between the shards is read as it is. Empty for the packed layout.
+    shard_bases: Vec<usize>,
     pub rows: usize,
+    /// Code bits of a packed row; 0 for a [`RowFormat::Bf16`] table, whose rows are stored whole.
     pub k: usize,
+    /// u16 words of one stored row: `1 + row * k / 16` for a packed row, `row` (the BF16 values) for a BF16 one.
     pub words: usize,
     /// Elements of one table row (`ple_embed_dim / heads`: 160 for Flash-Next, 128 for qwen4_moe).
     pub row: usize,
@@ -203,22 +236,34 @@ impl NgramTable {
             .ok_or("ngram header exceeds file")?;
         let head: Value = serde_json::from_slice(&bytes[8..data]).map_err(|e| e.to_string())?;
         let meta = &head["__metadata__"];
-        if meta["format"] != "exl3_ngram_trellis" || meta["codebook"] != "mul1" {
-            return Err("unsupported ngram format or codebook".into());
-        }
+        let format = match meta["format"].as_str() {
+            Some("exl3_ngram_trellis") if meta["codebook"] == "mul1" => RowFormat::Trellis,
+            Some("qwen4_ngram_bf16") => RowFormat::Bf16,
+            _ => return Err("unsupported ngram format or codebook".into()),
+        };
         let number = |n: &str| -> Result<usize, String> {
             meta[n].as_str().ok_or_else(|| format!("metadata {n}"))?.parse().map_err(|_| format!("metadata {n}"))
         };
-        let (k, rows, shard_rows, dim) = (number("K")?, number("rows")?, number("shard_rows")?, number("row_dim")?);
-        if !ple::row_supported(dim) || !(1..=8).contains(&k) || shard_rows == 0 || rows == 0 || cfg.ngram_size != 3 {
+        let (rows, shard_rows, dim) = (number("rows")?, number("shard_rows")?, number("row_dim")?);
+        if shard_rows == 0 || rows == 0 || dim == 0 || cfg.ngram_size != 3 {
             return Err("unsupported ngram row geometry".into());
         }
-        let words = inventory::ngram_row_words_for(dim, k);
+        let (k, words) = match format {
+            RowFormat::Trellis => {
+                let k = number("K")?;
+                if !ple::row_supported(dim) || !(1..=8).contains(&k) {
+                    return Err("unsupported ngram row geometry".into());
+                }
+                (k, inventory::ngram_row_words_for(dim, k))
+            }
+            // a BF16 row is stored whole: one u16 per value, and no device decode reads its width
+            RowFormat::Bf16 => (0, dim),
+        };
         let layer = cfg.ple_layer_ids.first().and_then(|&id| id.checked_sub(1)).ok_or("no valid PLE layer")?;
-        let prefix = format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding");
-        let span = |name: &str, dtype: &str, shape: &[usize]| -> Result<std::ops::Range<usize>, String> {
-            let full = format!("{prefix}.{name}");
-            let t = head.get(&full).ok_or_else(|| format!("{full}: missing"))?;
+        let embed = format!("model.language_model.layers.{layer}.ple.ple_embedding");
+        let prefix = format!("{embed}.ngram_embedding");
+        let span = |full: &str, dtype: &str, shape: &[usize]| -> Result<std::ops::Range<usize>, String> {
+            let t = head.get(full).ok_or_else(|| format!("{full}: missing"))?;
             if t["dtype"] != dtype
                 || t["shape"].as_array().is_none_or(|a| {
                     a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>().as_deref()
@@ -237,12 +282,24 @@ impl NgramTable {
             Ok(data + a as usize..data + b as usize)
         };
         let n_shards = rows.div_ceil(shard_rows);
-        let base = span("shard_0.trellis", "I16", &[rows.min(shard_rows), words])?.start;
+        // A packed row is `words` I16 code words, a BF16 row `words` BF16 values: two bytes a word in both layouts.
+        let (ext, dtype) = match format {
+            RowFormat::Trellis => ("trellis", "I16"),
+            RowFormat::Bf16 => ("weight", "BF16"),
+        };
+        let mut shard_bases = Vec::with_capacity(n_shards);
         for s in 0..n_shards {
             let count = shard_rows.min(rows - s * shard_rows);
-            let range = span(&format!("shard_{s}.trellis"), "I16", &[count, words])?;
-            if range.start != base + s * shard_rows * words * 2 {
-                return Err(format!("shard_{s} is not contiguous"));
+            shard_bases.push(span(&format!("{prefix}.shard_{s}.{ext}"), dtype, &[count, words])?.start);
+        }
+        // The packed layout gathers rows by stride from one base, so its shards must sit back to back; the BF16 layout
+        // reads each row through its shard's own start and needs no contiguity.
+        let base = shard_bases[0];
+        if format == RowFormat::Trellis {
+            for (s, &start) in shard_bases.iter().enumerate() {
+                if start != base + s * shard_rows * words * 2 {
+                    return Err(format!("shard_{s} is not contiguous"));
+                }
             }
         }
         let heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
@@ -253,15 +310,32 @@ impl NgramTable {
                 cfg.ple_embed_dim
             ));
         }
-        let parse_i64 = |n: &str, len: usize| -> Result<Vec<i64>, String> {
-            let range = span(n, "I64", &[len])?;
+        let parse_i64 = |full: &str, len: usize| -> Result<Vec<i64>, String> {
+            let range = span(full, "I64", &[len])?;
             Ok(bytes[range].chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect())
         };
-        let offsets = parse_i64("head_offsets", heads)?;
-        let sizes = parse_i64("head_vocab_sizes", heads)?;
-        let multipliers = parse_i64("layer_multipliers", cfg.ngram_size)?;
-        let bias = span("head_bias", "F16", &[heads, dim])?;
-        let head_bias = bytes[bias].chunks_exact(2).map(|b| u16::from_le_bytes(b.try_into().unwrap())).collect();
+        // The packed layout names its per-head spans under the table; the BF16 one spells the plural names one level up,
+        // under the embedding it feeds.
+        let (offsets, sizes, multipliers) = match format {
+            RowFormat::Trellis => (
+                parse_i64(&format!("{prefix}.head_offsets"), heads)?,
+                parse_i64(&format!("{prefix}.head_vocab_sizes"), heads)?,
+                parse_i64(&format!("{prefix}.layer_multipliers"), cfg.ngram_size)?,
+            ),
+            RowFormat::Bf16 => (
+                parse_i64(&format!("{embed}.ngram_heads_offsets"), heads)?,
+                parse_i64(&format!("{embed}.ngram_heads_vocab_sizes"), heads)?,
+                parse_i64(&format!("{embed}.layer_multipliers"), cfg.ngram_size)?,
+            ),
+        };
+        let head_bias = match format {
+            RowFormat::Trellis => {
+                let bias = span(&format!("{prefix}.head_bias"), "F16", &[heads, dim])?;
+                bytes[bias].chunks_exact(2).map(|b| u16::from_le_bytes(b.try_into().unwrap())).collect()
+            }
+            // a BF16 table's rows are the embedding: nothing is added to them
+            RowFormat::Bf16 => Vec::new(),
+        };
         for (j, (&offset, &size)) in offsets.iter().zip(&sizes).enumerate() {
             if offset < 0 || size <= 0 || offset.checked_add(size).is_none_or(|end| end as u64 > rows as u64) {
                 return Err(format!("head {j} outside the ngram table"));
@@ -270,7 +344,10 @@ impl NgramTable {
         Ok(Self {
             map,
             path,
+            format,
             base,
+            shard_rows,
+            shard_bases: if format == RowFormat::Bf16 { shard_bases } else { Vec::new() },
             rows,
             k,
             words,
@@ -290,14 +367,36 @@ impl NgramTable {
         row_ids([t0, t1, t2], self.eos, &self.multipliers, &self.offsets, &self.sizes, self.heads_per_ngram, out)
     }
 
-    /// Gather packed rows (u16 words), with ctx >= 2 context tokens before the positions to decode.
+    /// Byte offset of table row `id` in the mapping (the caller holds `id < rows` from [`row_ids`](Self::row_ids) and
+    /// [`Self::open`]'s span check).
+    #[inline]
+    fn row_offset(&self, id: usize) -> usize {
+        match self.format {
+            RowFormat::Trellis => self.base + id * self.words * 2,
+            RowFormat::Bf16 => self.shard_bases[id / self.shard_rows] + (id % self.shard_rows) * self.words * 2,
+        }
+    }
+
+    /// u16 words a gathered position takes in the packed decoder buffer: `heads * words` for a [`RowFormat::Trellis`]
+    /// table, and none for a [`RowFormat::Bf16`] one, whose gather output is the embedding and skips the decoder.
+    pub fn packed_words(&self) -> usize {
+        match self.format {
+            RowFormat::Trellis => self.heads * self.words,
+            RowFormat::Bf16 => 0,
+        }
+    }
+
+    /// Gather the table rows of every position of `history` after `ctx` context tokens into `out`, per position
+    /// `heads * words` u16 words: for a [`RowFormat::Trellis`] table the packed code words `ple::rows_for` decodes, for a
+    /// [`RowFormat::Bf16`] one the rows themselves as f16 values (`heads * row` = `ple_embed_dim` a position), which the
+    /// PLE stage uploads as its embedding instead of decoding.
     pub fn gather(&self, history: &[u32], ctx: usize, out: &mut [u16]) -> Result<(), String> {
         if ctx < 2 || ctx > history.len() {
             return Err("history needs two context tokens".into());
         }
         let n = history.len() - ctx;
         if out.len() < n * self.heads * self.words {
-            return Err("packed row buffer is too short".into());
+            return Err("gathered row buffer is too short".into());
         }
         let per = self.heads * self.words;
         let out = &mut out[..n * per];
@@ -360,7 +459,7 @@ impl NgramTable {
                 return;
             }
             for &id in &ids {
-                let at = self.base + id as usize * row_bytes;
+                let at = self.row_offset(id as usize);
                 let Some(row) = all.get(at..at + row_bytes) else { return };
                 let mut o = 0;
                 while o < row_bytes {
@@ -373,19 +472,34 @@ impl NgramTable {
         std::hint::black_box(sink);
     }
 
-    /// The rows of positions `first..first + out.len() / (heads * words)` (after `ctx` context tokens of `history`) into `out`.
+    /// The rows of positions `first..first + out.len() / (heads * words)` (after `ctx` context tokens of `history`) into
+    /// `out`: a packed row's words as stored, a BF16 row's values widened to f16 (the layout is chosen once, outside the
+    /// per-word loop).
     fn gather_rows(&self, history: &[u32], ctx: usize, first: usize, out: &mut [u16]) -> Result<(), String> {
+        match self.format {
+            RowFormat::Trellis => self.gather_rows_with(history, ctx, first, out, |w| w),
+            RowFormat::Bf16 => self.gather_rows_with(history, ctx, first, out, widen_bf16),
+        }
+    }
+
+    fn gather_rows_with<F: Fn(u16) -> u16>(
+        &self,
+        history: &[u32],
+        ctx: usize,
+        first: usize,
+        out: &mut [u16],
+        convert: F,
+    ) -> Result<(), String> {
         let all = self.map.bytes();
         for (p, dst) in out.chunks_exact_mut(self.heads * self.words).enumerate() {
             let q = first + p + ctx;
             let mut ids = vec![0; self.heads];
             self.row_ids(history[q], history[q - 1], history[q - 2], &mut ids)?;
             for (j, &id) in ids.iter().enumerate() {
-                let at = self.base + id as usize * self.words * 2;
-                for (w, b) in
-                    dst[j * self.words..(j + 1) * self.words].iter_mut().zip(all[at..at + self.words * 2].chunks_exact(2))
-                {
-                    *w = u16::from_le_bytes(b.try_into().unwrap());
+                let at = self.row_offset(id as usize);
+                let row = &all[at..at + self.words * 2];
+                for (w, b) in dst[j * self.words..(j + 1) * self.words].iter_mut().zip(row.chunks_exact(2)) {
+                    *w = convert(u16::from_le_bytes(b.try_into().unwrap()));
                 }
             }
         }

@@ -29,7 +29,7 @@
 use super::config::FlashNextConfig;
 use super::device::{FlashNextLayer, FlashNextWeights, MixerWeights, PleWeights};
 use super::graph_cache::{logs_evictions, GraphLru, GraphStats, CHAIN_GRAPH_CAP, WINDOW_GRAPH_CAP};
-use super::ngram::TokContext;
+use super::ngram::{RowFormat, TokContext};
 use super::weights::WeightMap;
 use crate::error::ModelError;
 use crate::forward::{Candidates, Mode, PrefillPath};
@@ -978,7 +978,7 @@ impl FlashNextModel {
         let nb_cap = max_context.div_ceil(qsa::CR);
         let fast = std::env::var("REXL3_FAST").map(|v| v != "0").unwrap_or(true);
         let ple_on = w.ple.is_some();
-        let ple_words = w.ple.as_ref().map_or(0, |p| p.table.heads * p.table.words);
+        let ple_words = w.ple.as_ref().map_or(0, |p| p.table.packed_words());
         let one = |on: bool, n: usize| if on { n } else { 1 };
         let bytes_weights = w.bytes as u64 + draft_lm_head.as_ref().map_or(0, |h| h.weight_bytes() as u64);
         // the weights hold device buffers, which are Send but not Sync: this Arc never crosses a thread, it only lets a
@@ -1895,8 +1895,9 @@ impl FlashNextModel {
         self.ple_ahead = self.w.ple.is_some().then(|| history.to_vec());
     }
 
-    /// The PLE stage's host work for a trunk batch: hash every row's n-grams, gather their packed table rows and upload
-    /// them, and record the rows' tokens as context for later batches.
+    /// The PLE stage's host work for a trunk batch: hash every row's n-grams, gather their table rows and upload them
+    /// (packed words for the decoder, or the embedding itself for a BF16 table), and record the rows' tokens as context
+    /// for later batches.
     fn prepare_ple(&mut self, b: &RowBatch) -> Result<(), ModelError> {
         let w = Arc::clone(&self.w);
         let Some(p) = &w.ple else { return Ok(()) };
@@ -1913,7 +1914,11 @@ impl FlashNextModel {
             t.gather(&hist, 2, &mut self.ple_host[r.start * per..r.end * per]).map_err(ModelError::Request)?;
             self.ple_tok.store(slot, first, &b.ids[r.clone()]);
         }
-        put(&mut self.stage, &mut self.ple_packed, &self.ple_host[..b.rows * per], &self.stream)?;
+        // a BF16 table's gathered rows are the embedding itself: upload them there and skip the codec
+        match t.format {
+            RowFormat::Trellis => put(&mut self.stage, &mut self.ple_packed, &self.ple_host[..b.rows * per], &self.stream)?,
+            RowFormat::Bf16 => put(&mut self.stage, &mut self.ple_emb, &self.ple_host[..b.rows * per], &self.stream)?,
+        }
         // this chunk's rows are read: the disk is free for the next chunk's while the GPU runs this one
         if let Some(history) = self.ple_ahead.take() {
             t.readahead(history);
@@ -1926,7 +1931,10 @@ impl FlashNextModel {
         let (rows, d, hc, pd) = (b.rows, self.cfg.hidden, self.cfg.hc_streams, self.cfg.ple_embed_dim);
         let (ch, slots, t) = (hc * d, self.pools.slots, &p.table);
         let st = &self.stream;
-        ple::rows_for(t.row, &self.ple_packed, &p.head_bias, &mut self.ple_emb, rows, t.heads, t.k, st)?;
+        // a packed table's rows are decoded here; a BF16 table's rows were uploaded as the embedding already
+        if t.format == RowFormat::Trellis {
+            ple::rows_for(t.row, &self.ple_packed, &p.head_bias, &mut self.ple_emb, rows, t.heads, t.k, st)?;
+        }
         // a window and a prefill chunk each keep their own bits whatever their size (a short last chunk included)
         let proj = match mode {
             Mode::Window => ple::proj_window,

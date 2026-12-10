@@ -11,7 +11,7 @@
 //! [`WeightMap::from_dir`] recorded for them.
 
 use super::config::FlashNextConfig;
-use super::ngram::NgramTable;
+use super::ngram::{NgramTable, RowFormat};
 use super::weights::{Kind, Slot, Transform, WeightMap};
 use crate::error::ModelError;
 use crate::loadctx::LoadCtx;
@@ -179,6 +179,7 @@ pub struct PleWeights {
     pub norm_query: DevBuf,
     pub norm_conv: DevBuf,
     pub conv_w: DevBuf,
+    /// f16 `[heads, row]` added to every gathered packed row; empty for a BF16 table, whose rows are the embedding.
     pub head_bias: DevBuf,
     pub table: Arc<NgramTable>,
     /// Index of the decoder layer the stage runs before.
@@ -303,11 +304,15 @@ const PLE_SLOTS: [&str; 6] =
     ["key_proj.weight", "value_proj.weight", "norm_key.weight", "norm_query.weight", "norm_conv.weight", "conv1d.weight"];
 
 /// The n-gram `head_bias` (f16 `[heads, row]`) the PLE stage adds to every gathered row, as the table read it from the
-/// sidecar file, checked against the stage width the config asks for.
+/// sidecar file, checked against the stage width the config asks for. A BF16 table's rows are the embedding itself and
+/// carry no bias: the empty slice stages a zero-byte buffer the forward never reads.
 fn ple_head_bias<'t>(table: &'t NgramTable, cfg: &FlashNextConfig) -> Result<&'t [u16], ModelError> {
     let width = table.heads * table.row;
     if width != cfg.ple_embed_dim {
         return Err(ModelError::Config(format!("n-gram table width {width} != ple_embed_dim {}", cfg.ple_embed_dim)));
+    }
+    if table.format == RowFormat::Bf16 {
+        return Ok(&[]);
     }
     if table.head_bias.len() != width {
         return Err(ModelError::Config(format!("n-gram head_bias holds {} values, the table {width}", table.head_bias.len())));
@@ -774,6 +779,60 @@ mod tests {
         file.extend_from_slice(&text);
         file.extend_from_slice(&data);
         std::fs::write(dir.join(inventory::NGRAM_FILE), file).unwrap();
+    }
+
+    /// A tiny `qwen4_ngram_bf16` sidecar (one shard of 2 rows, a row `ple_embed_dim / heads` wide) in the layout
+    /// `NgramTable::open` reads, with the plural head names under the embedding.
+    fn write_bf16_ngram_sidecar(dir: &Path, cfg: &FlashNextConfig) {
+        let heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+        let (rows, dim) = (2usize, cfg.ple_embed_dim / heads);
+        let p = format!("{}.ple_embedding.ngram_embedding", ple_prefix(cfg));
+        let e = format!("{}.ple_embedding", ple_prefix(cfg));
+        let i64s = |v: Vec<i64>| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)> = vec![
+            (format!("{p}.shard_0.weight"), "BF16", vec![rows, dim], vec![0x80u8; rows * dim * 2]),
+            (format!("{e}.ngram_heads_offsets"), "I64", vec![heads], i64s(vec![0; heads])),
+            (format!("{e}.ngram_heads_vocab_sizes"), "I64", vec![heads], i64s(vec![rows as i64; heads])),
+            (format!("{e}.layer_multipliers"), "I64", vec![3], i64s(vec![101, 1009, 10007])),
+        ];
+        let mut head = serde_json::Map::new();
+        head.insert(
+            "__metadata__".into(),
+            serde_json::json!({"format": "qwen4_ngram_bf16", "dtype": "BF16", "rows": rows.to_string(),
+                               "shard_rows": rows.to_string(), "row_dim": dim.to_string()}),
+        );
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in &tensors {
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            head.insert(name.clone(), serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}));
+        }
+        let text = serde_json::Value::Object(head).to_string().into_bytes();
+        let mut file = (text.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(&text);
+        file.extend_from_slice(&data);
+        std::fs::write(dir.join(inventory::NGRAM_FILE), file).unwrap();
+    }
+
+    /// A BF16 table's rows are the embedding: its stage stages no bias, and the width check still refuses a table that
+    /// does not match the config's `ple_embed_dim`.
+    #[test]
+    fn a_bf16_ngram_sidecar_stages_no_head_bias() {
+        let cfg = cfg();
+        let dir = std::env::temp_dir().join(format!("rexl3-fn-bf16bias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_bf16_ngram_sidecar(&dir, &cfg);
+
+        let table = NgramTable::open(&dir, &cfg).unwrap();
+        assert_eq!(table.format, RowFormat::Bf16);
+        assert!(table.head_bias.is_empty());
+        assert_eq!(ple_head_bias(&table, &cfg).unwrap(), &[] as &[u16]);
+        let mut wide = cfg.clone();
+        wide.ple_embed_dim += 1;
+        let e = ple_head_bias(&table, &wide).unwrap_err().to_string();
+        assert!(e.contains("ple_embed_dim"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The PLE stage's `head_bias` is the one the sidecar file holds, read through the table (no device, no staging),

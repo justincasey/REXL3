@@ -92,12 +92,16 @@ pub struct WeightMap {
 
 fn specification(name: &str) -> (&'static str, Kind, Transform) {
     if name.contains(inventory::NGRAM_SHARD) {
-        return ("I16", Kind::Sidecar, Transform::None);
+        // the packed table's shards are I16 code words; the BF16 table's are whole BF16 rows
+        return (if name.ends_with(".weight") { "BF16" } else { "I16" }, Kind::Sidecar, Transform::None);
     }
     if name.contains(".ple.ple_embedding.ngram_embedding.") {
         if name.ends_with(".head_bias") {
             return ("F16", Kind::Sidecar, Transform::None);
         }
+        return ("I64", Kind::Sidecar, Transform::None);
+    }
+    if name.contains(".ple.ple_embedding.ngram_heads_") || name.ends_with(".ple.ple_embedding.layer_multipliers") {
         return ("I64", Kind::Sidecar, Transform::None);
     }
     if let Some(suffix) = name.rsplit('.').next() {
@@ -150,10 +154,14 @@ impl WeightMap {
         // The supported pack's PLE sidecar is 128 contiguous shards. Without the final count a
         // truncated table can look like a valid, smaller table to a header-only inventory.
         if !cfg.ple_layer_ids.is_empty() {
-            let (n, _) = inventory::ngram_table(cfg, tensors).unwrap_or((0, 0));
+            let (n, ext) = match inventory::ngram_table(cfg, tensors) {
+                Some((n, inventory::NgramLayout::Trellis { .. })) => (n, "trellis"),
+                Some((n, inventory::NgramLayout::Bf16)) => (n, "weight"),
+                None => (0, "trellis"),
+            };
             if n != 128 {
                 errors.push(format!(
-                    "{}:{}{n}.trellis: expected 128 n-gram shards, found {n}",
+                    "{}:{}{n}.{ext}: expected 128 n-gram shards, found {n}",
                     inventory::NGRAM_FILE,
                     inventory::NGRAM_SHARD
                 ));
@@ -379,5 +387,30 @@ impl WeightMap {
                 .then(a.name.cmp(&b.name))
         });
         LoadPlan { items, sidecars, regions: self.regions.clone() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The n-gram tensors of both table layouts are host sidecars (never staged) of their own dtype: the packed layout
+    /// keeps its I16 rows, F16 bias and singular head names, the BF16 layout its BF16 rows and plural head names.
+    #[test]
+    fn the_ngram_sidecar_tensors_of_both_layouts_are_sidecars_of_their_own_dtype() {
+        let p = "model.language_model.layers.1.ple.ple_embedding";
+        for (name, dtype) in [
+            (format!("{p}.ngram_embedding.shard_0.trellis"), "I16"),
+            (format!("{p}.ngram_embedding.head_bias"), "F16"),
+            (format!("{p}.ngram_embedding.head_offsets"), "I64"),
+            (format!("{p}.ngram_embedding.head_vocab_sizes"), "I64"),
+            (format!("{p}.ngram_embedding.layer_multipliers"), "I64"),
+            (format!("{p}.ngram_embedding.shard_0.weight"), "BF16"),
+            (format!("{p}.ngram_heads_offsets"), "I64"),
+            (format!("{p}.ngram_heads_vocab_sizes"), "I64"),
+            (format!("{p}.layer_multipliers"), "I64"),
+        ] {
+            assert_eq!(specification(&name), (dtype, Kind::Sidecar, Transform::None), "{name}");
+        }
     }
 }
