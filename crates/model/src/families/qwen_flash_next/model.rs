@@ -2568,7 +2568,7 @@ impl FlashNextModel {
         let last = self.x_mixed.subview((rows - 1) * h * 2, h * 2);
         let head = self.draft_lm_head.as_ref().unwrap_or(&self.w.lm_head);
         head.forward(&last, &mut self.logits, 1, Dtype::BF16, Dtype::BF16, &mut self.ws, &self.stream)?;
-        mtpk::pick(&self.logits, nv, &mut self.drafts_dev, &mut self.conf_dev, j, &self.stream)?;
+        mtpk::pick(&self.logits, 0, nv, &mut self.drafts_dev, &mut self.conf_dev, j, &self.stream)?;
         Ok(())
     }
 
@@ -2710,9 +2710,11 @@ impl FlashNextModel {
                 ids: &mut self.ids,
                 positions: &mut self.positions,
                 row_pos: &mut self.rowidx.pos,
+                row_slot: &mut self.rowidx.slot,
                 seq_start: &mut self.seq_start,
             };
-            mtpk::stage(io, &self.drafts_dev, &self.chain_pos, j, &self.stream)?;
+            // one sequence of one row, in the first lane of the per-stream draft arrays
+            mtpk::stage(io, &self.seq_slot, &self.drafts_dev, &self.chain_pos, 1, MAX_DRAFTS, j, &self.stream)?;
             // the host-side view of the step: only its shape and position are read on the host
             let b1 = RowBatch::from_requests(&[RowRequest { slot, first_position: (p0 + j) as u64, tokens: vec![0] }]);
             self.mtp_body(&b1, StackSrc::Head(prev_rows - 1), Mode::Window, j)?;
