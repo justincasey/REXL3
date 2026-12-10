@@ -18,9 +18,15 @@ pub const MTP_MIXER_FILE: &str = "mtp_hyper_connection_mixer_patch.safetensors";
 /// Name of n-gram table shard `i` under the PLE layer's prefix.
 pub const NGRAM_SHARD: &str = "ple.ple_embedding.ngram_embedding.shard_";
 
-/// Width of one packed n-gram table row: an fp16 scale and 160 codes of `bits` bits, in u16 words.
+/// Width of one packed n-gram table row of the default 160-element Flash-Next table: an fp16 scale and 160 codes of `bits`
+/// bits, in u16 words; [`ngram_row_words_for`] takes the row width (qwen4_moe's tables are 128 wide).
 pub fn ngram_row_words(bits: usize) -> usize {
-    1 + 160 * bits / 16
+    ngram_row_words_for(160, bits)
+}
+
+/// [`ngram_row_words`] for a table of `row` elements per row.
+pub fn ngram_row_words_for(row: usize, bits: usize) -> usize {
+    1 + row * bits / 16
 }
 
 /// Expand the compact table (`experts N`, then rows of name pattern, dtype, shape, layers; `{L}` takes each listed layer, `{E}`
@@ -179,6 +185,7 @@ impl Check<'_> {
     /// The PLE stage's weights and the n-gram table; returns the table's shard count and code width (bits).
     fn ple(&mut self, p: &str, c: &FlashNextConfig) -> Option<(usize, usize)> {
         let (h, wide, heads) = (c.hidden, c.hc_streams * c.hidden, (c.ngram_size - 1) * c.heads_per_ngram);
+        let row = c.ple_embed_dim / heads.max(1); // the table row is ple_embed_dim / heads (160 or 128)
         self.plain(&format!("{p}.ple.key_proj.weight"), &[wide, c.ple_embed_dim]);
         self.plain(&format!("{p}.ple.value_proj.weight"), &[h, c.ple_embed_dim]);
         self.plain(&format!("{p}.ple.conv1d.weight"), &[wide, 1, c.ple_conv_kernel]);
@@ -186,7 +193,7 @@ impl Check<'_> {
             self.plain(&format!("{p}.ple.{n}.weight"), &[wide]);
         }
         let t = format!("{p}.ple.ple_embedding.ngram_embedding");
-        self.plain(&format!("{t}.head_bias"), &[heads, c.ple_embed_dim / heads]);
+        self.plain(&format!("{t}.head_bias"), &[heads, row]);
         self.plain(&format!("{t}.head_offsets"), &[heads]);
         self.plain(&format!("{t}.head_vocab_sizes"), &[heads]);
         self.plain(&format!("{t}.layer_multipliers"), &[c.ngram_size]);
@@ -197,10 +204,12 @@ impl Check<'_> {
             self.claimed.insert(format!("{p}.{NGRAM_SHARD}{i}.trellis"));
         }
         let words = shards.first().map(|s| s.get(1).copied().unwrap_or(0));
-        let bits = words.and_then(|w| (1..=8).find(|&b| ngram_row_words(b) == w));
+        let bits = words.and_then(|w| (1..=8).find(|&b| ngram_row_words_for(row, b) == w));
         match (shards.len(), bits) {
             (0, _) => self.errors.push(format!("{p}.{NGRAM_SHARD}0.trellis: missing (the n-gram table, {NGRAM_FILE})")),
-            (_, None) => self.errors.push(format!("{p}.{NGRAM_SHARD}0.trellis: rows of {words:?} words are not 1 + 160 K / 16")),
+            (_, None) => {
+                self.errors.push(format!("{p}.{NGRAM_SHARD}0.trellis: rows of {words:?} words are not 1 + {row} K / 16"))
+            }
             (n, Some(_)) if shards.iter().any(|s| s.len() != 2 || Some(s[1]) != words) => {
                 self.errors.push(format!("{p}.{NGRAM_SHARD}*: the {n} shards differ in row width"))
             }

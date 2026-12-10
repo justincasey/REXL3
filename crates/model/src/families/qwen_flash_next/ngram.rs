@@ -9,6 +9,7 @@
 //! reservation, so the memory plan never deducts the table twice.
 
 use super::{config::FlashNextConfig, inventory};
+use gb_cuda::ple;
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -16,7 +17,6 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-const ROW: usize = 160;
 const RING: usize = 128;
 /// Bytes faulted per read of the warm worker: small enough that progress and cancellation stay
 /// responsive, large enough that a 36 GiB table streams with few syscalls.
@@ -178,6 +178,8 @@ pub struct NgramTable {
     pub rows: usize,
     pub k: usize,
     pub words: usize,
+    /// Elements of one table row (`ple_embed_dim / heads`: 160 for Flash-Next, 128 for qwen4_moe).
+    pub row: usize,
     pub heads: usize,
     pub heads_per_ngram: usize,
     offsets: Vec<i64>,
@@ -208,10 +210,10 @@ impl NgramTable {
             meta[n].as_str().ok_or_else(|| format!("metadata {n}"))?.parse().map_err(|_| format!("metadata {n}"))
         };
         let (k, rows, shard_rows, dim) = (number("K")?, number("rows")?, number("shard_rows")?, number("row_dim")?);
-        if dim != ROW || !(1..=8).contains(&k) || shard_rows == 0 || rows == 0 || cfg.ngram_size != 3 {
+        if !ple::row_supported(dim) || !(1..=8).contains(&k) || shard_rows == 0 || rows == 0 || cfg.ngram_size != 3 {
             return Err("unsupported ngram row geometry".into());
         }
-        let words = inventory::ngram_row_words(k);
+        let words = inventory::ngram_row_words_for(dim, k);
         let layer = cfg.ple_layer_ids.first().and_then(|&id| id.checked_sub(1)).ok_or("no valid PLE layer")?;
         let prefix = format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding");
         let span = |name: &str, dtype: &str, shape: &[usize]| -> Result<std::ops::Range<usize>, String> {
@@ -244,6 +246,13 @@ impl NgramTable {
             }
         }
         let heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+        if heads * dim != cfg.ple_embed_dim {
+            return Err(format!(
+                "ngram table row {dim} x {heads} heads = {} != ple_embed_dim {}",
+                heads * dim,
+                cfg.ple_embed_dim
+            ));
+        }
         let parse_i64 = |n: &str, len: usize| -> Result<Vec<i64>, String> {
             let range = span(n, "I64", &[len])?;
             Ok(bytes[range].chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect())
@@ -251,7 +260,7 @@ impl NgramTable {
         let offsets = parse_i64("head_offsets", heads)?;
         let sizes = parse_i64("head_vocab_sizes", heads)?;
         let multipliers = parse_i64("layer_multipliers", cfg.ngram_size)?;
-        let bias = span("head_bias", "F16", &[heads, ROW])?;
+        let bias = span("head_bias", "F16", &[heads, dim])?;
         let head_bias = bytes[bias].chunks_exact(2).map(|b| u16::from_le_bytes(b.try_into().unwrap())).collect();
         for (j, (&offset, &size)) in offsets.iter().zip(&sizes).enumerate() {
             if offset < 0 || size <= 0 || offset.checked_add(size).is_none_or(|end| end as u64 > rows as u64) {
@@ -265,6 +274,7 @@ impl NgramTable {
             rows,
             k,
             words,
+            row: dim,
             heads,
             heads_per_ngram: cfg.heads_per_ngram,
             offsets,

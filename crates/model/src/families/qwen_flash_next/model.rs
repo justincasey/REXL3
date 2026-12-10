@@ -36,10 +36,10 @@ use crate::forward::{Candidates, Mode, PrefillPath};
 use crate::kvtables::{KvTables, BLOCK_TOKENS};
 use crate::pack::Pack;
 use crate::rows::RowBatch;
-use gb_cuda::attention::{self, BlockTable, KvHeads, PagedKv, RowIndex};
+use gb_cuda::attention::{self, AttnShape, BlockTable, KvHeads, PagedKv, RowIndex};
 use gb_cuda::exl3_linear::{Dtype, Exl3Weights, MAX_DECODE_ROWS};
 use gb_cuda::fn_mhc::{self, Mixer, PreScratch};
-use gb_cuda::gdn::{self, Batch, PreInputs, PreWeights, Record};
+use gb_cuda::gdn::{self, Batch, GdnShape, PreInputs, PreWeights, Record};
 use gb_cuda::glue::AttnPrepCfg;
 use gb_cuda::graph::{CaptureError, Graph};
 use gb_cuda::moe::{MoeDims, MoeExperts, SharedExpert};
@@ -168,24 +168,27 @@ fn put_table(stage: &mut HostStage, table: &mut BlockTable, tables: &[Vec<u32>],
     }
 }
 
-/// Per GDN (linear-attention) layer, in layer order: the delta-rule state `S` (f32 `[slots][48][128][128]`) and the conv
-/// history (bf16 `[slots][3][10240]`).
+/// Per GDN (linear-attention) layer, in layer order: the delta-rule state `S` (f32 `[slots][value heads][128][128]`) and the
+/// conv history (bf16 `[slots][3][conv channels]`), at the layer shape the pack selected (`GdnShape::Hv48`: 48 heads and
+/// 10,240 channels for `qwen4_exp`; `GdnShape::Hv32`: 32 and 8,192 for `qwen4_moe`).
 pub struct FlashNextGdnPools {
     pub slots: usize,
+    /// The layout the pools are sized for; every kernel call on them uses it.
+    pub shape: GdnShape,
     pub s: Vec<DevBuf>,
     pub conv: Vec<DevBuf>,
 }
 
 impl FlashNextGdnPools {
-    /// Zeroed pools for `layers` gated delta net layers and `slots` sequence slots.
-    pub fn new(layers: usize, slots: usize) -> Result<Self, ModelError> {
+    /// Zeroed pools for `layers` gated delta net layers and `slots` sequence slots of `shape`.
+    pub fn new(layers: usize, slots: usize, shape: GdnShape) -> Result<Self, ModelError> {
         let mut s = Vec::with_capacity(layers);
         let mut conv = Vec::with_capacity(layers);
         for _ in 0..layers {
-            s.push(DevBuf::zeroed(slots * gdn::S_SLOT_ELEMS * 4)?);
-            conv.push(DevBuf::zeroed(slots * gdn::CONV_SLOT_ELEMS * 2)?);
+            s.push(DevBuf::zeroed(slots * shape.s_slot_elems() * 4)?);
+            conv.push(DevBuf::zeroed(slots * shape.conv_slot_elems() * 2)?);
         }
-        Ok(Self { slots, s, conv })
+        Ok(Self { slots, shape, s, conv })
     }
 
     /// Zero one slot's state in every layer (a new sequence starts from a zero state).
@@ -193,9 +196,10 @@ impl FlashNextGdnPools {
         if slot >= self.slots {
             return Err(ModelError::Request(format!("slot {slot} of {}", self.slots)));
         }
+        let (s_len, conv_len) = (self.shape.s_slot_elems() * 4, self.shape.conv_slot_elems() * 2);
         for (s, conv) in self.s.iter_mut().zip(self.conv.iter_mut()) {
-            s.memset_range_async(slot * gdn::S_SLOT_ELEMS * 4, gdn::S_SLOT_ELEMS * 4, 0, st)?;
-            conv.memset_range_async(slot * gdn::CONV_SLOT_ELEMS * 2, gdn::CONV_SLOT_ELEMS * 2, 0, st)?;
+            s.memset_range_async(slot * s_len, s_len, 0, st)?;
+            conv.memset_range_async(slot * conv_len, conv_len, 0, st)?;
         }
         Ok(())
     }
@@ -365,8 +369,15 @@ enum StackSrc {
 pub struct FlashNextModel {
     pub cfg: FlashNextConfig,
     pub opts: ModelOptions,
+    /// The kernel builds this pack selected at load, from its config (never a module constant): the attention shape
+    /// (`Q24Kv2` for `qwen4_exp`, `Q16Kv2` for `qwen4_moe`), the gated delta net shape (`Hv48` / `Hv32`) and the FrostMoE
+    /// K chunk count (10 at hidden 2,560, 4 at 2,048).
+    attn_shape: AttnShape,
+    gdn_shape: GdnShape,
+    fmoe_kc: usize,
     pub stream: Stream,
-    /// Paged KV of the 12 trunk attention layers, in layer order (`PagedKv::with_kv_heads(pages, KvHeads::Two)`).
+    /// Paged KV of the trunk's full-attention layers, in layer order (one cache each, at the shape the config selected:
+    /// `PagedKv::with_shape(pages, AttnShape::Q24Kv2 | Q16Kv2)`).
     pub kv: Vec<PagedKv>,
     /// The MTP layer's paged KV (same page table); `None` without an MTP head.
     pub mtp_kv: Option<PagedKv>,
@@ -571,10 +582,10 @@ fn hcg_for_mode(hcg: bool, mode: Mode) -> bool {
     hcg && matches!(mode, Mode::Prefill(PrefillPath::Tiled))
 }
 
-/// The exact Flash-Next MoE dims the grouped prefill path is built for: hidden 2560, inter 640, 512 routed
-/// experts, top-k 10. `scale`/`limit` are unused by the grouped kernels because routing stays on the Qwen
-/// `moe_topk_softmax` path (`limit <= 0` disables the SwiGLU clamps). `None` when the shape is outside what
-/// the grouped path supports (the caller then keeps the CoopMK decode).
+/// The MoE dims the grouped prefill path is built for: hidden 2,560, inter 640, 512 routed experts, top-k 10 (`qwen4_exp`)
+/// or hidden 2,048, inter 512, 256 routed experts, top-k 8 (`qwen4_moe`). `scale`/`limit` are unused by the grouped kernels
+/// because routing stays on the Qwen `moe_topk_softmax` path (`limit <= 0` disables the SwiGLU clamps). `None` when the shape
+/// is outside what the grouped path supports (the caller then keeps the CoopMK decode).
 fn flash_next_moe_dims(hidden: usize, interm: usize, experts: usize, topk: usize) -> Option<MoeDims> {
     if hidden % 128 != 0 || interm % 128 != 0 || experts == 0 || experts > 1024 || topk == 0 || topk > 16 || topk > experts {
         return None;
@@ -904,6 +915,11 @@ impl FlashNextModel {
         check_opts(&opts)?;
         let ModelOptions { slots, kv_pages, max_context, prefill_rows, .. } = opts;
         let (h, hc, rank) = (cfg.hidden, cfg.hc_streams, cfg.hc_lowrank);
+        // the compiled builds this pack's geometry selects; `load_config` has already refused a pack without them
+        let attn_shape = cfg.attn_shape();
+        let gdn_shape = cfg.gdn_shape();
+        let fmoe_kc = cfg.fmoe_kc().ok_or_else(|| ModelError::Config(format!("hidden {h} has no FrostMoE chunk count")))?;
+        let (vh, v_dim, conv_dim) = (gdn_shape.value_heads(), gdn_shape.v_dim(), gdn_shape.conv_dim());
         let (ch, pd) = (hc * h, cfg.ple_embed_dim);
         let (top_k, num_experts, interm) = (cfg.experts_per_tok, cfg.experts, cfg.moe_intermediate);
         let (q_dim, kv_dim) = (cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
@@ -934,13 +950,13 @@ impl FlashNextModel {
         let has_qsa = w.has_qsa() && env_on("REXL3_QSA");
 
         let mut bytes_kv = 0u64;
-        let kv = (0..full_layers).map(|_| PagedKv::with_kv_heads(kv_pages, KvHeads::Two)).collect::<Result<Vec<_>, _>>()?;
+        let kv = (0..full_layers).map(|_| PagedKv::with_shape(kv_pages, attn_shape)).collect::<Result<Vec<_>, _>>()?;
         for c in &kv {
             bytes_kv += (c.k.bytes() + c.v.bytes()) as u64;
         }
         let mtp_kv = match has_mtp {
             true => {
-                let c = PagedKv::with_kv_heads(kv_pages, KvHeads::Two)?;
+                let c = PagedKv::with_shape(kv_pages, attn_shape)?;
                 bytes_kv += (c.k.bytes() + c.v.bytes()) as u64;
                 Some(c)
             }
@@ -952,7 +968,7 @@ impl FlashNextModel {
             (0..planes).map(|_| DevBuf::zeroed(kv_pages * qsa::PAGE_BLOCKS * qsa::DK * 2)).collect::<Result<Vec<_>, _>>()?;
         bytes_kv += qsa_pool.iter().map(|b| b.bytes() as u64).sum::<u64>();
 
-        let pools = FlashNextGdnPools::new(lin_layers, slots)?;
+        let pools = FlashNextGdnPools::new(lin_layers, slots, gdn_shape)?;
         let qsa_ring = (0..planes).map(|_| DevBuf::zeroed(slots * QSA_RING * qsa::DK * 2)).collect::<Result<Vec<_>, _>>()?;
         let ple_ring = DevBuf::zeroed(if w.ple.is_some() { slots * PLE_RING * ch * 2 } else { 1 })?;
         let bytes_state = pools.bytes() + qsa_ring.iter().map(|b| b.bytes() as u64).sum::<u64>() + ple_ring.bytes() as u64;
@@ -1025,6 +1041,9 @@ impl FlashNextModel {
         };
 
         let mut m = Self {
+            attn_shape,
+            gdn_shape,
+            fmoe_kc,
             stream: Stream::new_nonblocking()?,
             kv,
             mtp_kv,
@@ -1051,17 +1070,17 @@ impl FlashNextModel {
             inj_attn: DevBuf::zeroed(rows * hc * 4)?,
             inj_mlp: DevBuf::zeroed(rows * hc * 4)?,
             block_out: DevBuf::zeroed(rows * h * 2)?,
-            mixer_out: DevBuf::zeroed_view(rows * q_dim.max(gdn::VALUE_HEADS * gdn::HEAD_DIM) * 2)?,
+            mixer_out: DevBuf::zeroed_view(rows * q_dim.max(v_dim) * 2)?,
             router_logits: DevBuf::zeroed(rows * num_experts * 2)?,
             topk_indices: DevBuf::zeroed(rows * (top_k + 1) * 4)?,
             topk_weights: DevBuf::zeroed(rows * (top_k + 1) * 4)?,
             act_workspace: DevBuf::zeroed(fn_moe::coopmk_workspace_bytes(rows, top_k + 1, interm))?,
             moe_out: DevBuf::zeroed(rows * h * 2)?,
             sh_gate_scalar: DevBuf::zeroed(rows * 2)?,
-            qkv: DevBuf::zeroed(rows * (2 * q_dim).max(gdn::CONV_DIM) * 2)?,
-            z: DevBuf::zeroed(rows * gdn::VALUE_HEADS * gdn::HEAD_DIM * 2)?,
-            ga: DevBuf::zeroed(rows * gdn::VALUE_HEADS * 2)?,
-            gb: DevBuf::zeroed(rows * gdn::VALUE_HEADS * 2)?,
+            qkv: DevBuf::zeroed(rows * (2 * q_dim).max(conv_dim) * 2)?,
+            z: DevBuf::zeroed(rows * v_dim * 2)?,
+            ga: DevBuf::zeroed(rows * vh * 2)?,
+            gb: DevBuf::zeroed(rows * vh * 2)?,
             fk: DevBuf::zeroed(rows * kv_dim * 2)?,
             fv: DevBuf::zeroed(rows * kv_dim * 2)?,
             fq: DevBuf::zeroed_view(rows * q_dim * 2)?,
@@ -1069,14 +1088,14 @@ impl FlashNextModel {
             fgate: DevBuf::zeroed(rows * q_dim * 2)?,
             ws: DevBuf::zeroed(ws_bytes)?,
             prefill_ws: DevBuf::zeroed(pws_bytes)?,
-            gdn_prefill_ws: DevBuf::zeroed(gdn::prefill_workspace_bytes(rows))?,
-            attn_ws: DevBuf::zeroed(attention::decode_workspace_bytes(WINDOW_ROWS, max_context))?,
-            fmoe_ws: fmoe::workspace(WINDOW_ROWS, top_k, h, interm, fmoe::DEFAULT_KC)?,
+            gdn_prefill_ws: DevBuf::zeroed(gdn::prefill_workspace_bytes_shaped(gdn_shape, rows))?,
+            attn_ws: DevBuf::zeroed(attention::decode_workspace_bytes_for(attn_shape, WINDOW_ROWS, max_context))?,
+            fmoe_ws: fmoe::workspace(WINDOW_ROWS, top_k, h, interm, fmoe_kc)?,
             hcx_scratch: DevBuf::zeroed(hcx::scratch_bytes(hc, rank))?,
-            win_qkv: (0..lin_layers).map(|_| DevBuf::zeroed(WINDOW_ROWS * gdn::CONV_DIM * 2)).collect::<Result<Vec<_>, _>>()?,
+            win_qkv: (0..lin_layers).map(|_| DevBuf::zeroed(WINDOW_ROWS * conv_dim * 2)).collect::<Result<Vec<_>, _>>()?,
             recs_pool: [
-                (0..lin_layers).map(|_| Record::alloc(WINDOW_ROWS)).collect::<Result<Vec<_>, _>>()?,
-                (0..lin_layers).map(|_| Record::alloc(WINDOW_ROWS)).collect::<Result<Vec<_>, _>>()?,
+                (0..lin_layers).map(|_| Record::alloc_shaped(WINDOW_ROWS, gdn_shape)).collect::<Result<Vec<_>, _>>()?,
+                (0..lin_layers).map(|_| Record::alloc_shaped(WINDOW_ROWS, gdn_shape)).collect::<Result<Vec<_>, _>>()?,
             ],
             owed_keep: DevBuf::zeroed((slots + 1) * 4)?,
             owed_row0: DevBuf::zeroed((slots + 1) * 4)?,
@@ -1108,7 +1127,11 @@ impl FlashNextModel {
             qsa_sel_n: DevBuf::zeroed_view(one(has_qsa, rows * 4))?,
             qsa_ws: DevBuf::zeroed(one(
                 has_qsa,
-                qsa::attend_workspace_bytes(rows, 1).max(qsa::attend_workspace_bytes(WINDOW_ROWS, qsa::WINDOW_PARTS)),
+                qsa::attend_workspace_bytes_for(attn_shape, rows, 1).max(qsa::attend_workspace_bytes_for(
+                    attn_shape,
+                    WINDOW_ROWS,
+                    qsa::WINDOW_PARTS,
+                )),
             ))?,
             mtp_streams: DevBuf::zeroed_view(one(has_mtp, rows * ch * 4))?,
             mtp_xs: DevBuf::zeroed_view(one(has_mtp, rows * ch * 2))?,
@@ -1562,7 +1585,14 @@ impl FlashNextModel {
         };
         // the conv half runs now: the next window's `pre` reads the conv pool before the window kernel starts
         for li in 0..self.win_qkv.len() {
-            gdn::commit_conv(&self.stream, &self.win_qkv[li], &mut self.pools.conv[li], &batch, &self.owed_keep)?;
+            gdn::commit_conv_shaped(
+                self.gdn_shape,
+                &self.stream,
+                &self.win_qkv[li],
+                &mut self.pools.conv[li],
+                &batch,
+                &self.owed_keep,
+            )?;
         }
         self.owed_pending = true;
         self.owed_n_seq = win.n_seq();
@@ -1896,7 +1926,7 @@ impl FlashNextModel {
         let (rows, d, hc, pd) = (b.rows, self.cfg.hidden, self.cfg.hc_streams, self.cfg.ple_embed_dim);
         let (ch, slots, t) = (hc * d, self.pools.slots, &p.table);
         let st = &self.stream;
-        ple::rows(&self.ple_packed, &p.head_bias, &mut self.ple_emb, rows, t.heads, t.k, st)?;
+        ple::rows_for(t.row, &self.ple_packed, &p.head_bias, &mut self.ple_emb, rows, t.heads, t.k, st)?;
         // a window and a prefill chunk each keep their own bits whatever their size (a short last chunk included)
         let proj = match mode {
             Mode::Window => ple::proj_window,
@@ -2037,8 +2067,8 @@ impl FlashNextModel {
                     &self.gb,
                     rows,
                     h,
-                    gdn::VALUE_HEADS,
-                    gdn::VALUE_HEADS,
+                    self.gdn_shape.value_heads(),
+                    self.gdn_shape.value_heads(),
                     st,
                 )?;
 
@@ -2057,7 +2087,8 @@ impl FlashNextModel {
                     }
                 } else {
                     let inp = PreInputs { qkv: &self.qkv, a: &self.ga, b: &self.gb };
-                    gdn::prefill(
+                    gdn::prefill_shaped(
+                        self.gdn_shape,
                         st,
                         &inp,
                         &wts,
@@ -2074,8 +2105,8 @@ impl FlashNextModel {
                     &m.norm,
                     &mut self.mixer_out,
                     rows,
-                    gdn::VALUE_HEADS,
-                    gdn::HEAD_DIM,
+                    self.gdn_shape.value_heads(),
+                    self.gdn_shape.head_dim(),
                     EPS,
                     st,
                 )?;
@@ -2160,7 +2191,7 @@ impl FlashNextModel {
                     )?;
                     qsa::ring_store(&self.qsa_kraw, &mut self.qsa_ring[plane], &seqs, slots, QSA_RING, st)?;
                 }
-                let qrow = attention::Q_ROW_ELEMS * 2;
+                let qrow = self.attn_shape.q_row_elems() * 2;
                 let qd = qsa::N_HEADS * qsa::DK * 2;
                 let nb_cap = live.div_ceil(qsa::CR);
                 let is_sparse = |r: usize| plane.is_some() && b.positions[r] as usize >= QSA_DENSE_CTX;
@@ -2263,8 +2294,7 @@ impl FlashNextModel {
         // riding along as slot `num_experts`.
         let tables = layer.moe.tables();
         if window {
-            let shape =
-                fmoe::Shape { t: rows, ne: num_experts, top_k, h, i: interm, kc: fmoe::DEFAULT_KC, max_tokens: WINDOW_ROWS };
+            let shape = fmoe::Shape { t: rows, ne: num_experts, top_k, h, i: interm, kc: self.fmoe_kc, max_tokens: WINDOW_ROWS };
             fmoe::forward_row_staged(
                 &self.x_mixed,
                 &self.router_logits,
@@ -3267,6 +3297,9 @@ mod tests {
         // the exact Flash-Next shapes: hidden 2560, inter 640, 512 experts, top-k 10
         let d = flash_next_moe_dims(2560, 640, 512, 10).unwrap();
         assert_eq!(d.hidden, 2560);
+        // the qwen4_moe geometry: hidden 2,048, inter 512, 256 experts top-8 (the MiniCPM-V-4.7 MoE shape)
+        let m = flash_next_moe_dims(2048, 512, 256, 8).unwrap();
+        assert_eq!((m.hidden, m.inter, m.experts, m.topk), (2048, 512, 256, 8));
         assert_eq!(d.inter, 640);
         assert_eq!(d.experts, 512);
         assert_eq!(d.topk, 10);

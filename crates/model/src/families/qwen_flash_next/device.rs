@@ -302,10 +302,10 @@ fn upload_plan(map: &WeightMap, want: &Wanted) -> Vec<Slot> {
 const PLE_SLOTS: [&str; 6] =
     ["key_proj.weight", "value_proj.weight", "norm_key.weight", "norm_query.weight", "norm_conv.weight", "conv1d.weight"];
 
-/// The n-gram `head_bias` (f16 `[heads, ROW]`) the PLE stage adds to every gathered row, as the table read it from the
+/// The n-gram `head_bias` (f16 `[heads, row]`) the PLE stage adds to every gathered row, as the table read it from the
 /// sidecar file, checked against the stage width the config asks for.
 fn ple_head_bias<'t>(table: &'t NgramTable, cfg: &FlashNextConfig) -> Result<&'t [u16], ModelError> {
-    let width = table.heads * gb_cuda::ple::ROW;
+    let width = table.heads * table.row;
     if width != cfg.ple_embed_dim {
         return Err(ModelError::Config(format!("n-gram table width {width} != ple_embed_dim {}", cfg.ple_embed_dim)));
     }

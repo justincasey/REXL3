@@ -58,7 +58,7 @@ impl FlashNextMemory<'_> {
             + 2 * k1 * 4 // picks and weights (routed + shared)
             + k1 * inter * 2 // expert activations
             + 3 * inter * 2 + h * 2 + 2; // shared expert gate, up, product, output and its gate scalar
-        let ple = (c.ngram_size as u64 - 1) * c.heads_per_ngram as u64 * ple_words_per_row() * 2 // gathered table rows
+        let ple = (c.ngram_size as u64 - 1) * c.heads_per_ngram as u64 * ple_words_per_row(c) * 2 // gathered table rows
             + c.ple_embed_dim as u64 * 2 // n-gram embedding
             + hc * h * 2 // key projection
             + h * 2 // value projection
@@ -87,9 +87,11 @@ impl FlashNextMemory<'_> {
     }
 }
 
-/// u16 words of one packed n-gram table row (an fp16 scale and 160 K-bit codes; the shipped table is K = 5).
-fn ple_words_per_row() -> u64 {
-    1 + 160 * 5 / 16
+/// u16 words of one packed n-gram table row (an fp16 scale and `ple_embed_dim / heads` K-bit codes; the shipped table is
+/// K = 5). The row is 160 for Flash-Next and 128 for qwen4_moe.
+fn ple_words_per_row(c: &FlashNextConfig) -> u64 {
+    let heads = ((c.ngram_size - 1) * c.heads_per_ngram).max(1);
+    1 + (c.ple_embed_dim / heads) as u64 * 5 / 16
 }
 
 fn topk_blocks(c: &FlashNextConfig) -> u64 {
@@ -165,7 +167,7 @@ pub fn memory_profile(cfg: &FlashNextConfig, opts: &MemoryOptions) -> Result<Mem
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::families::qwen_flash_next::config::tests::FLASH_NEXT_CONFIG;
+    use crate::families::qwen_flash_next::config::tests::{qwen4_moe, FLASH_NEXT_CONFIG};
 
     fn real() -> FlashNextConfig {
         FlashNextConfig::from_json(&serde_json::from_str(FLASH_NEXT_CONFIG).unwrap()).unwrap()
@@ -185,6 +187,25 @@ mod tests {
         // without drafting the MTP layer's planes are not charged
         let p = memory_profile(&c, &MemoryOptions { mtp: false, ..opts() }).unwrap();
         assert_eq!(p.kv_bytes_per_token(), 12 * 2112);
+    }
+
+    #[test]
+    fn the_qwen4_moe_geometry_plans_its_own_kv_state_and_records() {
+        let c = qwen4_moe();
+        let p = memory_profile(&c, &opts()).unwrap();
+        // 10 trunk attention layers + the MTP layer; K and V 2 x 256 x 2 B = 1,024 each, the pool 128 x 2 B / 4 tokens = 64
+        assert_eq!(p.kv_bytes_per_token(), 11 * (2048 + 64));
+        // 30 GDN layers x (32 x 128 x 128 x 4 + 3 x 8,192 x 2) + PLE ring 128 x 8,192 x 2 + 11 QSA rings of 128 x 128 x 2
+        assert_eq!(p.state_bytes_per_seq(), 30 * (2_097_152 + 49_152) + 2_097_152 + 11 * 32_768);
+        assert_eq!(p.recurrent_layers(), 30);
+        // per GDN layer and row: q, k 2 x 2,048 + v 4,096 + decay, beta 2 x 32 + raw qkv 16,384
+        assert_eq!(p.window_record_bytes_per_row(), 30 * (8_192 + 8_192 + 256 + 16_384));
+        // the packed table row is ple_embed_dim / 16 heads = 128 elements (41 words at 5 bits), not the 160-wide family's
+        let m = FlashNextMemory { cfg: &c, opts: opts() };
+        let ple_rows = 2 * 8 * (1 + 128 * 5 / 16) * 2;
+        assert!(m.scratch_bytes_per_row() > ple_rows);
+        assert_eq!(p.family(), "qwen_flash_next");
+        assert!(p.scratch_bytes() > 0);
     }
 
     #[test]

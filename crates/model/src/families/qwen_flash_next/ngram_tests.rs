@@ -3,6 +3,7 @@
 //! no mocks of the behavior under test.
 
 use super::*;
+use gb_cuda::ple::ROW;
 use std::path::PathBuf;
 use std::sync::Arc;
 

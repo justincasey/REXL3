@@ -1,11 +1,19 @@
-//! Qwen3.8-Flash-Next configuration (`Qwen4ExpForConditionalGeneration`, model type `qwen4_exp`): parsing and the shape checks
-//! that refuse a pack the kernels were not built for, before any weight is read.
+//! Qwen3.8-Flash-Next configuration (`Qwen4ExpForConditionalGeneration`, model types `qwen4_exp` and `qwen4_moe`): parsing and
+//! the shape checks that refuse a pack the kernels were not built for, before any weight is read.
 //!
 //! The model, as far as the engine is concerned: 48 decoder layers of gated delta net (36) and grouped-query attention with a QSA
 //! sparse-attention indexer (12, every fourth), a 512-expert top-10 MoE with a shared expert on every layer, four low-rank
 //! hyper-connection residual streams, a hashed n-gram embedding stage (PLE) before one layer, and one MTP layer.
+//!
+//! The sibling `qwen4_moe` geometry ([`FlashNextConfig::is_qwen4_moe`]) runs the same mechanisms at smaller widths: 40 layers (30
+//! linear + 10 full), hidden 2,048, 16 query heads over 2 KV, 32 value heads in the gated delta net, and 256 routed experts top-8.
+//! Every kernel shape is selected from the config through [`FlashNextConfig::attn_shape`], [`FlashNextConfig::gdn_shape`] and
+//! [`FlashNextConfig::fmoe_kc`], never from a module constant.
 
 use crate::family::{Ffn, LayerSpec, Mixer, Residual};
+use gb_cuda::attention::AttnShape;
+use gb_cuda::fmoe;
+use gb_cuda::gdn::GdnShape;
 use serde_json::Value;
 use std::path::Path;
 
@@ -185,6 +193,25 @@ impl FlashNextConfig {
             && self.lin_value_heads == 32
     }
 
+    /// The compiled attention kernels this pack's head counts select: 24 query heads over 2 KV for `qwen4_exp`, 16 over 2 for
+    /// `qwen4_moe`. [`FlashNextConfig::check_shapes`] refuses a pack whose counts name no built shape.
+    pub fn attn_shape(&self) -> AttnShape {
+        AttnShape::from_counts(self.heads, self.kv_heads).expect("check_shapes pins a built attention geometry")
+    }
+
+    /// The compiled gated-delta-net kernels this pack's head counts select: 48 value heads for `qwen4_exp`, 32 for `qwen4_moe`.
+    pub fn gdn_shape(&self) -> GdnShape {
+        GdnShape::from_counts(self.lin_key_heads, self.lin_value_heads, self.lin_key_dim, self.lin_value_dim)
+            .expect("check_shapes pins a built gated delta net geometry")
+    }
+
+    /// The FrostMoE K chunk count for this pack's hidden width: Flash-Next's 10 at 2,560, MiniCPM's measured 4 at 2,048 (10 is
+    /// not a divisor of 2,048 / 128 = 16 blocks). `None` when the width has no valid count ([`gb_cuda::fmoe::kc_valid`]);
+    /// [`FlashNextConfig::check_shapes`] refuses such a pack, so a loaded model can take it as present.
+    pub fn fmoe_kc(&self) -> Option<usize> {
+        [fmoe::DEFAULT_KC, fmoe::MINICPM_KC].into_iter().find(|&kc| fmoe::kc_valid(self.hidden, kc))
+    }
+
     /// The geometry the Flash-Next kernels implement. Anything else is refused by name before a weight is read: a pack with
     /// another shape would load and then compute a different function.
     pub fn check_shapes(&self) -> Result<(), String> {
@@ -254,6 +281,23 @@ impl FlashNextConfig {
         if self.ple_layer_ids.first().is_some_and(|&i| i == 0 || i > self.layers) {
             bad.push(format!("ple_layer_ids {:?} (the stage runs before decoder layer id - 1)", self.ple_layer_ids));
         }
+        // The compiled builds the counts select must exist, including the sparse attention's query-head count.
+        match AttnShape::from_counts(self.heads, self.kv_heads) {
+            Some(s) if gb_cuda::qsa::attend_supported(s) => {}
+            _ => bad.push(format!(
+                "attention geometry {} query x {} KV heads (no built attention + QSA shape)",
+                self.heads, self.kv_heads
+            )),
+        }
+        if GdnShape::from_counts(self.lin_key_heads, self.lin_value_heads, self.lin_key_dim, self.lin_value_dim).is_none() {
+            bad.push(format!(
+                "gated delta net {} key x {} value heads of {} (no built shape)",
+                self.lin_key_heads, self.lin_value_heads, self.lin_key_dim
+            ));
+        }
+        if self.fmoe_kc().is_none() {
+            bad.push(format!("hidden_size {} (no valid FrostMoE chunk count)", self.hidden));
+        }
         if bad.is_empty() {
             Ok(())
         } else {
@@ -272,8 +316,9 @@ pub(crate) mod tests {
         FlashNextConfig::from_json(&serde_json::from_str(FLASH_NEXT_CONFIG).unwrap()).unwrap()
     }
 
-    #[test]
-    fn the_qwen4_moe_sibling_geometry_parses_and_passes() {
+    /// The sibling geometry (`Qwen4MoeForConditionalGeneration`, hidden 2,048, 40 layers, 16 heads, 256 experts top-8) built
+    /// from the committed config, so the memory and model tests evaluate the real second shape as well.
+    pub(crate) fn qwen4_moe() -> FlashNextConfig {
         let mut v: Value = serde_json::from_str(FLASH_NEXT_CONFIG).unwrap();
         let t = v["text_config"].as_object_mut().unwrap();
         t.insert("hidden_size".into(), serde_json::json!(2048));
@@ -286,13 +331,21 @@ pub(crate) mod tests {
         t.insert("hc_lowrank".into(), serde_json::json!(256));
         t.insert("linear_num_value_heads".into(), serde_json::json!(32));
         t.insert("ple_embed_dim".into(), serde_json::json!(2048));
-        let types: Vec<String> = (0..40)
-            .map(|i| if i % 4 == 3 { "full_attention" } else { "linear_attention" }.to_string())
-            .collect();
+        let types: Vec<String> =
+            (0..40).map(|i| if i % 4 == 3 { "full_attention" } else { "linear_attention" }.to_string()).collect();
         t.insert("layer_types".into(), serde_json::json!(types));
-        let c = FlashNextConfig::from_json(&v).unwrap();
+        FlashNextConfig::from_json(&v).unwrap()
+    }
+
+    #[test]
+    fn the_qwen4_moe_sibling_geometry_parses_and_passes() {
+        let c = qwen4_moe();
         assert!(c.is_qwen4_moe());
         assert_eq!((c.heads, c.experts, c.experts_per_tok, c.hc_lowrank), (16, 256, 8, 256));
+        // the smaller widths select the sibling kernel builds, not the module constants
+        assert_eq!(c.attn_shape(), AttnShape::Q16Kv2);
+        assert_eq!(c.gdn_shape(), GdnShape::Hv32);
+        assert_eq!(c.fmoe_kc(), Some(fmoe::MINICPM_KC));
         c.check_shapes().unwrap();
     }
 
@@ -309,6 +362,7 @@ pub(crate) mod tests {
         assert_eq!((c.ple_layer_ids.clone(), c.ngram_size, c.heads_per_ngram, c.ple_embed_dim), (vec![2], 3, 8, 2560));
         assert_eq!((c.eos_token_id, c.mtp_layers, c.quant_method.as_str()), (248_044, 1, "exl3"));
         assert_eq!(c.conv_channels(), 10_240);
+        assert_eq!((c.attn_shape(), c.gdn_shape(), c.fmoe_kc()), (AttnShape::Q24Kv2, GdnShape::Hv48, Some(fmoe::DEFAULT_KC)));
         c.check_shapes().unwrap();
         // every fourth layer is full attention
         let specs = c.layer_specs();
