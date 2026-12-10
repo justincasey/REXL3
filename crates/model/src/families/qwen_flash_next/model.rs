@@ -20,7 +20,8 @@
 //!
 //! What that means for every arm of a prefill chunk, whatever its row count (the audit's "minimum changes" list):
 //! every EXL3 linear takes [`PrefillPath`]'s arm; the hyper-connection pre-mix is the per-row `hcx::pre`; the router and
-//! the shared-expert gate are the per-row `small_linear_f16w`; the routed experts are `moe_topk_softmax` plus
+//! the shared-expert gate are `small_linear_f16w`, or its bit-identical many-row form on a chunk of 64 rows or more; the
+//! routed experts are `moe_topk_softmax` plus
 //! `coopmk_decode`; attention is the native `attn_prefill`; sparse attention is `qsa::attend` with one part; the n-gram
 //! projections are `ple::proj_prefill`. The row-count-dependent arms (FrostMoE, the HCG GEMM pre-mix, the router GEMM,
 //! `qsa::attend` with 32 parts, `ple::proj_window`) belong to windows alone and are not reachable from a prefill.
@@ -788,6 +789,24 @@ fn g_embed(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn g_small_linear(x: &DevBuf, w: &DevBuf, y: &DevBuf, rows: usize, k: usize, n: usize, st: &Stream) -> Result<(), ModelError> {
+    // SAFETY: bf16 x `[rows, k]`, f16 w `[n, k]`, bf16 y `[rows, n]`.
+    unsafe {
+        // a prefill chunk (many rows) takes the 8-row x 8-column kernel, which leaves the per-row kernel's bits
+        // (`small_linear_rows_kernel_is_bit_identical_to_the_per_row_kernel`) and reads each weight row once per 8-row group
+        if rows >= SMALL_LINEAR_ROWS_MIN {
+            glue::small_linear_f16w_rows(x.ptr().cast_const(), w.ptr().cast_const(), y.ptr(), rows, k, n, st)
+        } else {
+            glue::small_linear_f16w(x.ptr().cast_const(), w.ptr().cast_const(), y.ptr(), rows, k, n, st)
+        }
+    }?;
+    Ok(())
+}
+
+/// Rows from which [`g_small_linear`] runs the many-row kernel (decode windows and short chunks keep the per-row one).
+const SMALL_LINEAR_ROWS_MIN: usize = 64;
+
+#[allow(clippy::too_many_arguments)]
 fn g_small_linear_pair(
     x: &DevBuf,
     w0: &DevBuf,
@@ -800,6 +819,11 @@ fn g_small_linear_pair(
     n1: usize,
     st: &Stream,
 ) -> Result<(), ModelError> {
+    if rows >= SMALL_LINEAR_ROWS_MIN {
+        // a prefill chunk: the pair kernel is the per-row one and would give back what the many-row kernel saves
+        g_small_linear(x, w0, y0, rows, k, n0, st)?;
+        return g_small_linear(x, w1, y1, rows, k, n1, st);
+    }
     // SAFETY: bf16 x `[rows, k]`, f16 w0/w1 `[n0, k]`/`[n1, k]`, bf16 y0/y1 `[rows, n0]`/`[rows, n1]`.
     unsafe {
         glue::small_linear_pair_f16w(
