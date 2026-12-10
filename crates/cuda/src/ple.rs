@@ -1,8 +1,9 @@
 //! The PLE stage of Flash-Next: n-gram table row decode, the key/value projections, the stream gate, the dilated conv and
 //! its per-slot ring (kernels in `csrc/ple.cu`).
 //!
-//! Shapes, for `rows` rows of `hc` streams of `d` (the hidden size), `ch = hc * d`:
-//! - `packed` u16 `[rows * heads][words]`, `bias` f16 `[heads][160]`, `emb` f16 `[rows][heads * 160]`
+//! Shapes, for `rows` rows of `hc` streams of `d` (the hidden size), `ch = hc * d`, and a table row of `row` elements (`ROW`
+//! for the default 160-wide Flash-Next tables, `ROW_128` for qwen4_moe's 128-wide ones; `row * heads == ple_embed_dim`):
+//! - `packed` u16 `[rows * heads][words]`, `bias` f16 `[heads][row]`, `emb` f16 `[rows][heads * row]`
 //! - `key` f16 `[rows][ch]`, `value` f16 `[rows][d]`, `streams` f32 `[rows][hc][d]`
 //! - `sg` f32 `[rows][hc]`, `nb` f16 `[rows][ch]`, `ring` f16 `[slots][ring_len][ch]`
 //! - norm weights f32 `[ch]` (already `1 + w`), `conv_w` f16 `[ch][4]`
@@ -10,8 +11,16 @@
 
 use crate::rt::{CudaError, DevBuf, Stream};
 
-/// Elements of one n-gram table row.
+/// Elements of one n-gram table row of the default build (Qwen3.8-Flash-Next).
 pub const ROW: usize = 160;
+
+/// Elements of one n-gram table row of the `_r128` build (qwen4_moe: 2,048 = 16 heads x 128).
+pub const ROW_128: usize = 128;
+
+/// Whether [`rows_for`] can decode table rows of `row` elements.
+pub const fn row_supported(row: usize) -> bool {
+    row == ROW || row == ROW_128
+}
 
 /// Refuses a buffer smaller than what a launch touches, before anything is queued (`CudaError(1)`, as an invalid value).
 fn need(b: &DevBuf, bytes: usize, what: &str) -> Result<(), CudaError> {
@@ -27,6 +36,8 @@ mod ffi {
     crate::launchers! {
         pub fn gb_ple_rows(packed: *const c_void, bias: *const c_void, emb: *mut c_void, entries: i32, heads: i32, k: i32,
                            words: i32, stream: *mut c_void) -> i32;
+        pub fn gb_ple_rows_r128(packed: *const c_void, bias: *const c_void, emb: *mut c_void, entries: i32, heads: i32,
+                                k: i32, words: i32, stream: *mut c_void) -> i32;
         pub fn gb_ple_proj(x: *const c_void, w: *const c_void, y: *mut c_void, rows: i32, k: i32, n: i32,
                            stream: *mut c_void) -> i32;
         pub fn gb_ple_gemm(x: *const c_void, w: *const c_void, y: *mut c_void, rows: i32, k: i32, n: i32,
@@ -44,12 +55,17 @@ mod ffi {
     }
 }
 
-/// u16 words of one packed `k`-bit table row.
+/// u16 words of one packed `k`-bit row of the default 160-wide table; [`words_per_row_for`] takes the row width.
 pub fn words_per_row(k: usize) -> usize {
-    1 + ROW * k / 16
+    words_per_row_for(ROW, k)
 }
 
-/// Decode `rows * heads` gathered table rows into `emb` (entry `r * heads + h` is head `h` of row `r`).
+/// [`words_per_row`] for a table of `row` elements per row.
+pub fn words_per_row_for(row: usize, k: usize) -> usize {
+    1 + row * k / 16
+}
+
+/// Decode `rows * heads` gathered rows of the default 160-wide table into `emb`; [`rows_for`] takes the row width.
 pub fn rows(
     packed: &DevBuf,
     bias: &DevBuf,
@@ -59,15 +75,31 @@ pub fn rows(
     k: usize,
     st: &Stream,
 ) -> Result<(), CudaError> {
-    let words = words_per_row(k);
+    rows_for(ROW, packed, bias, emb, rows, heads, k, st)
+}
+
+/// [`rows`] for a table of `row` elements per row (entry `r * heads + h` is head `h` of row `r`, `row` f16 values wide).
+pub fn rows_for(
+    row: usize,
+    packed: &DevBuf,
+    bias: &DevBuf,
+    emb: &mut DevBuf,
+    rows: usize,
+    heads: usize,
+    k: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if !row_supported(row) {
+        return Err(CudaError(1)); // no build for this row width
+    }
+    let words = words_per_row_for(row, k);
     let e = rows * heads;
     need(packed, e * words * 2, "ple rows packed")?;
-    need(bias, heads * ROW * 2, "ple rows bias")?;
-    need(emb, e * ROW * 2, "ple rows emb")?;
+    need(bias, heads * row * 2, "ple rows bias")?;
+    need(emb, e * row * 2, "ple rows emb")?;
     let ep = emb.ptr();
-    CudaError::check(unsafe {
-        ffi::gb_ple_rows(packed.ptr(), bias.ptr(), ep, e as i32, heads as i32, k as i32, words as i32, st.raw())
-    })
+    let launch = if row == ROW { ffi::gb_ple_rows } else { ffi::gb_ple_rows_r128 };
+    CudaError::check(unsafe { launch(packed.ptr(), bias.ptr(), ep, e as i32, heads as i32, k as i32, words as i32, st.raw()) })
 }
 
 /// Rows a window projection takes at most.

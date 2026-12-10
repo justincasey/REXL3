@@ -15,14 +15,24 @@
 //   gb_qsa_scores  scores f32 [rows][nb_cap] of every block a row can see (other entries untouched)
 //   gb_qsa_topk    per row: the selected blocks in ascending order, and their count
 //   gb_qsa_attend  attention of a row over its selected blocks plus its tail block, in `parts` partial sums
-//   gb_qsa_merge   combine the partial sums into bf16 [rows][24][256]
+//   gb_qsa_merge   combine the partial sums into bf16 [rows][NQ][256] (24 heads in the default build, 16 in `_q16`)
 //
 // The pool plane is paged like the KV cache: page `table[slot][4 j / 256]` holds blocks with j / 64 equal, at j % 64.
 // Rows of one sequence are contiguous with contiguous positions (seq_start [n_seq + 1], seq_slot [n_seq]).
 #include "common.cuh"
 #include <cuda_bf16.h>
 
-namespace qsa {
+// Main attention: D = 256, 2 KV heads, and the query heads of the layer shape (24 for Qwen3.8-Flash-Next, 16 for the
+// qwen4_moe trunk). The 16-head build is `qsa_q16.cu`; the sparse-attention kernels only touch NQ in `attend_k`/`merge_k`
+// (the indexer's 4 heads are `NH`, independent of the layer shape), so one source covers both. Each build gets its own
+// namespace (kernel symbols would otherwise collide at link time).
+#ifndef GB_QSA_NQ
+#define GB_QSA_NQ 24
+#define GB_QSA_NS qsa
+#define GB_QSA_EXPORT(name) name
+#endif
+
+namespace GB_QSA_NS {
 
 constexpr int DK = 128;        // indexer head dim
 constexpr int NH = 4;          // indexer query heads
@@ -32,7 +42,7 @@ constexpr int PAGE = 256;      // tokens per KV page
 constexpr int PB = PAGE / CR;  // blocks per page
 constexpr int TOPK = 512;      // blocks kept per query
 constexpr int RD = 64;         // rotary dims (pairs d, d + 32)
-constexpr int D = 256, NQ = 24, NKV = 2, GRP = 12;  // main attention
+constexpr int D = 256, NQ = GB_QSA_NQ, NKV = 2, GRP = NQ / NKV;  // main attention
 constexpr float LOG2E = 1.4426950408889634f;
 
 __device__ __forceinline__ float bf(uint16_t v) { return __uint_as_float((uint32_t)v << 16); }
@@ -464,14 +474,17 @@ __global__ void __launch_bounds__(D) merge_k(const float* __restrict__ part_o, c
     out[((size_t)r * NQ + h) * D + d] = __float2bfloat16_rn(o / l);
 }
 
-}  // namespace qsa
+}  // namespace GB_QSA_NS
 
+// The stage/pool/ring/scores/selection launchers read no query-head count: a shape build (`qsa_q16.cu`) compiles this
+// source again for its own attend/merge only, so the shared launchers are emitted once.
+#ifndef GB_QSA_SKIP_SHARED
 GB_EXPORT int gb_qsa_stage(const void* qk, const void* qw, const int* positions, void* q, void* kraw, int rows, float eps,
                            float theta, void* stream) {
     if (rows < 0) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    const int blocks = (rows + qsa::ROWS_PER_CTA - 1) / qsa::ROWS_PER_CTA;
-    qsa::stage_k<<<blocks, 160, 0, gb_stream(stream)>>>((const uint16_t*)qk, (const float*)qw, positions, (__half*)q,
+    const int blocks = (rows + GB_QSA_NS::ROWS_PER_CTA - 1) / GB_QSA_NS::ROWS_PER_CTA;
+    GB_QSA_NS::stage_k<<<blocks, 160, 0, gb_stream(stream)>>>((const uint16_t*)qk, (const float*)qw, positions, (__half*)q,
                                                         (__half*)kraw, rows, eps, theta);
     return GB_CHECK_LAUNCH();
 }
@@ -479,10 +492,10 @@ GB_EXPORT int gb_qsa_stage(const void* qk, const void* qw, const int* positions,
 GB_EXPORT int gb_qsa_pool(const void* kraw, const void* ring, const void* kw, const int* positions, const int* seq_start,
                           const int* seq_slot, int n_seq, const int* table, int max_blocks, void* pool, int rows,
                           int ring_len, float eps, float theta, void* stream) {
-    if (rows < 0 || n_seq <= 0 || ring_len < qsa::CR) return (int)cudaErrorInvalidValue;
+    if (rows < 0 || n_seq <= 0 || ring_len < GB_QSA_NS::CR) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    const int blocks = (rows + qsa::ROWS_PER_CTA - 1) / qsa::ROWS_PER_CTA;
-    qsa::pool_k<<<blocks, qsa::DK, 0, gb_stream(stream)>>>((const __half*)kraw, (const __half*)ring, (const float*)kw,
+    const int blocks = (rows + GB_QSA_NS::ROWS_PER_CTA - 1) / GB_QSA_NS::ROWS_PER_CTA;
+    GB_QSA_NS::pool_k<<<blocks, GB_QSA_NS::DK, 0, gb_stream(stream)>>>((const __half*)kraw, (const __half*)ring, (const float*)kw,
                                                            positions, seq_start, seq_slot, n_seq, table, max_blocks,
                                                            (__half*)pool, rows, ring_len, eps, theta);
     return GB_CHECK_LAUNCH();
@@ -492,7 +505,7 @@ GB_EXPORT int gb_qsa_ring(const void* kraw, void* ring, const int* positions, co
                           int n_seq, int rows, int ring_len, void* stream) {
     if (rows < 0 || n_seq <= 0 || ring_len <= 0) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    qsa::ring_k<<<rows, qsa::DK, 0, gb_stream(stream)>>>((const __half*)kraw, (__half*)ring, positions, seq_start, seq_slot,
+    GB_QSA_NS::ring_k<<<rows, GB_QSA_NS::DK, 0, gb_stream(stream)>>>((const __half*)kraw, (__half*)ring, positions, seq_start, seq_slot,
                                                          n_seq, ring_len);
     return GB_CHECK_LAUNCH();
 }
@@ -501,9 +514,9 @@ GB_EXPORT int gb_qsa_scores(const void* q, const void* pool, const int* table, i
                             const int* positions, void* scores, int rows, int nb_cap, void* stream) {
     if (rows < 0 || nb_cap <= 0) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    const dim3 grid((nb_cap + 255) / 256, (rows + qsa::RG - 1) / qsa::RG);
-    qsa::scores_k<<<grid, 256, 0, gb_stream(stream)>>>((const __half*)q, (const __half*)pool, table, max_blocks, row_slot,
-                                                       positions, (float*)scores, rows, nb_cap, 1.0f / sqrtf((float)qsa::DK));
+    const dim3 grid((nb_cap + 255) / 256, (rows + GB_QSA_NS::RG - 1) / GB_QSA_NS::RG);
+    GB_QSA_NS::scores_k<<<grid, 256, 0, gb_stream(stream)>>>((const __half*)q, (const __half*)pool, table, max_blocks, row_slot,
+                                                       positions, (float*)scores, rows, nb_cap, 1.0f / sqrtf((float)GB_QSA_NS::DK));
     return GB_CHECK_LAUNCH();
 }
 
@@ -511,28 +524,30 @@ GB_EXPORT int gb_qsa_topk(const void* scores, const int* positions, int rows, in
                           void* stream) {
     if (rows < 0 || nb_cap <= 0) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    qsa::topk_k<<<rows, 1024, 0, gb_stream(stream)>>>((const float*)scores, positions, nb_cap, sel, sel_n);
+    GB_QSA_NS::topk_k<<<rows, 1024, 0, gb_stream(stream)>>>((const float*)scores, positions, nb_cap, sel, sel_n);
     return GB_CHECK_LAUNCH();
 }
 
-GB_EXPORT int gb_qsa_attend(const void* q, const void* k_cache, const void* v_cache, const int* table, int max_blocks,
+#endif  // GB_QSA_SKIP_SHARED
+
+GB_EXPORT int GB_QSA_EXPORT(gb_qsa_attend)(const void* q, const void* k_cache, const void* v_cache, const int* table, int max_blocks,
                             const int* row_slot, const int* positions, const int* sel, const int* sel_n, void* part_o,
                             void* part_m, void* part_l, int rows, int parts, void* stream) {
     if (rows < 0 || parts <= 0) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    const dim3 grid(rows, qsa::NKV, parts);
-    qsa::attend_k<<<grid, 32 * qsa::GRP, 0, gb_stream(stream)>>>(
+    const dim3 grid(rows, GB_QSA_NS::NKV, parts);
+    GB_QSA_NS::attend_k<<<grid, 32 * GB_QSA_NS::GRP, 0, gb_stream(stream)>>>(
         (const __nv_bfloat16*)q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache, table, max_blocks, row_slot,
         positions, sel, sel_n, (float*)part_o, (float*)part_m, (float*)part_l, parts);
     return GB_CHECK_LAUNCH();
 }
 
-GB_EXPORT int gb_qsa_merge(const void* part_o, const void* part_m, const void* part_l, void* out, int rows, int parts,
+GB_EXPORT int GB_QSA_EXPORT(gb_qsa_merge)(const void* part_o, const void* part_m, const void* part_l, void* out, int rows, int parts,
                            void* stream) {
     if (rows < 0 || parts <= 0) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    const dim3 grid(rows, qsa::NQ);
-    qsa::merge_k<<<grid, qsa::D, 0, gb_stream(stream)>>>((const float*)part_o, (const float*)part_m, (const float*)part_l,
+    const dim3 grid(rows, GB_QSA_NS::NQ);
+    GB_QSA_NS::merge_k<<<grid, GB_QSA_NS::D, 0, gb_stream(stream)>>>((const float*)part_o, (const float*)part_m, (const float*)part_l,
                                                          (__nv_bfloat16*)out, parts);
     return GB_CHECK_LAUNCH();
 }

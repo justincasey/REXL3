@@ -23,7 +23,14 @@
 
 namespace {
 
-constexpr int ROW = 160;     // elements of one n-gram table row
+// Elements of one n-gram table row: Flash-Next's tables are 160 wide, qwen4_moe's 128 (the pack's `row_dim`, which must be
+// `ple_embed_dim / heads`). Only `rows_k` and its launcher touch it; the stage's other kernels are runtime-shaped. The
+// 128-row build is `ple_row128.cu`.
+#ifndef GB_PLE_ROW
+#define GB_PLE_ROW 160
+#define GB_PLE_EXPORT(name) name
+#endif
+constexpr int ROW = GB_PLE_ROW;  // elements of one n-gram table row
 constexpr int TAPS = 4;      // conv kernel
 constexpr int DIL = 3;       // conv dilation (= ngram size)
 
@@ -252,7 +259,7 @@ __global__ void __launch_bounds__(256) gemm_k(const __half* __restrict__ x, cons
 
 }  // namespace
 
-GB_EXPORT int gb_ple_rows(const void* packed, const void* bias, void* emb, int entries, int heads, int k, int words,
+GB_EXPORT int GB_PLE_EXPORT(gb_ple_rows)(const void* packed, const void* bias, void* emb, int entries, int heads, int k, int words,
                           void* stream) {
     if (entries < 0 || heads <= 0 || k < 1 || k > 8 || words != 1 + ROW * k / 16) return (int)cudaErrorInvalidValue;
     if (entries == 0) return 0;
@@ -261,6 +268,9 @@ GB_EXPORT int gb_ple_rows(const void* packed, const void* bias, void* emb, int e
     return GB_CHECK_LAUNCH();
 }
 
+// The projections, gate, conv and ring kernels read no table row width: a row-width build (`ple_row128.cu`) compiles this
+// source again for its own row decoder only, so these launchers are emitted once.
+#ifndef GB_PLE_SKIP_SHARED
 GB_EXPORT int gb_ple_proj(const void* x, const void* w, void* y, int rows, int k, int n, void* stream) {
     if (rows < 0 || k <= 0 || n <= 0 || k % 8 != 0) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
@@ -307,3 +317,5 @@ GB_EXPORT int gb_ple_ring(const void* nb, void* ring, const int* positions, cons
                                                 ring_len);
     return GB_CHECK_LAUNCH();
 }
+
+#endif  // GB_PLE_SKIP_SHARED
