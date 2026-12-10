@@ -172,6 +172,19 @@ impl FlashNextConfig {
         (0..self.mtp_layers).map(|_| LayerSpec { mixer: Mixer::Gqa, ffn: Ffn::Moe, residual }).collect()
     }
 
+    /// The sibling `qwen4_moe` geometry: 40 layers, hidden 2048, 16 heads, 256 experts top-8.
+    pub fn is_qwen4_moe(&self) -> bool {
+        self.hidden == 2048
+            && self.layers == 40
+            && self.heads == 16
+            && self.experts == 256
+            && self.experts_per_tok == 8
+            && self.moe_intermediate == 512
+            && self.shared_intermediate == 512
+            && self.hc_lowrank == 256
+            && self.lin_value_heads == 32
+    }
+
     /// The geometry the Flash-Next kernels implement. Anything else is refused by name before a weight is read: a pack with
     /// another shape would load and then compute a different function.
     pub fn check_shapes(&self) -> Result<(), String> {
@@ -181,26 +194,57 @@ impl FlashNextConfig {
                 bad.push(format!("{name} {got} (the kernels implement {exp})"));
             }
         };
-        want("hidden_size", self.hidden, 2560);
-        want("num_attention_heads", self.heads, 24);
-        want("num_key_value_heads", self.kv_heads, 2);
-        want("head_dim", self.head_dim, 256);
-        want("rotary dims", self.rotary_dim, 64);
-        want("linear_num_key_heads", self.lin_key_heads, 16);
-        want("linear_num_value_heads", self.lin_value_heads, 48);
-        want("linear_key_head_dim", self.lin_key_dim, 128);
-        want("linear_value_head_dim", self.lin_value_dim, 128);
-        want("linear_conv_kernel_dim", self.lin_conv_kernel, 4);
-        want("hc_count", self.hc_streams, 4);
-        want("indexer_n_heads", self.indexer_heads, 4);
-        want("indexer_head_dim", self.indexer_head_dim, 128);
-        want("indexer_kv_heads", self.indexer_kv_heads, 1);
-        want("indexer_budget", self.indexer_budget, 2048);
-        want("indexer_compress_ratio", self.indexer_compress_ratio, 4);
-        want("ngram_size", self.ngram_size, 3);
-        want("ple_conv_kernel_size", self.ple_conv_kernel, 4);
-        want("ple_embed_dim", self.ple_embed_dim, self.hidden);
-        want("ple_layer_ids (count)", self.ple_layer_ids.len(), 1);
+        if self.is_qwen4_moe() {
+            // qwen4_moe: the Qwen4-35B-A3B trunk. Same mechanisms as qwen4_exp, smaller widths.
+            want("hidden_size", self.hidden, 2048);
+            want("num_attention_heads", self.heads, 16);
+            want("num_key_value_heads", self.kv_heads, 2);
+            want("head_dim", self.head_dim, 256);
+            want("rotary dims", self.rotary_dim, 64);
+            want("linear_num_key_heads", self.lin_key_heads, 16);
+            want("linear_num_value_heads", self.lin_value_heads, 32);
+            want("linear_key_head_dim", self.lin_key_dim, 128);
+            want("linear_value_head_dim", self.lin_value_dim, 128);
+            want("linear_conv_kernel_dim", self.lin_conv_kernel, 4);
+            want("hc_count", self.hc_streams, 4);
+            want("hc_lowrank", self.hc_lowrank, 256);
+            want("indexer_n_heads", self.indexer_heads, 4);
+            want("indexer_head_dim", self.indexer_head_dim, 128);
+            want("indexer_kv_heads", self.indexer_kv_heads, 1);
+            want("indexer_budget", self.indexer_budget, 2048);
+            want("indexer_compress_ratio", self.indexer_compress_ratio, 4);
+            want("num_experts", self.experts, 256);
+            want("num_experts_per_tok", self.experts_per_tok, 8);
+            want("moe_intermediate_size", self.moe_intermediate, 512);
+            want("shared_expert_intermediate_size", self.shared_intermediate, 512);
+            want("num_hidden_layers", self.layers, 40);
+            want("vocab_size", self.vocab, 248_320);
+            want("ngram_size", self.ngram_size, 3);
+            want("ple_conv_kernel_size", self.ple_conv_kernel, 4);
+            want("ple_embed_dim", self.ple_embed_dim, self.hidden);
+            want("ple_layer_ids (count)", self.ple_layer_ids.len(), 1);
+        } else {
+            want("hidden_size", self.hidden, 2560);
+            want("num_attention_heads", self.heads, 24);
+            want("num_key_value_heads", self.kv_heads, 2);
+            want("head_dim", self.head_dim, 256);
+            want("rotary dims", self.rotary_dim, 64);
+            want("linear_num_key_heads", self.lin_key_heads, 16);
+            want("linear_num_value_heads", self.lin_value_heads, 48);
+            want("linear_key_head_dim", self.lin_key_dim, 128);
+            want("linear_value_head_dim", self.lin_value_dim, 128);
+            want("linear_conv_kernel_dim", self.lin_conv_kernel, 4);
+            want("hc_count", self.hc_streams, 4);
+            want("indexer_n_heads", self.indexer_heads, 4);
+            want("indexer_head_dim", self.indexer_head_dim, 128);
+            want("indexer_kv_heads", self.indexer_kv_heads, 1);
+            want("indexer_budget", self.indexer_budget, 2048);
+            want("indexer_compress_ratio", self.indexer_compress_ratio, 4);
+            want("ngram_size", self.ngram_size, 3);
+            want("ple_conv_kernel_size", self.ple_conv_kernel, 4);
+            want("ple_embed_dim", self.ple_embed_dim, self.hidden);
+            want("ple_layer_ids (count)", self.ple_layer_ids.len(), 1);
+        }
         if self.layer_types.len() != self.layers {
             bad.push(format!("layer_types has {} entries for {} layers", self.layer_types.len(), self.layers));
         }
@@ -226,6 +270,30 @@ pub(crate) mod tests {
 
     fn real() -> FlashNextConfig {
         FlashNextConfig::from_json(&serde_json::from_str(FLASH_NEXT_CONFIG).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_qwen4_moe_sibling_geometry_parses_and_passes() {
+        let mut v: Value = serde_json::from_str(FLASH_NEXT_CONFIG).unwrap();
+        let t = v["text_config"].as_object_mut().unwrap();
+        t.insert("hidden_size".into(), serde_json::json!(2048));
+        t.insert("num_hidden_layers".into(), serde_json::json!(40));
+        t.insert("num_attention_heads".into(), serde_json::json!(16));
+        t.insert("num_experts".into(), serde_json::json!(256));
+        t.insert("num_experts_per_tok".into(), serde_json::json!(8));
+        t.insert("moe_intermediate_size".into(), serde_json::json!(512));
+        t.insert("shared_expert_intermediate_size".into(), serde_json::json!(512));
+        t.insert("hc_lowrank".into(), serde_json::json!(256));
+        t.insert("linear_num_value_heads".into(), serde_json::json!(32));
+        t.insert("ple_embed_dim".into(), serde_json::json!(2048));
+        let types: Vec<String> = (0..40)
+            .map(|i| if i % 4 == 3 { "full_attention" } else { "linear_attention" }.to_string())
+            .collect();
+        t.insert("layer_types".into(), serde_json::json!(types));
+        let c = FlashNextConfig::from_json(&v).unwrap();
+        assert!(c.is_qwen4_moe());
+        assert_eq!((c.heads, c.experts, c.experts_per_tok, c.hc_lowrank), (16, 256, 8, 256));
+        c.check_shapes().unwrap();
     }
 
     #[test]

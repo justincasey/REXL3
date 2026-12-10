@@ -37,10 +37,10 @@ impl ModelFamily for FlashNextFamily {
         "qwen_flash_next"
     }
     fn architectures(&self) -> &'static [&'static str] {
-        &["Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"]
+        &["Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM", "Qwen4MoeForConditionalGeneration"]
     }
     fn model_types(&self) -> &'static [&'static str] {
-        &["qwen4_exp", "qwen4_exp_text"]
+        &["qwen4_exp", "qwen4_exp_text", "qwen4_moe"]
     }
 
     fn probe(&self, dir: &Path) -> Result<FamilyPlan, FamilyError> {
