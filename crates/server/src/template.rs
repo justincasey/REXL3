@@ -563,7 +563,8 @@ pub fn lexical_reads(src: &str) -> std::collections::BTreeSet<String> {
 fn strip_generation_tags(source: &str) -> String {
     // HuggingFace `transformers` templates wrap the assistant span in `{% generation %}...{% endgeneration %}` for
     // training-time loss masking. Inference has no such mask, so the pair is a no-op; minijinja has no such statement.
-    // Drop only a tag whose trimmed body is exactly `generation` or `endgeneration`; everything else is preserved byte for byte.
+    // Drop only a tag whose trimmed body is exactly `generation` or `endgeneration`, and preserve the tag's `-` trim
+    // markers: `{%-` removes the whitespace before it, `-%}` removes the whitespace after it, exactly as Jinja would.
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
     while let Some(start) = rest.find("{%") {
@@ -581,9 +582,19 @@ fn strip_generation_tags(source: &str) -> String {
             .trim_start_matches('-')
             .trim_end_matches('-')
             .trim();
-        if inner != "generation" && inner != "endgeneration" {
-            out.push_str(tag);
+        if inner == "generation" || inner == "endgeneration" {
+            if tag.starts_with("{%-") {
+                while out.ends_with(char::is_whitespace) {
+                    out.pop();
+                }
+            }
+            rest = &after[end + 2..];
+            if tag.ends_with("-%}") {
+                rest = rest.trim_start_matches(char::is_whitespace);
+            }
+            continue;
         }
+        out.push_str(tag);
         rest = &after[end + 2..];
     }
     out.push_str(rest);
@@ -600,5 +611,11 @@ mod generation_tag_tests {
         ChatTemplate::new("A{%- generation -%}B{%- endgeneration -%}C").expect("generation tags are stripped");
         assert_eq!(super::strip_generation_tags("A{% generation %}B{% endgeneration %}C"), "ABC");
         assert_eq!(super::strip_generation_tags("{% if x %}keep{% endif %}"), "{% if x %}keep{% endif %}");
+        // the `-` markers must trim like Jinja, or the rendered prompt gains whitespace
+        assert_eq!(
+            super::strip_generation_tags("A\n  {%- generation -%}\n  B\n  {%- endgeneration -%}\nC"),
+            "ABC"
+        );
+        assert_eq!(super::strip_generation_tags("A {% generation %} B"), "A  B");
     }
 }
