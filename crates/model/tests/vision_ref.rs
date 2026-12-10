@@ -39,9 +39,9 @@ fn encoder_matches_exllamav3_stage_by_stage() {
         return eprintln!("no GPU or vision reference dump (tools/dump_vision_reference.py): skipping");
     }
     let dir = PathBuf::from(dir);
-    vision::check_config(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    let geom = vision::check_config(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
     let pack = Pack::open(&dir).unwrap();
-    let mut tower = VisionTower::load(&pack, 4096).unwrap();
+    let mut tower = VisionTower::load(&pack, geom, 4096).unwrap();
     eprintln!(
         "tower: {:.2} GiB weights, {:.2} GiB scratch",
         tower.weight_bytes as f64 / 2f64.powi(30),
@@ -70,7 +70,7 @@ fn encoder_matches_exllamav3_stage_by_stage() {
         let got_patches: Vec<f32> = pre.patches.iter().map(|&b| f16_to_f32(b)).collect();
         assert_eq!(got_patches, want_patches, "{case}: preprocessing differs from ExLlamaV3");
         let p = pre.n_patches();
-        let mut out = DevBuf::zeroed(p / 4 * vision::OUT_HIDDEN * 2).unwrap();
+        let mut out = DevBuf::zeroed(geom.feature_bytes(p / 4)).unwrap();
         let mut got: HashMap<String, Vec<f32>> = HashMap::new();
         tower
             .encode_observed(&pre, &mut out, &st, &mut |name, buf, s| {
@@ -85,7 +85,7 @@ fn encoder_matches_exllamav3_stage_by_stage() {
             .unwrap();
         st.sync().unwrap();
         let bits: Vec<u16> = out.to_vec().unwrap();
-        let fin: Vec<f32> = bits[..p / 4 * vision::OUT_HIDDEN].iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+        let fin: Vec<f32> = bits[..p / 4 * geom.out_hidden].iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
         for stage in [
             "pos_embed",
             "b00_norm1_out",
@@ -122,6 +122,50 @@ fn encoder_matches_exllamav3_stage_by_stage() {
 }
 
 /// Encode time by image size (random patches: the cost does not depend on the content). Prints ms per image and the tower's
+/// The tower loads and encodes from a real pack (`REXL3_CYBERFROST_DIR`): its geometry is the pack's
+/// `vision_config.out_hidden_size` (2048 for the `qwen4_moe` trunk), the merger's output is that wide, and every embedding
+/// row is finite. No reference dump is involved: this pins the family port's load path and the output shape.
+#[test]
+#[ignore]
+fn a_pack_backed_tower_encodes_at_its_own_out_hidden() {
+    let Ok(dir) = std::env::var("REXL3_CYBERFROST_DIR") else {
+        return eprintln!("REXL3_CYBERFROST_DIR not set: skipping")
+    };
+    if !gb_cuda::device_available() {
+        return eprintln!("no GPU: skipping");
+    }
+    let dir = PathBuf::from(dir);
+    let geom = vision::check_config(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    let pack = Pack::open(&dir).unwrap();
+    let mut tower = VisionTower::load(&pack, geom, 1024).unwrap();
+    assert_eq!(tower.geom, geom);
+    eprintln!(
+        "tower: out_hidden {}, {:.2} GiB weights, {:.2} GiB scratch",
+        geom.out_hidden,
+        tower.weight_bytes as f64 / 2f64.powi(30),
+        tower.scratch_bytes() as f64 / 2f64.powi(30)
+    );
+    // a synthetic 64x64 RGB image through the real preprocessing, so the patches are the pipeline's own
+    let (w, h) = (64usize, 64usize);
+    let data: Vec<u8> =
+        (0..h).flat_map(|y| (0..w).flat_map(move |x| [(x * 4) as u8, (y * 4) as u8, ((x + y) * 2) as u8])).collect();
+    let pre = gb_vision::preprocess(&gb_vision::Rgb { width: w, height: h, data }, &Preprocessing::qwen38()).unwrap();
+    let tokens = pre.n_tokens(&Preprocessing::qwen38());
+    let st = Stream::new().unwrap();
+    let mut out = DevBuf::zeroed(geom.feature_bytes(tokens)).unwrap();
+    tower.encode(&pre, &mut out, &st).unwrap();
+    st.sync().unwrap();
+    let mut bits = vec![0u16; tokens * geom.out_hidden];
+    out.download(&mut bits).unwrap();
+    let vals: Vec<f32> = bits.iter().map(|&b| f16_to_f32(b)).collect();
+    let bad = vals.iter().filter(|v| !v.is_finite()).count();
+    let (lo, hi) = vals.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
+    let rms = (vals.iter().map(|v| (v * v) as f64).sum::<f64>() / vals.len() as f64).sqrt();
+    eprintln!("{tokens} tokens x {}: min {lo:.5} max {hi:.5} rms {rms:.5} non-finite {bad}", geom.out_hidden);
+    assert_eq!(bad, 0, "an embedding row of the pack's tower has non-finite values");
+    assert!(rms > 1e-6 && rms < 1e3, "implausible embedding rms {rms}");
+}
+
 /// arithmetic rate. Run on a quiet GPU.
 #[test]
 #[ignore]
@@ -131,9 +175,10 @@ fn encoder_speed() {
         return eprintln!("no GPU: skipping");
     }
     let dir = PathBuf::from(dir);
+    let geom = vision::check_config(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
     let pack = Pack::open(&dir).unwrap();
     let max_patches = 16384;
-    let mut tower = VisionTower::load(&pack, max_patches).unwrap();
+    let mut tower = VisionTower::load(&pack, geom, max_patches).unwrap();
     let st = Stream::new().unwrap();
     let mut rng = refs::Rng(3);
     eprintln!("{:>10} {:>8} {:>10} {:>10} {:>9}", "grid", "patches", "LM tokens", "ms", "TFLOPS");
@@ -142,7 +187,7 @@ fn encoder_speed() {
         let patches: Vec<u16> = (0..p * 1536).map(|_| gb_exl3::f16::f64_to_f16(rng.uniform(-1.0, 1.0) as f64)).collect();
         let pre =
             gb_vision::Preprocessed { size: (gw * 16, gh * 16), grid: (1, gh, gw), patches, patch_dim: 1536, pixel_hash: 0 };
-        let mut out = DevBuf::zeroed(p / 4 * vision::OUT_HIDDEN * 2).unwrap();
+        let mut out = DevBuf::zeroed(geom.feature_bytes(p / 4)).unwrap();
         tower.encode(&pre, &mut out, &st).unwrap(); // warm up (cuBLAS handle, caches)
         st.sync().unwrap();
         let mut times = Vec::new();

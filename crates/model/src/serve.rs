@@ -165,8 +165,11 @@ struct QwenEncoder {
 impl ImageEncoder for QwenEncoder {
     fn encode(&mut self, pre: &gb_vision::Preprocessed) -> Result<EncodedImage, ModelError> {
         let tokens = pre.n_patches() / 4;
-        let bytes = tokens
-            .checked_mul(crate::vision::OUT_HIDDEN)
+        let bytes = self
+            .tower
+            .geom
+            .out_hidden
+            .checked_mul(tokens)
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| ModelError::Request("image feature size overflow".into()))?;
         let permit =
@@ -1033,9 +1036,9 @@ pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
     if let Some(slot) = &o.vision {
         let cfg_json = std::fs::read_to_string(o.model_dir.join("config.json")).unwrap_or_default();
         match crate::vision::check_config(&cfg_json) {
-            Ok(()) => {
+            Ok(geom) => {
                 let ph = loadstats::phase_start(Component::Vision);
-                let t = crate::vision::VisionTower::declare(&mut ctx, &pack, o.max_image_tokens * 4)?;
+                let t = crate::vision::VisionTower::declare(&mut ctx, &pack, geom, o.max_image_tokens * 4)?;
                 if serial {
                     loadstats::phase_end(ph);
                 }

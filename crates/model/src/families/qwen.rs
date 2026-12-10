@@ -268,14 +268,16 @@ impl MemoryModel for QwenMemory<'_> {
     /// The tower's scratch (without the EXL3 prefill scratch, ~0.3 GiB, which `docs/VISION.md` measured on top) and the feature
     /// buffer of one largest image. The weights are measured by the loader, not predicted (the tower is EXL3 at 6 bits).
     fn vision(&self) -> Option<VisionMemory> {
-        use crate::vision::{HIDDEN, MLP, OUT_HIDDEN, PATCH_IN};
+        use crate::vision::{HIDDEN, MLP, PATCH_IN};
         let v = self.opts.vision?;
         let patches = v.max_image_tokens as u64 * 4;
         let per_patch = (PATCH_IN * 2 + HIDDEN * 4 + 6 * HIDDEN * 2 + MLP * 2 + 16 + 16 + 72 * 4) as u64;
+        // the merger's output width is this family's `vision_config.out_hidden_size` (5120 for Qwen3.8)
+        let out_hidden = crate::vision::VisionGeom::QWEN38.out_hidden as u64;
         Some(VisionMemory {
             weight_bytes: None,
-            encoder_scratch_bytes: patches * per_patch + v.max_image_tokens as u64 * (OUT_HIDDEN * 4) as u64,
-            feature_bytes_per_image: v.max_image_tokens as u64 * OUT_HIDDEN as u64 * 2,
+            encoder_scratch_bytes: patches * per_patch + v.max_image_tokens as u64 * (out_hidden * 4),
+            feature_bytes_per_image: v.max_image_tokens as u64 * out_hidden * 2,
         })
     }
 }

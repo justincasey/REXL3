@@ -1,7 +1,7 @@
 //! The Qwen3.8 vision tower on the GPU (spec in `docs/VISION.md`, reference ExLlamaV3's `Qwen3VLVisionModel`, MIT).
 //!
 //! `encode` turns one preprocessed image (`gb_vision::Preprocessed`) into the embeddings the language model consumes: one
-//! bf16 row of 5120 per merged 2x2 block of patches. The residual stream is fp32, the GEMMs run through the EXL3 prefill
+//! bf16 row of [`VisionGeom::out_hidden`] per merged 2x2 block of patches. The residual stream is fp32, the GEMMs run through the EXL3 prefill
 //! path (reconstruct W_q, cuBLAS fp16 with fp32 accumulate, bias in the output rotation), attention is the bidirectional
 //! head_dim-72 flash kernel. One image at a time: the output is deterministic for an image but, like every cuBLAS path, is not
 //! row-invariant across batchings.
@@ -21,12 +21,47 @@ pub const HEAD_DIM: usize = 72;
 pub const MLP: usize = 4352;
 pub const PATCH_IN: usize = 3 * 2 * 16 * 16;
 pub const MERGE_IN: usize = HIDDEN * 4;
-pub const OUT_HIDDEN: usize = 5120;
 pub const POS_TABLE: usize = 2304;
 pub const LN_EPS: f32 = 1e-6;
 pub const ROPE_THETA: f32 = 10000.0;
 
-/// An image's encoder output on the device: bf16 `[tokens, 5120]`. Written once by the encoder and only read afterwards (by the
+/// The one tower dimension a pack chooses: the width of the merger's output, i.e. the language model's hidden size that the
+/// image rows are spliced into (`vision_config.out_hidden_size`). Everything else is the Qwen3.8 tower's fixed shape above.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisionGeom {
+    pub out_hidden: usize,
+}
+
+impl VisionGeom {
+    /// The tower shapes built: Qwen3.8-Flash-Next's 5120, its 2560 sibling, and the `qwen4_moe` trunk's 2048.
+    pub const OUT_HIDDENS: [usize; 3] = [2048, 2560, 5120];
+    /// Qwen3.8-Flash-Next's own tower (the `qwen` family's pack).
+    pub const QWEN38: VisionGeom = VisionGeom { out_hidden: 5120 };
+    /// The `qwen4_moe` trunk's tower.
+    pub const QWEN4_MOE: VisionGeom = VisionGeom { out_hidden: 2048 };
+
+    pub fn for_out_hidden(out_hidden: usize) -> Result<Self, ModelError> {
+        if !Self::OUT_HIDDENS.contains(&out_hidden) {
+            return Err(ModelError::Config(format!(
+                "vision_config.out_hidden_size is {out_hidden}, the encoder is built for one of {:?}",
+                Self::OUT_HIDDENS
+            )));
+        }
+        Ok(Self { out_hidden })
+    }
+
+    /// The geometry a pack's `config.json` names, after [`check_config`] has validated the rest of the tower.
+    pub fn from_config(config_json: &str) -> Result<Self, ModelError> {
+        check_config(config_json)
+    }
+
+    /// Device bytes of one image's embeddings (`tokens` merged rows).
+    pub fn feature_bytes(&self, tokens: usize) -> usize {
+        tokens * self.out_hidden * 2
+    }
+}
+
+/// An image's encoder output on the device: bf16 `[tokens, VisionGeom::out_hidden]`. Written once by the encoder and only read afterwards (by the
 /// engine thread's prefill), so sharing it between the encoding thread and the engine thread is sound.
 pub struct ImageFeatures {
     pub buf: DevBuf,
@@ -50,6 +85,8 @@ struct Block {
 }
 
 pub struct VisionTower {
+    /// The merger's output width (the language model's hidden size the image rows splice into).
+    pub geom: VisionGeom,
     patch_w: DevBuf,
     patch_b: DevBuf,
     pos_table: DevBuf,
@@ -110,8 +147,9 @@ fn plain16<'p>(
     Ok(b)
 }
 
-/// The numbers the encoder is written for, checked against the pack's `config.json` so a different tower fails loudly.
-pub fn check_config(config_json: &str) -> Result<(), ModelError> {
+/// The numbers the encoder is written for, checked against the pack's `config.json` so a different tower fails loudly; the
+/// geometry it returns carries the one dimension the pack chooses (the merger's output width).
+pub fn check_config(config_json: &str) -> Result<VisionGeom, ModelError> {
     let v: serde_json::Value = serde_json::from_str(config_json).map_err(|e| ModelError::Config(format!("config.json: {e}")))?;
     let vc = v.get("vision_config").ok_or_else(|| ModelError::Config("config.json has no vision_config".into()))?;
     let get = |k: &str| vc.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
@@ -123,7 +161,6 @@ pub fn check_config(config_json: &str) -> Result<(), ModelError> {
         ("temporal_patch_size", 2),
         ("spatial_merge_size", 2),
         ("num_position_embeddings", POS_TABLE),
-        ("out_hidden_size", OUT_HIDDEN),
     ];
     for (k, want) in checks {
         if get(k) != want {
@@ -133,15 +170,18 @@ pub fn check_config(config_json: &str) -> Result<(), ModelError> {
     if vc.get("deepstack_visual_indexes").and_then(|d| d.as_array()).is_some_and(|d| !d.is_empty()) {
         return Err(ModelError::Config("this tower has DeepStack injections, which the encoder does not implement".into()));
     }
-    Ok(())
+    if get("out_hidden_size") == 0 {
+        return Err(ModelError::Config("vision_config.out_hidden_size is missing".into()));
+    }
+    VisionGeom::for_out_hidden(get("out_hidden_size"))
 }
 
 impl VisionTower {
     /// Load the tower from the target pack in a pipeline of its own. `max_patches` bounds the image size (patches before the
     /// 2x2 merge).
-    pub fn load(pack: &Pack, max_patches: usize) -> Result<Self, ModelError> {
+    pub fn load(pack: &Pack, geom: VisionGeom, max_patches: usize) -> Result<Self, ModelError> {
         let mut ctx = LoadCtx::from_env();
-        let t = Self::declare(&mut ctx, pack, max_patches)?;
+        let t = Self::declare(&mut ctx, pack, geom, max_patches)?;
         ctx.finish()?;
         Ok(t)
     }
@@ -169,7 +209,7 @@ impl VisionTower {
 
     /// Declare the tower's weights against `ctx` and allocate its scratch. The weight buffers hold nothing until
     /// `ctx.finish()` has run.
-    pub fn declare<'p>(ctx: &mut LoadCtx<'p>, pack: &'p Pack, max_patches: usize) -> Result<Self, ModelError> {
+    pub fn declare<'p>(ctx: &mut LoadCtx<'p>, pack: &'p Pack, geom: VisionGeom, max_patches: usize) -> Result<Self, ModelError> {
         if max_patches == 0 || max_patches % 4 != 0 {
             return Err(ModelError::Config("max_patches must be a positive multiple of 4".into()));
         }
@@ -210,7 +250,7 @@ impl VisionTower {
         let merger_norm_w = plain16(ctx, pack, "model.visual.merger.norm.weight", &[HIDDEN], &mut bytes)?;
         let merger_norm_b = plain16(ctx, pack, "model.visual.merger.norm.bias", &[HIDDEN], &mut bytes)?;
         let merger_fc1 = lin(ctx, pack, "model.visual.merger.linear_fc1", MERGE_IN, MERGE_IN, &mut bytes)?;
-        let merger_fc2 = lin(ctx, pack, "model.visual.merger.linear_fc2", MERGE_IN, OUT_HIDDEN, &mut bytes)?;
+        let merger_fc2 = lin(ctx, pack, "model.visual.merger.linear_fc2", MERGE_IN, geom.out_hidden, &mut bytes)?;
 
         let p = max_patches;
         let b0 = &blocks[0];
@@ -221,6 +261,7 @@ impl VisionTower {
             .unwrap_or(0);
         let z = DevBuf::zeroed;
         Ok(Self {
+            geom,
             patch_w,
             patch_b,
             pos_table,
@@ -239,7 +280,7 @@ impl VisionTower {
             att: z(p * HIDDEN * 2)?,
             tmp: z(p * HIDDEN * 2)?,
             mlp: z(p * MLP * 2)?,
-            mout: z(p / 4 * OUT_HIDDEN * 4)?,
+            mout: z(p / 4 * geom.out_hidden * 4)?,
             idx: z(p * 16)?,
             w: z(p * 16)?,
             cs: z(p * 72 * 4)?,
@@ -259,7 +300,7 @@ impl VisionTower {
         .sum()
     }
 
-    /// Encode one image into `out`: bf16 `[n_tokens, 5120]`, one row per merged block of 2x2 patches (the rows that replace the
+    /// Encode one image into `out`: bf16 `[n_tokens, geom.out_hidden]`, one row per merged block of 2x2 patches (the rows that replace the
     /// image's `<|image_pad|>` tokens). Runs on `st` without synchronising.
     pub fn encode(&mut self, pre: &Preprocessed, out: &mut DevBuf, st: &Stream) -> Result<(), ModelError> {
         self.encode_observed(pre, out, st, &mut |_, _, _| {})
@@ -285,7 +326,7 @@ impl VisionTower {
             )));
         }
         let tokens = p / 4;
-        if out.bytes() < tokens * OUT_HIDDEN * 2 {
+        if out.bytes() < self.geom.feature_bytes(tokens) {
             return Err(ModelError::Request("output buffer too small for the image's embeddings".into()));
         }
         let (idx, w) = tables::pos_embed_plan(gh, gw);
@@ -356,7 +397,7 @@ impl VisionTower {
         merger_fc1.forward_prefill(h, mlp, tokens, Dtype::F16, pws, st)?;
         vis::gelu_tanh(mlp, tokens * MERGE_IN, st)?;
         merger_fc2.forward_prefill_io(mlp, mout, tokens, Dtype::F16, Dtype::F32, pws, st)?;
-        vis::f32_to_bf16(mout, out, tokens * OUT_HIDDEN, st)?;
+        vis::f32_to_bf16(mout, out, tokens * self.geom.out_hidden, st)?;
         Ok(())
     }
 }
@@ -365,6 +406,30 @@ impl VisionTower {
 mod tests {
     use super::*;
     use gb_exl3::checkpoint::{Checkpoint, Group};
+
+    fn config_with(out_hidden: usize, deepstack: bool) -> String {
+        format!(
+            r#"{{"vision_config": {{"depth": 27, "hidden_size": 1152, "num_heads": 16, "patch_size": 16,
+                "temporal_patch_size": 2, "spatial_merge_size": 2, "num_position_embeddings": 2304,
+                "out_hidden_size": {out_hidden}, "deepstack_visual_indexes": {}}}}}"#,
+            if deepstack { "[5, 11, 17]" } else { "[]" }
+        )
+    }
+
+    /// The tower's one pack-chosen dimension: the three built widths pass, anything else is refused by name, and a DeepStack
+    /// tower is still refused by the encoder.
+    #[test]
+    fn the_tower_geometry_is_the_packs_out_hidden_and_only_the_built_widths_pass() {
+        for out_hidden in VisionGeom::OUT_HIDDENS {
+            assert_eq!(VisionGeom::from_config(&config_with(out_hidden, false)), Ok(VisionGeom { out_hidden }));
+        }
+        let e = VisionGeom::from_config(&config_with(4096, false)).unwrap_err().to_string();
+        assert!(e.contains("out_hidden_size is 4096") && e.contains("2048"), "{e}");
+        let e = VisionGeom::from_config(&config_with(2048, true)).unwrap_err().to_string();
+        assert!(e.contains("DeepStack"), "{e}");
+        let bad = config_with(2048, false).replace(r#""out_hidden_size": 2048"#, r#""out_hidden_size": 0"#);
+        assert!(VisionGeom::from_config(&bad).unwrap_err().to_string().contains("out_hidden_size is missing"));
+    }
 
     /// A tower linear stored at a half-integer width (odd k2) is refused when the tower is loaded, by its name and width, before anything
     /// is read or allocated: the tower's EXL3 linears run the whole-width prefill path only.
