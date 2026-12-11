@@ -862,3 +862,24 @@ fn a_draft_is_used_with_spec_auto_refused_with_spec_mtp_and_ignored_without_draf
     o.draft_dir = None;
     assert_eq!(draft_dir_of(&o).unwrap(), None);
 }
+
+#[test]
+fn the_round_cost_prices_the_drafter_that_is_served() {
+    // the verify table and the grid it comes from agree, and both rise with rows (a noisy dip would let a policy buy a wider step for less)
+    assert!(STEP_MS.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1), "STEP_MS is a rising table");
+    assert_eq!((STEP_MS[0].0, STEP_MS.last().unwrap().0), (1, 64));
+    let grid = step_grid();
+    assert_eq!(grid.measured().0, 4, "the grid is measured to four streams");
+    assert!(grid.ms(3, 1) < grid.ms(4, 1) && grid.ms(4, 1) < grid.ms(8, 1));
+    // a batch of base rows is cheaper than the same rows of one stream (four base rows: 25.4 ms at four streams, 27.0 at one), and
+    // within a stream count rows still cost
+    assert!(grid.ms(4, 4) < grid.ms(4, 1) && grid.ms(4, 4) < grid.ms(8, 4) && grid.ms(8, 4) <= grid.ms(8, 8));
+    assert!((grid.ms(1, 1) - STEP_MS[0].1).abs() < 1e-9 && (grid.ms(5, 1) - 29.5).abs() < 1e-9, "1 stream is the rows table");
+    // the DFlash2 draft is a 5.5 to 6 ms call whatever its depth; the MTP head is a chain whose cost is the picks asked
+    let dflash = round_cost(DraftKind::Dflash2);
+    assert!((dflash.draft_ms(1, 1) - dflash.draft_ms(1, 7)).abs() < 1e-6, "the block runs its 8 rows at any depth");
+    assert!(dflash.draft_ms(4, 8) > dflash.draft_ms(1, 1) && dflash.draft_ms(4, 8) < 7.0);
+    let mtp = round_cost(DraftKind::Mtp);
+    assert!(mtp.draft_ms(1, 6) > mtp.draft_ms(1, 1) * 3.0, "the head's chain grows with the picks asked");
+    assert!(round_cost(DraftKind::None).draft.is_none());
+}

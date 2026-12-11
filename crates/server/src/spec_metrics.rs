@@ -135,6 +135,26 @@ pub fn render(s: &SpecStats) -> String {
         "Engine-thread wall seconds in each phase of a decode round (draft, verify, commit; plan: a tree round's search and row allocation), by streams in the round.",
         rows,
     );
+    // the verify phase by the window's own shape: the grid a round's cost model is built from (subtract two reads of /metrics to time a workload)
+    let mut rows = Vec::new();
+    for (i, cells) in ph.cell_rounds.iter().enumerate() {
+        for (r, _) in cells.iter().enumerate().filter(|&(_, &n)| n > 0) {
+            rows.push((format!("streams=\"{}\",rows=\"{r}\"", i + 1), format!("{:.6}", ph.verify_cell_ns[i][r] as f64 / 1e9)));
+        }
+    }
+    emit(
+        &mut out,
+        "rexl3_round_verify_seconds_total",
+        "Engine-thread wall seconds of the verify step, by streams and by the rows of the window (every stream's base row and its drafts).",
+        rows,
+    );
+    let mut rows = Vec::new();
+    for (i, cells) in ph.cell_rounds.iter().enumerate() {
+        for (r, &n) in cells.iter().enumerate().filter(|&(_, &n)| n > 0) {
+            rows.push((format!("streams=\"{}\",rows=\"{r}\"", i + 1), n.to_string()));
+        }
+    }
+    emit(&mut out, "rexl3_round_verify_cells_total", "Decode rounds behind each cell of the verify grid.", rows);
     render_trees(&mut out, s);
     out
 }

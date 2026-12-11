@@ -378,6 +378,10 @@ impl MarginTable {
     }
 }
 
+/// The most rows one round's window is binned to in the phase counters: a window holds at most 64 rows, and the last bin takes
+/// anything wider (which no window does).
+pub const MAX_CELL_ROWS: usize = 65;
+
 /// Wall time of a decode round's phases, by how many streams the round ran. Host clocks around the backend calls: the draft and
 /// the verify step each end in a device sync, so these are the milliseconds the engine thread waited for each.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -391,6 +395,11 @@ pub struct PhaseStats {
     pub draft_ns: [u64; MAX_STREAMS],
     pub verify_ns: [u64; MAX_STREAMS],
     pub commit_ns: [u64; MAX_STREAMS],
+    /// The verify phase by `(streams, rows)` in all: the grid a round's cost model is built from. `[streams - 1][rows]`, the rows
+    /// clamped to [`MAX_CELL_ROWS`] - 1.
+    pub verify_cell_ns: [[u64; MAX_CELL_ROWS]; MAX_STREAMS],
+    /// Rounds behind each cell of [`PhaseStats::verify_cell_ns`].
+    pub cell_rounds: [[u64; MAX_CELL_ROWS]; MAX_STREAMS],
     /// Tree rounds only: the host's time between the draft and the verify step (the best-first search, the copy continuation and the row
     /// allocation), which none of the phases above holds.
     pub plan_ns: [u64; MAX_STREAMS],
@@ -405,6 +414,8 @@ impl Default for PhaseStats {
             draft_ns: [0; MAX_STREAMS],
             verify_ns: [0; MAX_STREAMS],
             commit_ns: [0; MAX_STREAMS],
+            verify_cell_ns: [[0; MAX_CELL_ROWS]; MAX_STREAMS],
+            cell_rounds: [[0; MAX_CELL_ROWS]; MAX_STREAMS],
             plan_ns: [0; MAX_STREAMS],
         }
     }
@@ -424,6 +435,9 @@ impl PhaseStats {
         self.draft_ns[i] += draft_ns;
         self.verify_ns[i] += verify_ns;
         self.commit_ns[i] += commit_ns;
+        let r = rows.min(MAX_CELL_ROWS - 1);
+        self.verify_cell_ns[i][r] += verify_ns;
+        self.cell_rounds[i][r] += 1;
     }
     /// Mean milliseconds per round of `n` streams for each phase: (draft, verify, commit); None when no such round ran.
     pub fn mean_ms(&self, n: usize) -> Option<(f64, f64, f64)> {

@@ -21,78 +21,53 @@ use std::path::Path;
 
 const WINDOW_ROWS: usize = super::memory::WINDOW_ROWS;
 /// The verify step by rows of ONE stream, in milliseconds as the engine thread waits for it (`step_verified` wall: the window's graphs,
-/// the commit it folds in, the greedy gather and the readback), for `EngineConfig::cost` (the `legacy` policy's table). MEASURED on the
-/// head (`rexl3_round_rows_*` counters of the server's `/metrics`, the decode screen's six prompts at short context): 28.6 / 32.4 /
-/// 35.9 / 39.2 / 42.7 / 46.1 / 49.8 / 53.0 / 57.4 / 63.5 / 69.7 ms for 1..11 rows. The rows from 16 are the earlier hand-coded table's
-/// (not measured: one-stream rounds stop at 11, and `STEP_GRID` prices several streams' rows).
+/// the commit it folds in, the greedy gather and the readback), for `EngineConfig::cost` (the `legacy` policy's table) and the widest
+/// policy-independent use. MEASURED on the served pack as the delta of `rexl3_round_verify_seconds_total` over a decode run, one stream:
+/// 21.4 / 22.9 / 24.8 / 27.0 / 29.5 ms for 1 to 5 rows (the 1-row cell is rounds no stream drafted in), then about 2.4 ms a row (6 to 8 rows are
+/// extrapolated); the rows from 16 are extrapolated. The table this replaces was measured before the hcx PDL lineage and overstated the
+/// step by 5 to 10 ms a row, which made every policy ask for fewer drafts than the draft was worth.
 pub const STEP_MS: &[(usize, f64)] = &[
-    (1, 28.6),
-    (2, 32.4),
-    (3, 35.9),
-    (4, 39.2),
-    (5, 42.7),
-    (6, 46.1),
-    (7, 49.8),
-    (8, 53.0),
-    (9, 57.4),
-    (10, 63.5),
-    (11, 69.7),
-    (16, 90.0),
-    (32, 130.0),
-    (64, 220.0),
+    (1, 21.4),
+    (2, 22.9),
+    (3, 24.8),
+    (4, 27.0),
+    (5, 29.5),
+    (6, 31.9),
+    (7, 34.3),
+    (8, 36.7),
+    (16, 55.0),
+    (32, 93.0),
+    (64, 170.0),
 ];
 /// The verify step by (streams, total rows) in milliseconds as the engine thread waits for it, for the policies that price a round
-/// (`RoundCost::verify`). MEASURED the same way (`rexl3_round_rows_*` of `/metrics`: the decode screen for one stream, the 2- and
-/// 4-stream concurrency sweeps for the rest, five runs each over 4 policies), the cells with at least four rounds; the few with fewer (a
-/// stream's first rows, 3 streams past 10 rows) are read along their neighbours. A window past 8 rows costs a step more (8 to 9 rows:
-/// +4.4 ms at one stream, +7 to +9 at two or more, the second 8-row tile of the decode kernels), then about 3.5 ms a row at several
-/// streams (up to 6 at one).
-const STEP_GRID: &[(usize, usize, f64)] = &[
-    (1, 1, 28.6),
-    (1, 2, 32.4),
-    (1, 3, 35.9),
-    (1, 4, 39.2),
-    (1, 5, 42.7),
-    (1, 6, 46.1),
-    (1, 7, 49.8),
-    (1, 8, 53.0),
-    (1, 9, 57.4),
-    (1, 10, 63.5),
-    (1, 11, 69.7),
-    (2, 2, 36.0),
-    (2, 3, 40.0),
-    (2, 4, 43.6),
-    (2, 5, 48.0),
-    (2, 6, 49.5),
-    (2, 7, 53.4),
-    (2, 8, 57.2),
-    (2, 9, 64.3),
-    (2, 10, 67.8),
-    (3, 3, 41.5),
-    (3, 4, 46.0),
-    (3, 5, 50.4),
-    (3, 6, 54.9),
-    (3, 7, 57.3),
-    (3, 8, 61.1),
-    (3, 9, 69.8),
-    (3, 10, 73.8),
-    (3, 12, 78.6),
-    (4, 4, 45.0),
-    (4, 5, 50.0),
-    (4, 6, 55.0),
-    (4, 7, 60.0),
-    (4, 8, 62.3),
-    (4, 9, 70.4),
-    (4, 10, 74.8),
-    (4, 11, 77.6),
-    (4, 12, 81.3),
-    (4, 13, 83.9),
-    (4, 14, 87.6),
-    (4, 15, 90.5),
-    (4, 17, 96.5),
-    (4, 18, 100.2),
-    (4, 19, 106.8),
+/// (`RoundCost::verify`). MEASURED the same way as [`STEP_MS`]: one stream over a decode run (`rows` 1 to 5, the cells with at least nine
+/// rounds), and four streams over the concurrency sweep (`rows` 4 to 12, the cells of 7 rounds and up). A 4-stream step of 4 rows costs a
+/// 1-stream step of 3 (25.4 against 24.8), a 4-stream step of 8 rows one of 5 (32.0 against 29.5): the extra sequences' state and commits
+/// are paid on top of the rows, which one stream's table cannot show. Past 8 rows a 4-stream window opens the decode kernels' second 8-row
+/// tile (rows 8 to 9: +8.8 ms), then about 2 ms a row. Interpolated between the two stream counts, extended past the last one by its slope.
+pub const STEP_GRID: &[(usize, usize, f64)] = &[
+    (1, 1, 21.4),
+    (1, 2, 22.9),
+    (1, 3, 24.8),
+    (1, 4, 27.0),
+    (1, 5, 29.5),
+    (1, 6, 31.9),
+    (1, 7, 34.3),
+    (1, 8, 36.7),
+    (4, 4, 25.4),
+    (4, 5, 27.1),
+    (4, 6, 28.8),
+    (4, 7, 30.4),
+    (4, 8, 32.0),
+    (4, 9, 40.8),
+    (4, 10, 42.3),
+    (4, 12, 44.5),
+    (4, 16, 50.0),
 ];
+/// The step grid as the policies read it ([`DraftSpec`](super::spec::DraftSpec) prices a draft round with it).
+pub fn step_grid() -> StepCost {
+    StepCost::from_grid(STEP_GRID.to_vec())
+}
 /// A draft chain of `k` MTP steps for one stream costs `MTP_CHAIN_BASE_MS + 1.2 * k` ms in the draft phase (the catch-up rows, the
 /// replay and the host read, then one head step each). MEASURED: draft-phase wall per round at fixed k = 1..7 (`REXL3_MTP_ADAPT=0
 /// REXL3_MTP_CONF=0`, 1,600 tokens over four prompts): 1.49 / 2.75 / 3.90 / 5.08 / 6.34 / 7.39 / 8.66 ms. A chain of several streams
@@ -102,6 +77,13 @@ const STEP_GRID: &[(usize, usize, f64)] = &[
 const MTP_CHAIN_BASE_MS: f64 = 0.28;
 const MTP_HEAD_MS: &[(usize, f64)] =
     &[(1, 1.2), (2, 2.4), (3, 3.6), (4, 4.8), (5, 6.0), (6, 7.2), (8, 8.6), (12, 10.5), (16, 12.5), (32, 19.0)];
+/// The DFlash2 draft by the sequences that draft in it (ms), MEASURED (`rexl3_round_phase_seconds_total{phase="draft"}`, full head):
+/// 5.7 for one sequence, 5.7 to 6.0 for four. A batched call runs every sequence's 8-row block through the same weights, so more
+/// sequences cost a little, not a multiple: the call is sync-bound (the block's rows and the head over the asked picks are inside it).
+const DFLASH2_DRAFT_MS: &[(usize, f64)] = &[(1, 5.5), (2, 5.6), (3, 5.7), (4, 5.8), (8, 6.0)];
+/// The share of the DFlash2 draft call that its head over the asked rows costs: the measured call is flat in depth (the block runs its 8
+/// rows whatever the depth), so the head is priced as a small constant rather than as a per-row read a planner would chase.
+const DFLASH2_HEAD_MS: &[(usize, f64)] = &[(1, 0.05), (8, 0.05)];
 /// The budget policy a Flash-Next server runs unless `REXL3_SPEC_BUDGET` says otherwise. `plan`: the round is priced BEFORE the chain,
 /// so the streams worth drafting and the picks asked are decided up front -- with the multi-stream chain (one head step carries every
 /// stream's row, so a pick is shared work) that is the fit. MEASURED on this line's 4-stream decode shape (same binary, four rounds after
@@ -112,16 +94,39 @@ const DEFAULT_BUDGET: BudgetPolicy = BudgetPolicy::Plan;
 /// What a round costs, as the engine's budget policies read it (`Engine::with_budget`): the (streams, rows) verify grid above, and the
 /// MTP chain as a draft over its streams and the picks asked. Measured at a short context and not corrected for a longer one (the context
 /// terms are 0): at the lengths the decode screen runs, the attention of the 12 full-attention layers is not what a window waits for.
-pub(super) fn round_cost(mtp: bool) -> RoundCost {
+pub(super) fn round_cost(draft: DraftKind) -> RoundCost {
     let layers: Vec<(usize, f64)> = (1..=4).map(|n| (n, MTP_CHAIN_BASE_MS + 0.2 * (n - 1) as f64)).collect();
+    let draft = match draft {
+        DraftKind::None => None,
+        DraftKind::Mtp => Some(DraftCost::new(layers, MTP_HEAD_MS.to_vec(), 0.0)),
+        // the DFlash2 draft is charged for what it is: a whole 8-row block a sequence through five layers and the target's head,
+        // whatever the depth. Left out (`DraftKind::None` for a draft in service, before) the plan priced a 5.7 ms call at zero and
+        // asked for drafts on streams the draft did not pay for.
+        DraftKind::Dflash2 => Some(DraftCost::new(DFLASH2_DRAFT_MS.to_vec(), DFLASH2_HEAD_MS.to_vec(), 0.0)),
+    };
     RoundCost {
-        verify: StepCost::from_grid(STEP_GRID.to_vec()),
+        verify: step_grid(),
         tree_verify: None,
-        draft: mtp.then(|| DraftCost::new(layers, MTP_HEAD_MS.to_vec(), 0.0)),
+        draft,
         kv_ms_per_token: 0.0,
         kv_pass_ms_per_token: 0.0,
         fixed_ms: 0.0,
     }
+}
+
+/// `REXL3_SPEC_DEPTH`: force every stream that may draft to this many picks, instead of the budget's own allocation (see
+/// `super::spec::pinned_depth`, which holds the arbiter to the same depth). A measurement knob: a round's window then has a shape the
+/// cost grid can be read at, whatever policy runs.
+pub(super) fn round_depth_pin() -> Option<usize> {
+    std::env::var("REXL3_SPEC_DEPTH").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|d| *d > 0).map(|d| d.min(WINDOW_ROWS - 1))
+}
+
+/// Which drafter a round's cost model prices: neither, the pack's MTP head, or the `--draft` DFlash2 draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DraftKind {
+    None,
+    Mtp,
+    Dflash2,
 }
 
 /// Budget from reclaimable MemAvailable, not the smaller CUDA MemFree. The model
@@ -577,15 +582,22 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
             features as f64 / (1 << 20) as f64
         );
     }
-    // the draft joins the model before its snapshot arena (whose slots then keep the draft's window) and before any forward (the taps)
-    if let Some(d) = draft {
-        model.enable_dflash(d.draft, d.weight_bytes, d.sub_head_bytes)?;
-    }
+    // which drafter the round's cost model prices: the pack's MTP head, the --draft DFlash2 draft, or none
+    let dflash2 = draft.is_some();
     let mtp_k = if o.drafting && o.spec.uses_mtp() && model.has_mtp() {
         std::env::var("REXL3_MTP_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(7).min(WINDOW_ROWS - 1)
     } else {
         0
     };
+    let draft_kind = match (mtp_k > 0, dflash2) {
+        (true, _) => DraftKind::Mtp,
+        (false, true) => DraftKind::Dflash2,
+        (false, false) => DraftKind::None,
+    };
+    // the draft joins the model before its snapshot arena (whose slots then keep the draft's window) and before any forward (the taps)
+    if let Some(d) = draft {
+        model.enable_dflash(d.draft, d.weight_bytes, d.sub_head_bytes)?;
+    }
     let mut backend = FlashNextBackend::new(model, o.prefill_chunk, mtp_k);
     if let Some(fingerprint) = fingerprint {
         backend = backend.with_prefix_cache(plan.cache, fingerprint).map_err(|e| {
@@ -616,7 +628,11 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     let policy = crate::costs::budget_policy_from_env(DEFAULT_BUDGET)?;
     let learn = crate::costs::spec_learn_from_env()?;
     boot::fact("spec_budget", format!("{policy:?}").to_lowercase());
-    Ok(engine.with_budget(policy, round_cost(mtp_k > 0)).with_learning(learn))
+    let engine = match round_depth_pin() {
+        Some(d) => engine.with_depth_pin(d),
+        None => engine,
+    };
+    Ok(engine.with_budget(policy, round_cost(draft_kind)).with_learning(learn))
 }
 
 /// The DFlash2 draft directory this boot drafts with: `--draft` when drafting is on. `--spec mtp` names the pack's MTP head, so it is

@@ -64,9 +64,11 @@ pub fn tap_buffer_bytes(rows: usize, hidden: usize) -> u64 {
     (rows * TAPS * hidden * 2) as u64
 }
 
-/// Greedy walks stop paying target verify rows after the first selector margin below two.
-/// Sampled walks stay complete: this cutoff was calibrated only for greedy decoding.
-const GREEDY_MIN_MARGIN: f32 = 2.0;
+/// Greedy walks stop paying target verify rows after the first selector margin below one.
+/// Sampled walks stay complete: this cutoff was calibrated only for greedy decoding. MEASURED with the family's round cost (`spec.rs`):
+/// at 2 the cut costs a token a round on the judged decode sweep (76.8 against 82.6 tok/s at C1, same acceptance per draft, the same
+/// 158-160 tok/s at C4 and the same replies): a pick that leads its runner-up by 1 to 2 is still worth a row where a row costs 2.2 ms.
+const GREEDY_MIN_MARGIN: f32 = 1.0;
 
 /// `REXL3_DFLASH_MARGIN`: the greedy margin below which a draft round stops paying verify rows for the picks behind the first one
 /// (unset or empty: [`GREEDY_MIN_MARGIN`]; `0` keeps every pick the drafter made). The block runs whole either way, so a cut only
@@ -425,16 +427,19 @@ mod margin_tests {
 
     #[test]
     fn margin_truncation_is_automatic_for_greedy_and_sampled_walks_stay_complete() {
-        let p = Picked { tokens: vec![10, 11, 12, 13], score: vec![0.0; 4], margin: vec![8.0, 1.0, 7.0, 0.0], lattice: None };
+        let p = Picked { tokens: vec![10, 11, 12, 13], score: vec![0.0; 4], margin: vec![8.0, 0.5, 7.0, 0.0], lattice: None };
         let greedy = Sampling { temperature: 0.0, ..Sampling::default() };
         let sampled = Sampling { temperature: 1.0, ..Sampling::default() };
         assert_eq!(truncate_low_margin(p.clone(), greedy).tokens, vec![10, 11]);
         assert_eq!(truncate_low_margin(p, sampled).tokens, vec![10, 11, 12, 13]);
+        // the greedy floor is one: a pick that leads by exactly one is still verified
+        let p = Picked { tokens: vec![10, 11], score: vec![0.0; 2], margin: vec![1.0, 1.0], lattice: None };
+        assert_eq!(truncate_low_margin(p, greedy).tokens, vec![10, 11]);
     }
 
     #[test]
     fn a_greedy_walk_always_keeps_its_first_draft() {
-        let p = Picked { tokens: vec![10, 11], score: vec![0.0; 2], margin: vec![1.0, 0.0], lattice: None };
+        let p = Picked { tokens: vec![10, 11], score: vec![0.0; 2], margin: vec![0.5, 0.0], lattice: None };
         let greedy = Sampling { temperature: 0.0, ..Sampling::default() };
         assert_eq!(truncate_low_margin(p, greedy).tokens, vec![10]);
     }

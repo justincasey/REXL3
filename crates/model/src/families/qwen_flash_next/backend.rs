@@ -674,7 +674,7 @@ impl<M: FlashNextRuntime> FlashNextBackend<M> {
             for r in reqs {
                 s.on_step(r.slot, r.tokens.len());
             }
-            s.cost.observe_window(rows, ms);
+            s.cost.observe_window(reqs.len(), rows, ms);
         }
     }
 
@@ -686,7 +686,7 @@ impl<M: FlashNextRuntime> FlashNextBackend<M> {
         let mut out: Vec<Option<Proposal>> = vec![None; reqs.len()];
         let ready: Vec<bool> = reqs.iter().map(|r| r.max > 0 && self.m.dflash_ready(r.slot, r.tokens.len())).collect();
         let FlashNextBackend { spec, .. } = self;
-        let spec = spec.get_or_insert_with(|| DraftSpec::new(super::engine::STEP_MS));
+        let spec = spec.get_or_insert_with(|| DraftSpec::new(super::engine::step_grid()));
         let picks = spec.choose(&reqs.iter().zip(&ready).map(|(r, &ok)| (r.slot, r.tokens, r.max, ok)).collect::<Vec<_>>());
         let asked: Vec<usize> = (0..reqs.len()).filter(|&i| matches!(picks[i], Pick::Draft(_))).collect();
         let mut drafted: Vec<Vec<u32>> = vec![Vec::new(); reqs.len()];

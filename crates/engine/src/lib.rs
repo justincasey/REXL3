@@ -918,6 +918,9 @@ pub struct Engine<B: Backend> {
     prefix: Option<PrefixState>,
     /// Clip drafts at a reasoning budget's index (on unless a test turns it off to prove the commit-time rule alone).
     budget_clip: bool,
+    /// A depth every stream that may draft is asked for (`REXL3_SPEC_DEPTH`, a measurement of a fixed verify width); `None` lets the
+    /// policy allocate the picks.
+    depth_pin: Option<usize>,
     budget_stats: BudgetStats,
 }
 
@@ -991,6 +994,7 @@ impl<B: Backend> Engine<B> {
             spec: SpecStats::default(),
             prefix: None,
             budget_clip: true,
+            depth_pin: None,
             budget_stats: BudgetStats::default(),
         }
     }
@@ -1013,6 +1017,13 @@ impl<B: Backend> Engine<B> {
     pub fn with_budget(mut self, policy: BudgetPolicy, cost: RoundCost) -> Self {
         self.policy = policy;
         self.round_cost = cost;
+        self
+    }
+
+    /// Ask every stream that may draft for exactly `depth` picks, whatever the policy allocates (a fixed verify width: a measurement).
+    /// `0` restores the policy's own allocation.
+    pub fn with_depth_pin(mut self, depth: usize) -> Self {
+        self.depth_pin = (depth > 0).then_some(depth.min(self.cfg.max_rows.saturating_sub(1)).max(1));
         self
     }
 
@@ -2053,6 +2064,11 @@ impl<B: Backend> Engine<B> {
             }
         } else {
             maxes.clone()
+        };
+        // a pinned depth (`REXL3_SPEC_DEPTH`) overrides the plan: every stream that may draft is asked for exactly that many picks
+        let ask_max: Vec<usize> = match self.depth_pin {
+            Some(d) => maxes.iter().map(|&m| m.min(d)).collect(),
+            None => ask_max,
         };
         // one backend call for every sequence that wants drafts, so a drafter that batches reads its weights once
         let asks: Vec<usize> = (0..self.active.len()).filter(|&i| ask_max[i] > 0).collect();
