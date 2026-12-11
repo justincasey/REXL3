@@ -786,6 +786,9 @@ fn mtp_snapshot_layout_offsets_cover_exactly_the_mtp_row_and_pool() {
         eos_token_id: 151645,
         mtp_layers: 1,
         quant_method: "exl3".into(),
+        mrope_section: None,
+        mrope_interleaved: false,
+        vision: None,
     };
     let no_mtp = Layout::from_config(&cfg, false);
     let mtp = Layout::from_config(&cfg, true);

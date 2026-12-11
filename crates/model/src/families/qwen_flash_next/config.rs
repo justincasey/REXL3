@@ -11,11 +11,18 @@
 //! [`FlashNextConfig::fmoe_kc`], never from a module constant.
 
 use crate::family::{Ffn, LayerSpec, Mixer, Residual};
+use crate::vision::{self, VisionGeom};
 use gb_cuda::attention::AttnShape;
 use gb_cuda::fmoe;
 use gb_cuda::gdn::GdnShape;
 use serde_json::Value;
 use std::path::Path;
+
+/// The tower's MLP width as this pack stores it (the config's `intermediate_size`; the encoder runs exactly this width).
+pub const VISION_MLP: usize = 4304;
+/// The interleaved M-RoPE sections the attention kernel implements, as a share of the 32 frequency pairs: H occupies the pairs below 33,
+/// W those below 30 (`csrc/glue.cu`, `attn_prep_k`).
+pub const MROPE_SECTION: [usize; 3] = [11, 11, 10];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlashNextConfig {
@@ -61,6 +68,77 @@ pub struct FlashNextConfig {
     // drafting
     pub mtp_layers: usize,
     pub quant_method: String,
+    // interleaved M-RoPE (the text config's `rope_parameters`; required by a pack with a vision tower)
+    pub mrope_section: Option<[usize; 3]>,
+    pub mrope_interleaved: bool,
+    /// The vision tower, when the pack carries a complete `vision_config` and the four placeholder ids.
+    pub vision: Option<FlashNextVision>,
+}
+
+/// The vision tower of a Flash-Next pack (`vision_config`) and the placeholder ids that place its rows in a prompt. Parsed as the pack
+/// states them; [`FlashNextConfig::check_shapes`] refuses a tower the encoder (`families::qwen_flash_next::vision`) does not implement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlashNextVision {
+    pub depth: usize,
+    pub hidden: usize,
+    pub heads: usize,
+    /// MLP width as stored (the Qwen3.8 tower's 4304 at hidden 1152).
+    pub intermediate: usize,
+    pub pos_embeddings: usize,
+    /// Width of the rows the merger hands the language model: the text hidden size (`vision_config.out_hidden_size`).
+    pub out_hidden: usize,
+    pub patch_size: usize,
+    pub temporal_patch_size: usize,
+    pub merge_size: usize,
+    /// The blocks that inject their output into the decoder stack (the encoder implements none).
+    pub deepstack: Vec<usize>,
+    pub image_token_id: u32,
+    pub video_token_id: u32,
+    pub vision_start_token_id: u32,
+    pub vision_end_token_id: u32,
+}
+
+/// The tower's numbers from `vision_config` and the four placeholder ids from the root, every key named when it is missing.
+fn vision_config(root: &Value) -> Result<FlashNextVision, String> {
+    let v = root.get("vision_config").ok_or("config.json: vision_config is missing")?;
+    let u = |k: &str| -> Result<usize, String> {
+        v.get(k)
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize)
+            .ok_or_else(|| format!("config.json: vision_config.{k} is missing or not an integer"))
+    };
+    let id = |k: &str| -> Result<u32, String> {
+        root.get(k)
+            .and_then(|x| x.as_u64())
+            .map(|x| x as u32)
+            .ok_or_else(|| format!("config.json: {k} is missing or not an integer"))
+    };
+    let deepstack = v
+        .get("deepstack_visual_indexes")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .map(|x| x.as_u64().map(|v| v as usize).ok_or("config.json: deepstack_visual_indexes holds a non-integer".to_string()))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .ok_or("config.json: vision_config.deepstack_visual_indexes is missing")?;
+    Ok(FlashNextVision {
+        depth: u("depth")?,
+        hidden: u("hidden_size")?,
+        heads: u("num_heads")?,
+        intermediate: u("intermediate_size")?,
+        pos_embeddings: u("num_position_embeddings")?,
+        out_hidden: u("out_hidden_size")?,
+        patch_size: u("patch_size")?,
+        temporal_patch_size: u("temporal_patch_size")?,
+        merge_size: u("spatial_merge_size")?,
+        deepstack,
+        image_token_id: id("image_token_id")?,
+        video_token_id: id("video_token_id")?,
+        vision_start_token_id: id("vision_start_token_id")?,
+        vision_end_token_id: id("vision_end_token_id")?,
+    })
 }
 
 impl FlashNextConfig {
@@ -113,6 +191,23 @@ impl FlashNextConfig {
             .and_then(|v| v.as_str())
             .unwrap_or("none")
             .to_string();
+        // interleaved M-RoPE: the text config states it; a pack without it is text-only (its attention kernel takes one position a row)
+        let mrope_section = match rope.get("mrope_section") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let a = v.as_array().ok_or("config.json: rope_parameters.mrope_section is not a list")?;
+                let xs: Vec<usize> = a
+                    .iter()
+                    .map(|x| x.as_u64().map(|v| v as usize).ok_or("config.json: mrope_section holds a non-integer".to_string()))
+                    .collect::<Result<_, _>>()?;
+                match xs[..] {
+                    [t, h, w] => Some([t, h, w]),
+                    _ => return Err(format!("config.json: rope_parameters.mrope_section has {} entries, a 3-axis section needs 3", xs.len())),
+                }
+            }
+        };
+        let mrope_interleaved = rope.get("mrope_interleaved").and_then(|v| v.as_bool()).unwrap_or(false);
+        let vision = root.get("vision_config").map(|_| vision_config(root)).transpose()?;
         Ok(Self {
             hidden: u("hidden_size")?,
             layers: u("num_hidden_layers")?,
@@ -149,7 +244,15 @@ impl FlashNextConfig {
             eos_token_id,
             mtp_layers: t.get("mtp_num_hidden_layers").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
             quant_method,
+            mrope_section,
+            mrope_interleaved,
+            vision,
         })
+    }
+
+    /// The encoder's geometry for this pack's tower (the merger's output width); `None` without a `vision_config`.
+    pub fn vision_geom(&self) -> Option<VisionGeom> {
+        self.vision.as_ref().and_then(|v| VisionGeom::for_out_hidden(v.out_hidden).ok())
     }
 
     pub fn full_layers(&self) -> usize {
@@ -298,10 +401,72 @@ impl FlashNextConfig {
         if self.fmoe_kc().is_none() {
             bad.push(format!("hidden_size {} (no valid FrostMoE chunk count)", self.hidden));
         }
+        self.check_vision(&mut bad);
         if bad.is_empty() {
             Ok(())
         } else {
             Err(format!("Qwen3.8-Flash-Next pack not supported: {}", bad.join("; ")))
+        }
+    }
+
+    /// The vision tower's numbers against the encoder's (`super::vision`) and the placeholder ids against the vocabulary: a pack with a
+    /// tower this build cannot encode, or a placeholder it cannot place, is refused by name before a weight is read.
+    fn check_vision(&self, bad: &mut Vec<String>) {
+        let Some(v) = &self.vision else { return };
+        let mut want = |name: &str, got: usize, exp: usize| {
+            if got != exp {
+                bad.push(format!("vision_config.{name} {got} (the encoder implements {exp})"));
+            }
+        };
+        want("depth", v.depth, vision::DEPTH);
+        want("hidden_size", v.hidden, vision::HIDDEN);
+        want("num_heads", v.heads, vision::HEADS);
+        want("intermediate_size", v.intermediate, VISION_MLP);
+        want("num_position_embeddings", v.pos_embeddings, vision::POS_TABLE);
+        want("patch_size", v.patch_size, 16);
+        want("temporal_patch_size", v.temporal_patch_size, 2);
+        want("spatial_merge_size", v.merge_size, 2);
+        // the rows splice into the trunk's residual stream: the merger's width is the text hidden size, and the encoder is built for it
+        if v.out_hidden != self.hidden {
+            bad.push(format!(
+                "vision_config.out_hidden_size {} (the trunk's hidden_size is {})",
+                v.out_hidden, self.hidden
+            ));
+        }
+        if let Err(e) = VisionGeom::for_out_hidden(v.out_hidden) {
+            bad.push(e.to_string());
+        }
+        if !v.deepstack.is_empty() {
+            bad.push(format!("vision_config.deepstack_visual_indexes {:?} (the encoder has no DeepStack injection)", v.deepstack));
+        }
+        // the four ids a prompt is laid out with: inside the vocabulary and apart from each other
+        let ids = [("image_token_id", v.image_token_id), ("video_token_id", v.video_token_id),
+                   ("vision_start_token_id", v.vision_start_token_id), ("vision_end_token_id", v.vision_end_token_id)];
+        for (name, id) in ids {
+            if id as usize >= self.vocab {
+                bad.push(format!("{name} {id} (beyond the vocabulary of {})", self.vocab));
+            }
+        }
+        for i in 0..ids.len() {
+            for j in i + 1..ids.len() {
+                if ids[i].1 == ids[j].1 {
+                    bad.push(format!("{} and {} are both {}", ids[i].0, ids[j].0, ids[i].1));
+                }
+            }
+        }
+        // interleaved M-RoPE with the sections the attention kernel implements (11 frequency pairs on each of H and W out of 32)
+        match self.mrope_section {
+            None => bad.push("rope_parameters.mrope_section is missing (a pack with images needs interleaved M-RoPE)".into()),
+            Some(s) if s != MROPE_SECTION => {
+                bad.push(format!("rope_parameters.mrope_section {s:?} (the attention kernel implements {MROPE_SECTION:?})"))
+            }
+            Some(_) => {}
+        }
+        if !self.mrope_interleaved {
+            bad.push("rope_parameters.mrope_interleaved is not set (the attention kernel implements the interleaved layout)".into());
+        }
+        if self.rotary_dim != 64 {
+            bad.push(format!("rotary dims {} (the M-RoPE path implements 64)", self.rotary_dim));
         }
     }
 }
@@ -320,6 +485,7 @@ pub(crate) mod tests {
     /// from the committed config, so the memory and model tests evaluate the real second shape as well.
     pub(crate) fn qwen4_moe() -> FlashNextConfig {
         let mut v: Value = serde_json::from_str(FLASH_NEXT_CONFIG).unwrap();
+        v["vision_config"]["out_hidden_size"] = serde_json::json!(2048);
         let t = v["text_config"].as_object_mut().unwrap();
         t.insert("hidden_size".into(), serde_json::json!(2048));
         t.insert("num_hidden_layers".into(), serde_json::json!(40));
@@ -387,6 +553,102 @@ pub(crate) mod tests {
             let e = FlashNextConfig::from_json(&v).unwrap().check_shapes().unwrap_err();
             assert!(e.contains(word), "{key}: {e}");
         }
+    }
+
+    /// The tower and the placeholder ids, as the packs state them: `qwen4_exp`'s 2,560-wide tower and the sibling's 2,048 one, the four
+    /// ids, and interleaved M-RoPE sections 11/11/10 over 64 rotary dims.
+    #[test]
+    fn the_vision_tower_parses_with_its_placeholder_ids_and_mrope_sections() {
+        let c = real();
+        let v = c.vision.as_ref().expect("the committed config has a tower");
+        assert_eq!((v.depth, v.hidden, v.heads), (27, 1152, 16));
+        assert_eq!((v.intermediate, v.pos_embeddings, v.out_hidden), (4304, 2304, 2560));
+        assert_eq!((v.patch_size, v.temporal_patch_size, v.merge_size), (16, 2, 2));
+        assert!(v.deepstack.is_empty());
+        assert_eq!((v.image_token_id, v.video_token_id), (248_056, 248_057));
+        assert_eq!((v.vision_start_token_id, v.vision_end_token_id), (248_053, 248_054));
+        assert_eq!((c.mrope_section, c.mrope_interleaved), (Some([11, 11, 10]), true));
+        assert_eq!(c.vision_geom(), Some(VisionGeom::for_out_hidden(2560).unwrap()));
+        c.check_shapes().unwrap();
+        let s = super::super::vision_spec(&qwen4_moe()).unwrap();
+        assert_eq!((s.tower, s.out_hidden, s.image_token_id), ("vision_flash_next", 2048, 248_056));
+    }
+
+    /// A tower the encoder does not implement, a merger width the trunk does not have, a missing id, a DeepStack pack and a pack whose
+    /// RoPE is not the interleaved 11/11/10 the attention kernel runs are each refused by name.
+    #[test]
+    fn a_vision_tower_the_encoder_cannot_run_is_refused_by_name() {
+        let cases: Vec<(&str, Box<dyn Fn(&mut Value)>, &str)> = vec![
+            ("depth", Box::new(|v: &mut Value| v["vision_config"]["depth"] = serde_json::json!(32)), "vision_config.depth 32"),
+            (
+                "out_hidden_size",
+                Box::new(|v: &mut Value| v["vision_config"]["out_hidden_size"] = serde_json::json!(4096)),
+                "out_hidden_size 4096",
+            ),
+            (
+                "intermediate_size",
+                Box::new(|v: &mut Value| v["vision_config"]["intermediate_size"] = serde_json::json!(4352)),
+                "vision_config.intermediate_size 4352",
+            ),
+            (
+                "deepstack",
+                Box::new(|v: &mut Value| v["vision_config"]["deepstack_visual_indexes"] = serde_json::json!([5, 11, 17])),
+                "DeepStack",
+            ),
+            (
+                "image_token_id",
+                Box::new(|v: &mut Value| {
+                v.as_object_mut().unwrap().remove("image_token_id");
+            }),
+                "image_token_id",
+            ),
+            (
+                "shared id",
+                Box::new(|v: &mut Value| v["video_token_id"] = serde_json::json!(248_056)),
+                "video_token_id",
+            ),
+            (
+                "mrope_section",
+                Box::new(|v: &mut Value| v["text_config"]["rope_parameters"]["mrope_section"] = serde_json::json!([8, 12, 12])),
+                "mrope_section [8, 12, 12]",
+            ),
+            (
+                "not interleaved",
+                Box::new(|v: &mut Value| v["text_config"]["rope_parameters"]["mrope_interleaved"] = serde_json::json!(false)),
+                "mrope_interleaved",
+            ),
+            (
+                "missing section",
+                Box::new(|v: &mut Value| {
+                    v["text_config"]["rope_parameters"].as_object_mut().unwrap().remove("mrope_section");
+                }),
+                "mrope_section is missing",
+            ),
+        ];
+        for (name, edit, word) in cases {
+            let mut v: Value = serde_json::from_str(FLASH_NEXT_CONFIG).unwrap();
+            edit(&mut v);
+            let e = match FlashNextConfig::from_json(&v) {
+                Ok(c) => c.check_shapes().err().unwrap_or_default(),
+                Err(e) => e,
+            };
+            assert!(e.contains(word), "{name}: {e}");
+        }
+    }
+
+    /// A pack without `vision_config` (and without the placeholder ids) is a text-only pack: no tower, and nothing in the text path
+    /// depends on the section.
+    #[test]
+    fn a_pack_without_a_tower_has_no_vision_component() {
+        let mut v: Value = serde_json::from_str(FLASH_NEXT_CONFIG).unwrap();
+        let root = v.as_object_mut().unwrap();
+        root.remove("vision_config");
+        for k in ["image_token_id", "video_token_id", "vision_start_token_id", "vision_end_token_id"] {
+            root.remove(k);
+        }
+        let c = FlashNextConfig::from_json(&v).unwrap();
+        assert!(c.vision.is_none() && c.vision_geom().is_none());
+        c.check_shapes().unwrap();
     }
 
     #[test]

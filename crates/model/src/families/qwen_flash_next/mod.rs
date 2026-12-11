@@ -1,7 +1,7 @@
 //! Qwen3.8-Flash-Next (`Qwen4ExpForConditionalGeneration`): text forward, MTP and prefix cache.
 //!
-//! The text components are built; the vision tower is not. `unbuilt_vision` refuses images
-//! at preflight, while the text engine can start. GPU correctness is gated separately.
+//! The text components are built; the vision tower (`families::qwen_flash_next::vision`) is built too: the plan declares it and the
+//! server commits image requests only through it. GPU correctness is gated separately.
 
 pub mod backend;
 pub mod config;
@@ -33,6 +33,19 @@ pub const REQUIRED: &[&str] =
 pub struct FlashNextFamily;
 
 impl ModelFamily for FlashNextFamily {
+    /// The pack's `preprocessor_config.json`, refused unless it is the smart-resize pipeline the encoder is written for.
+    fn image_preprocessor(
+        &self,
+        dir: &Path,
+        _o: &crate::serve::ServeOptions,
+    ) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, ModelError> {
+        let cfg = FlashNextConfig::from_dir(dir).map_err(ModelError::Config)?;
+        if cfg.vision.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(std::sync::Arc::new(preprocessing(dir)?)))
+    }
+
     fn id(&self) -> &'static str {
         "qwen_flash_next"
     }
@@ -54,9 +67,7 @@ impl ModelFamily for FlashNextFamily {
             required.push("mtp_flash_next");
             drafters.insert(0, "mtp");
         }
-        let vision = vision_spec(&root);
-        // Vision is optional: preflight refuses image input via unbuilt_vision,
-        // while a text-only request may start this engine.
+        let vision = vision_spec(&cfg);
         Ok(FamilyPlan {
             family: self.id(),
             dir: dir.to_path_buf(),
@@ -88,21 +99,83 @@ fn read_config(dir: &Path) -> Result<Value, FamilyError> {
     serde_json::from_str(&text).map_err(|e| FamilyError::Config(format!("config.json: {e}")))
 }
 
-/// The vision component from `vision_config`, when the pack has a complete one (the tower is not built: a server asked for
-/// images refuses by naming it).
-fn vision_spec(root: &Value) -> Option<VisionSpec> {
-    let v = root.get("vision_config")?;
-    let get = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|x| x as usize);
-    let image = root.get("image_token_id").and_then(|x| x.as_u64())?;
+/// The most language-model tokens one image may take (the tower's workspace is sized for it, the server's `--max-image-tokens` lowers
+/// it): the server's long-standing cap for this tower (`docs/VISION.md`).
+pub const MAX_IMAGE_TOKENS: usize = 4096;
+
+/// The vision component of a pack the probe has already validated: the tower's name and the numbers a prompt's image placeholders are
+/// laid out with (`check_shapes` refused everything the encoder cannot run).
+fn vision_spec(cfg: &FlashNextConfig) -> Option<VisionSpec> {
+    let v = cfg.vision.as_ref()?;
     Some(VisionSpec {
         tower: "vision_flash_next",
-        patch_size: get("patch_size")?,
-        merge_size: get("spatial_merge_size")?,
-        temporal_patch_size: get("temporal_patch_size")?,
-        out_hidden: get("out_hidden_size")?,
-        image_token_id: image as u32,
-        max_image_tokens: 4096,
+        patch_size: v.patch_size,
+        merge_size: v.merge_size,
+        temporal_patch_size: v.temporal_patch_size,
+        out_hidden: v.out_hidden,
+        image_token_id: v.image_token_id,
+        max_image_tokens: MAX_IMAGE_TOKENS,
     })
+}
+
+/// The image preprocessing of a pack folder: the pack's `preprocessor_config.json`, every number of which decides the tower's input, so a
+/// file the encoder was not validated on is refused by name rather than reinterpreted.
+pub fn preprocessing(dir: &Path) -> Result<gb_vision::Preprocessing, ModelError> {
+    let path = dir.join("preprocessor_config.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| ModelError::Config(format!("{}: {e}", path.display())))?;
+    let json: Value = serde_json::from_str(&text).map_err(|e| ModelError::Config(format!("{}: {e}", path.display())))?;
+    let u = |at: &Value, k: &str| -> Result<usize, ModelError> {
+        at.get(k)
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize)
+            .ok_or_else(|| ModelError::Config(format!("{}: {k} is missing or not an integer", path.display())))
+    };
+    let size = json.get("size").ok_or_else(|| ModelError::Config(format!("{}: size is missing", path.display())))?;
+    let triple = |k: &str| -> Result<[f32; 3], ModelError> {
+        let a = json
+            .get(k)
+            .and_then(|x| x.as_array())
+            .filter(|a| a.len() == 3)
+            .ok_or_else(|| ModelError::Config(format!("{}: {k} is not a list of 3", path.display())))?;
+        let mut out = [0f32; 3];
+        for (o, x) in out.iter_mut().zip(a) {
+            *o = x.as_f64().ok_or_else(|| ModelError::Config(format!("{}: {k} holds a non-number", path.display())))? as f32;
+        }
+        Ok(out)
+    };
+    let p = gb_vision::Preprocessing {
+        patch_size: u(&json, "patch_size")?,
+        temporal_patch_size: u(&json, "temporal_patch_size")?,
+        merge_size: u(&json, "merge_size")?,
+        min_pixels: u(size, "shortest_edge")?,
+        max_pixels: u(size, "longest_edge")?,
+        mean: triple("image_mean")?,
+        std: triple("image_std")?,
+    };
+    // the encoder's one pipeline: patch 16, two-frame tubelet, 2x2 merge, 65,536 to 16,777,216 pixels, mean = std = 0.5
+    let want = gb_vision::Preprocessing::qwen38();
+    if p != want {
+        return Err(ModelError::Config(format!(
+            "{}: {{patch_size {}, temporal_patch_size {}, merge_size {}, pixels {}-{}, mean {:?}, std {:?}}}; the Flash-Next tower \
+             is built for {{patch_size {}, temporal_patch_size {}, merge_size {}, pixels {}-{}, mean {:?}, std {:?}}}",
+            path.display(),
+            p.patch_size,
+            p.temporal_patch_size,
+            p.merge_size,
+            p.min_pixels,
+            p.max_pixels,
+            p.mean,
+            p.std,
+            want.patch_size,
+            want.temporal_patch_size,
+            want.merge_size,
+            want.min_pixels,
+            want.max_pixels,
+            want.mean,
+            want.std
+        )));
+    }
+    Ok(p)
 }
 
 /// The memory model of a Flash-Next pack, ready to be evaluated at any serving settings.
@@ -155,6 +228,45 @@ mod tests {
             Ok(_) => panic!("built with unsupported window width"),
         };
         assert!(e.contains("--window-rows"), "{e}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The pack's `preprocessor_config.json` is the encoder's pipeline (the reason `qwen38()` exists): the file the packs ship parses to
+    /// it, and a file at another merge or another pixel range is refused by name rather than reinterpreted.
+    #[test]
+    fn the_packs_preprocessor_config_is_the_pipeline_the_encoder_is_written_for() {
+        let dir = dir_with("prep", FLASH_NEXT_CONFIG);
+        let file = |v: serde_json::Value| std::fs::write(dir.join("preprocessor_config.json"), v.to_string()).unwrap();
+        let pack = serde_json::json!({
+            "size": {"longest_edge": 16_777_216u64, "shortest_edge": 65_536u64},
+            "patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+            "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+        });
+        file(pack.clone());
+        assert_eq!(preprocessing(&dir).unwrap(), gb_vision::Preprocessing::qwen38());
+        // the family hands it to the server as this pack's image preprocessing
+        let pp = FlashNextFamily.image_preprocessor(&dir, &crate::serve::ServeOptions::new(dir.clone())).unwrap();
+        assert_eq!(pp.map(|p| p.id()), Some("qwen3.8-vl-v1:p16m2t2:px65536-16777216:mean3f000000,3f000000,3f000000:std3f000000,3f000000,3f000000".to_string()));
+        for (name, edit, word) in [
+            ("merge_size", 4usize, "merge_size 4"),
+            ("patch_size", 14, "patch_size 14"),
+        ] {
+            let mut v = pack.clone();
+            v[name] = serde_json::json!(edit);
+            file(v);
+            let e = preprocessing(&dir).unwrap_err().to_string();
+            assert!(e.contains(word), "{name}: {e}");
+        }
+        let mut v = pack.clone();
+        v["size"]["shortest_edge"] = serde_json::json!(4_096u64);
+        file(v);
+        let e = preprocessing(&dir).unwrap_err().to_string();
+        assert!(e.contains("pixels 4096-16777216"), "{e}");
+        // a pack with no tower has no image preprocessing
+        let mut cfg: Value = serde_json::from_str(FLASH_NEXT_CONFIG).unwrap();
+        cfg.as_object_mut().unwrap().remove("vision_config");
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        assert!(FlashNextFamily.image_preprocessor(&dir, &crate::serve::ServeOptions::new(dir.clone())).unwrap().is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

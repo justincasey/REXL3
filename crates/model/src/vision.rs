@@ -421,7 +421,10 @@ mod tests {
     #[test]
     fn the_tower_geometry_is_the_packs_out_hidden_and_only_the_built_widths_pass() {
         for out_hidden in VisionGeom::OUT_HIDDENS {
-            assert_eq!(VisionGeom::from_config(&config_with(out_hidden, false)), Ok(VisionGeom { out_hidden }));
+            assert_eq!(
+                VisionGeom::from_config(&config_with(out_hidden, false)).map_err(|e| e.to_string()),
+                Ok(VisionGeom { out_hidden })
+            );
         }
         let e = VisionGeom::from_config(&config_with(4096, false)).unwrap_err().to_string();
         assert!(e.contains("out_hidden_size is 4096") && e.contains("2048"), "{e}");
