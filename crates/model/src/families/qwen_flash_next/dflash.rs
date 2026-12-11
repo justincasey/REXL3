@@ -67,11 +67,15 @@ mod tests {
         assert_eq!(TAP_LAYERS, [5, 15, 25, 35, 45]);
         assert_eq!((0..48).filter_map(|l| tap_of_in(&TAP_LAYERS, l)).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
         assert_eq!((tap_of_in(&TAP_LAYERS, 5), tap_of_in(&TAP_LAYERS, 45), tap_of_in(&TAP_LAYERS, 47)), (Some(0), Some(4), None));
-        // the qwen4_moe draft taps its own layers, not the Qwen3.8 draft's
+        // the qwen4_moe draft taps its own layers, not the Qwen3.8 draft's: the geometry names the target layers and `tap_of_in` maps each
+        // to its place in the draft's fc order (so every geometry maps to 0..n whichever layers it names)
+        assert_eq!(DraftGeom::FLASH_NEXT_QWEN4_MOE.tap_layers, [19, 23, 27, 31, 35]);
         assert_eq!(
             (0..48).filter_map(|l| tap_of_in(&DraftGeom::FLASH_NEXT_QWEN4_MOE.tap_layers, l)).collect::<Vec<_>>(),
-            vec![19, 23, 27, 31, 35]
+            vec![0, 1, 2, 3, 4]
         );
+        assert_eq!((tap_of_in(&DraftGeom::FLASH_NEXT_QWEN4_MOE.tap_layers, 19), tap_of_in(&DraftGeom::FLASH_NEXT_QWEN4_MOE.tap_layers, 35)),
+            (Some(0), Some(4)));
     }
 
     /// Our 4.00 bpw quantization (`REXL3_FN_DRAFT_DIR`, CPU, headers only) for the shipped target's config: accepted on its structure

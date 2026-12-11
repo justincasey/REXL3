@@ -3,7 +3,7 @@
 //! checks this model against its real allocations, as GLM's does (`families/glm/alloc.rs`).
 
 use super::config::FlashNextConfig;
-use crate::memory::MemoryOptions;
+use crate::memory::{MemoryOptions, VisionOptions};
 use gb_sched::{KvLayerClass, KvLayout, KvPlane, MemoryError, MemoryModel, MemoryProfile, StepShape, VisionMemory};
 
 /// Tokens of a KV page (the paged cache the attention, the QSA pool plane and the MTP layer share).
@@ -183,6 +183,28 @@ mod tests {
 
     fn opts() -> MemoryOptions {
         MemoryOptions { mtp: true, vision: None, ..MemoryOptions::serving_defaults() }
+    }
+
+    /// The tower's pricing: the pack's weights, one encode's workspace at the image token cap, and one image's features, priced only when
+    /// the server asks for images and the pack carries a tower.
+    #[test]
+    fn the_vision_tower_is_priced_only_for_a_pack_with_one_and_a_server_asking_for_images() {
+        let c = real();
+        let off = memory_profile(&c, &opts()).unwrap();
+        assert!(off.vision().is_none());
+        assert_eq!(off.vision_reserve_bytes(1, 4), Ok(0));
+        let vision = Some(VisionOptions { max_image_tokens: 4096, max_images_per_request: 4 });
+        let v = memory_profile(&c, &MemoryOptions { vision, ..opts() }).unwrap();
+        let vc = c.vision.as_ref().expect("the committed config has a tower");
+        let priced = v.vision().expect("a tower the plan prices");
+        assert_eq!(priced.weight_bytes, Some(super::super::vision::weight_bytes(vc)));
+        assert_eq!(priced.encoder_scratch_bytes, super::super::vision::scratch_bytes(vc, 16384));
+        assert_eq!(priced.feature_bytes_per_image, 4096 * 2560 * 2);
+        assert_eq!(v.vision_reserve_bytes(1, 4), Ok(priced.encoder_scratch_bytes + 4 * priced.feature_bytes_per_image));
+        // a text-only pack prices nothing even when the server asks
+        let mut c = real();
+        c.vision = None;
+        assert!(memory_profile(&c, &MemoryOptions { vision, ..opts() }).unwrap().vision().is_none());
     }
 
     #[test]
