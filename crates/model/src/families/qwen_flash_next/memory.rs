@@ -148,9 +148,17 @@ impl MemoryModel for FlashNextMemory<'_> {
     fn drafter_state_bytes_per_slot(&self) -> u64 {
         0
     }
-    /// The vision tower is not built: nothing is reserved, and the server refuses images by naming it (`FamilyPlan::unbuilt_vision`).
+    /// The tower's weights (from the pack's numbers), one encode's workspace at the image token cap, and one image's feature buffer. Zero
+    /// without `--vision` or for a pack with no `vision_config`.
     fn vision(&self) -> Option<VisionMemory> {
-        None
+        let v = self.opts.vision?;
+        let vc = self.cfg.vision.as_ref()?;
+        let max_patches = super::vision::max_patches_for(v.max_image_tokens);
+        Some(VisionMemory {
+            weight_bytes: Some(super::vision::weight_bytes(vc)),
+            encoder_scratch_bytes: super::vision::scratch_bytes(vc, max_patches),
+            feature_bytes_per_image: super::vision::feature_bytes(vc, v.max_image_tokens),
+        })
     }
 }
 

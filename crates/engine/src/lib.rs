@@ -392,6 +392,12 @@ pub trait Backend {
     fn prefix_cut_align(&self) -> usize {
         0
     }
+    /// Whether a prompt with images may be looked up in, and captured to, the prefix cache. A backend whose image rows are roped from the
+    /// whole prompt's canvas keeps no snapshot across an image (it has not proven the derived state a restore would have to carry) and
+    /// answers `false`: such a request prefills uncached, and text-only prompts keep the cache. `true` by default.
+    fn prefix_caches_images(&self) -> bool {
+        true
+    }
     /// The prefill path id of a prompt of `total` tokens when its state may be cached, `None` when it may not. State depends on the
     /// arithmetic that produced it, and the arithmetic is picked by the prompt's TOTAL length (the Qwen backend: the decode GEMV up to
     /// 128 tokens, the pinned GEMM above), so a snapshot is only ever interchangeable between prompts of one path, and the GEMV path is
@@ -1254,6 +1260,11 @@ impl<B: Backend> Engine<B> {
         let total = p.req.prompt.len();
         if self.prefix.is_none() || !p.req.cache || p.req.images.iter().any(|im| im.key == 0) {
             // an uncached prompt still needs its pages: a pool-page cache's idle entries make room for it
+            self.pool_room(None, 0);
+            return Ok(());
+        }
+        if !p.req.images.is_empty() && !self.backend.prefix_caches_images() {
+            // a backend whose image prompts have no interchangeable state: this request runs uncached, its images and all
             self.pool_room(None, 0);
             return Ok(());
         }

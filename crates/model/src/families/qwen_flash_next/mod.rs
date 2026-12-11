@@ -15,6 +15,7 @@ pub mod model;
 pub mod ngram;
 pub mod prefix;
 pub mod spec;
+pub mod vision;
 pub mod weights;
 
 use crate::error::ModelError;

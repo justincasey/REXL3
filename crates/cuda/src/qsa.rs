@@ -37,10 +37,16 @@ mod ffi {
     crate::launchers! {
         pub fn gb_qsa_stage(qk: *const c_void, qw: *const c_void, positions: *const c_void, q: *mut c_void,
                             kraw: *mut c_void, rows: i32, eps: f32, theta: f32, stream: *mut c_void) -> i32;
+        pub fn gb_qsa_stage_mrope(qk: *const c_void, qw: *const c_void, pos3: *const c_void, q: *mut c_void,
+                                  kraw: *mut c_void, rows: i32, eps: f32, theta: f32, stream: *mut c_void) -> i32;
         pub fn gb_qsa_pool(kraw: *const c_void, ring: *const c_void, kw: *const c_void, positions: *const c_void,
                            seq_start: *const c_void, seq_slot: *const c_void, n_seq: i32, table: *const c_void,
                            max_blocks: i32, pool: *mut c_void, rows: i32, ring_len: i32, eps: f32, theta: f32,
                            stream: *mut c_void) -> i32;
+        pub fn gb_qsa_pool_mrope(kraw: *const c_void, ring: *const c_void, kw: *const c_void, positions: *const c_void,
+                                 blk3: *const c_void, seq_start: *const c_void, seq_slot: *const c_void, n_seq: i32,
+                                 table: *const c_void, max_blocks: i32, pool: *mut c_void, rows: i32, ring_len: i32,
+                                 eps: f32, theta: f32, stream: *mut c_void) -> i32;
         pub fn gb_qsa_ring(kraw: *const c_void, ring: *mut c_void, positions: *const c_void, seq_start: *const c_void,
                            seq_slot: *const c_void, n_seq: i32, rows: i32, ring_len: i32, stream: *mut c_void) -> i32;
         pub fn gb_qsa_scores(q: *const c_void, pool: *const c_void, table: *const c_void, max_blocks: i32,
@@ -94,6 +100,30 @@ pub fn stage(
     CudaError::check(unsafe { ffi::gb_qsa_stage(qk.ptr(), qw.ptr(), positions.ptr(), qp, kp, rows as i32, eps, theta, st.raw()) })
 }
 
+/// [`stage`] with interleaved M-RoPE: `pos3` i32 `[rows, 3]` holds each row's (T, H, W) position, and frequency pair `i` takes stream
+/// `i % 3` (H below 33, W below 30 of the 32 pairs). With the three streams equal it is bit-identical to [`stage`] at that position.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_mrope(
+    qk: &DevBuf,
+    qw: &DevBuf,
+    pos3: &DevBuf,
+    q: &mut DevBuf,
+    kraw: &mut DevBuf,
+    rows: usize,
+    eps: f32,
+    theta: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    need(qk, rows * QK * 2, "qsa stage qk")?;
+    need(qw, DK * 4, "qsa stage q norm")?;
+    need(pos3, rows * 12, "qsa stage pos3")?;
+    need(q, rows * N_HEADS * DK * 2, "qsa stage q")?;
+    let qp = q.ptr();
+    need(kraw, rows * DK * 2, "qsa stage kraw")?;
+    let kp = kraw.ptr();
+    CudaError::check(unsafe { ffi::gb_qsa_stage_mrope(qk.ptr(), qw.ptr(), pos3.ptr(), qp, kp, rows as i32, eps, theta, st.raw()) })
+}
+
 /// Pool every block a row of the batch completes into `pool` (f16 `[pages][64][128]`, `pages` of the KV cache).
 pub fn pool(
     kraw: &DevBuf,
@@ -123,6 +153,56 @@ pub fn pool(
             ring.ptr(),
             kw.ptr(),
             b.positions.ptr(),
+            b.seq_start.ptr(),
+            b.seq_slot.ptr(),
+            b.n_seq as i32,
+            table.buf.ptr(),
+            table.max_blocks as i32,
+            pp,
+            b.rows as i32,
+            ring_len as i32,
+            eps,
+            theta,
+            st.raw(),
+        )
+    })
+}
+
+/// [`pool`] with interleaved M-RoPE: `blk3` i32 `[rows, 3]` is the (T, H, W) rope position of the block each row completes (its first
+/// token's position), so a block is roped at the start's triple rather than at its cache index. `positions` still decides which rows
+/// complete a block, and pages the row ring.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_mrope(
+    kraw: &DevBuf,
+    ring: &DevBuf,
+    kw: &DevBuf,
+    b: &Seqs<'_>,
+    blk3: &DevBuf,
+    table: &BlockTable,
+    pool: &mut DevBuf,
+    pages: usize,
+    slots: usize,
+    ring_len: usize,
+    eps: f32,
+    theta: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    need(kraw, b.rows * DK * 2, "qsa pool kraw")?;
+    need(ring, slots * ring_len * DK * 2, "qsa pool ring")?;
+    need(kw, DK * 4, "qsa pool k norm")?;
+    need(b.positions, b.rows * 4, "qsa pool positions")?;
+    need(blk3, b.rows * 12, "qsa pool blk3")?;
+    need(b.seq_start, (b.n_seq + 1) * 4, "qsa pool seq_start")?;
+    need(b.seq_slot, b.n_seq * 4, "qsa pool seq_slot")?;
+    need(pool, pages * PAGE_BLOCKS * DK * 2, "qsa pool plane")?;
+    let pp = pool.ptr();
+    CudaError::check(unsafe {
+        ffi::gb_qsa_pool_mrope(
+            kraw.ptr(),
+            ring.ptr(),
+            kw.ptr(),
+            b.positions.ptr(),
+            blk3.ptr(),
             b.seq_start.ptr(),
             b.seq_slot.ptr(),
             b.n_seq as i32,

@@ -5,13 +5,14 @@ use super::config::FlashNextConfig;
 use super::model::{FlashNextModel, ModelOptions};
 use super::ngram::NgramTable;
 use super::prefix;
+use super::vision::{self, TowerEncoder, VisionTower};
 use super::weights::WeightMap;
 use crate::error::ModelError;
 use crate::hostmem::{self, MemInfo};
 use crate::memory::MemoryOptions;
 use crate::pack::Pack;
 use crate::plan::{choose_slots, plan_memory_cached_windowed, MIN_TOKENS_PER_SLOT};
-use crate::serve::{gib, PrefixCacheOption, ServeOptions};
+use crate::serve::{gib, FeatureBudget, PrefixCacheOption, ServeOptions, VisionService};
 use gb_engine::{boot, BudgetPolicy, Drafter, Engine, EngineConfig, NoDrafts};
 use gb_exl3::checkpoint::{read_header_checked, scan, Checkpoint};
 use gb_sched::{CostModel, DraftCost, ModelMemory, RoundCost, StepCost};
@@ -229,9 +230,6 @@ fn check_flash_options(o: &ServeOptions) -> Result<(), ModelError> {
     if o.max_model_len == 0 {
         return Err(ModelError::Config("--max-model-len must be at least 1".into()));
     }
-    if o.vision.is_some() {
-        return Err(ModelError::NotBuilt("Flash-Next images need vision_flash_next; start with --no-vision".into()));
-    }
     Ok(())
 }
 
@@ -324,6 +322,11 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     // a DFlash2 draft given with `--draft` drafts instead of the MTP head, which is then left on disk (its KV planes are not planned)
     let draft_dir = draft_dir_of(o)?;
     let with_mtp = cfg.mtp_layers > 0 && draft_dir.is_none();
+    // the tower, when the server asks for images: its weights, one encode's workspace and the feature buffers of every image in flight
+    let image_limits = o.vision.as_ref().filter(|_| cfg.vision.is_some()).map(|_| crate::memory::VisionOptions {
+        max_image_tokens: o.max_image_tokens.min(super::MAX_IMAGE_TOKENS),
+        ..crate::memory::VisionOptions::SERVER_DEFAULT
+    });
     let profile = super::memory::memory_profile(
         &cfg,
         &MemoryOptions {
@@ -331,7 +334,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
             prefill_rows: o.prefill_chunk,
             max_context,
             mtp: with_mtp,
-            vision: None,
+            vision: image_limits,
             trees: false,
         },
     )
@@ -370,6 +373,11 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     // (the drafter's whole candidate domain), so the plan accounts for its bytes before `free_after_load` sizes the KV
     // plan. Same domain and bytes as the model's `FlashNextModel::new` (both derive from `cfg.vocab` and validate the
     // checkpoint head covers it), so the plan stays truthful for the 262K contract.
+    // the tower's weights are loaded before the KV plan is computed, so they come out of the same free figure
+    let tower_plan = image_limits.map(|_| vision::weight_bytes(cfg.vision.as_ref().expect("a vision tower")));
+    if let Some(b) = tower_plan {
+        weight_bytes = weight_bytes.checked_add(b).ok_or_else(|| ModelError::Config("vision weight accounting overflow".into()))?;
+    }
     if with_mtp {
         let extra = draft_head_plan_bytes(&weights.groups, cfg.vocab)?;
         weight_bytes =
@@ -420,6 +428,13 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     let kv_tokens_cap = o.kv_tokens.unwrap_or(max_context).min(max_context) as u64;
     let snapshot_bytes = prefix::snapshot_bytes_with(&cfg, with_mtp, draft.as_ref().map(|d| &d.draft.geom));
     // the cache is sized from the window, for `auto` and an explicit `--prefix-cache-mib` alike (`docs/PREFIX_CACHE_SIZING.md` section 5)
+    // the plan's vision reserve: the tower's workspace plus the feature buffers of every image that can be in flight
+    let vision_reserve = match image_limits {
+        Some(v) => profile
+            .vision_reserve_bytes(1, o.slots as u64 * v.max_images_per_request as u64)
+            .map_err(|e| ModelError::Config(e.to_string()))?,
+        None => 0,
+    };
     let plan_at = |slots: usize| {
         plan_memory_cached_windowed(
             &profile,
@@ -427,7 +442,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
             o.floor_bytes,
             slots,
             kv_tokens_cap,
-            0,
+            vision_reserve,
             o.prefix_cache.request(),
             snapshot_bytes,
             0,
@@ -504,8 +519,64 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
             host.as_ref(),
         )
     })?;
+    // the tower: loaded here, while the pack's scan is still alive, and published after the plan (its bytes were priced with the weights)
+    let tower = match (&o.vision, image_limits) {
+        (Some(_), Some(v)) => {
+            let vc = cfg.vision.as_ref().expect("a vision tower");
+            let max_patches = vision::max_patches_for(v.max_image_tokens);
+            let t = std::time::Instant::now();
+            let tower = VisionTower::load(&pack, vc, max_patches).map_err(|e| {
+                crate::serve::allocation_error(
+                    "Flash-Next vision tower",
+                    e,
+                    weight_bytes.saturating_add(profile.vision_reserve_bytes(1, 0).unwrap_or(0)),
+                    o.floor_bytes,
+                    host.as_ref(),
+                )
+            })?;
+            let (weights, workspace) = tower.bytes();
+            let priced = profile.vision().ok_or_else(|| ModelError::Config("vision asked for without a tower in the plan".into()))?;
+            if priced.weight_bytes != Some(weights) || priced.encoder_scratch_bytes != workspace {
+                return Err(ModelError::Config(format!(
+                    "Flash-Next vision plan and allocation disagree: the tower holds {weights} B of weights and {workspace} B of \
+                     workspace, the memory plan priced {:?} and {}",
+                    priced.weight_bytes, priced.encoder_scratch_bytes
+                )));
+            }
+            eprintln!(
+                "rexl3 event=flash_next_vision_tower weights_mib={:.1} workspace_mib={:.1} max_patches={} out_hidden={} \
+                 load_s={:.2}",
+                weights as f64 / (1 << 20) as f64,
+                workspace as f64 / (1 << 20) as f64,
+                max_patches,
+                vc.out_hidden,
+                t.elapsed().as_secs_f64()
+            );
+            boot::fact("vision_tower", format!("vision_flash_next weights_mib={:.0}", weights as f64 / (1 << 20) as f64));
+            Some(tower)
+        }
+        _ => None,
+    };
     // the scan has served the load: its host memory is released before the prefix arena is allocated
     drop(pack);
+    // the tower becomes the server's vision service: the plan's reserve less the tower's workspace is the byte budget of the images in
+    // flight (one buffer is leased per image and given back when the sequence that owns it ends)
+    if let (Some(tower), Some(slot)) = (tower, o.vision.as_ref()) {
+        let workspace = profile.vision().map_or(0, |v| v.encoder_scratch_bytes);
+        let features = plan.vision_reserve_bytes.checked_sub(workspace).ok_or_else(|| {
+            ModelError::Config(format!(
+                "Flash-Next vision reserve {} B is smaller than the tower's workspace {workspace} B",
+                plan.vision_reserve_bytes
+            ))
+        })?;
+        let max_tokens = o.max_image_tokens.min(super::MAX_IMAGE_TOKENS);
+        let encoder = TowerEncoder::new(tower, FeatureBudget::new(features))?;
+        let _ = slot.set(std::sync::Arc::new(VisionService::new(Box::new(encoder), max_tokens)));
+        eprintln!(
+            "rexl3 event=flash_next_vision_service features_mib={:.1} max_image_tokens={max_tokens}",
+            features as f64 / (1 << 20) as f64
+        );
+    }
     // the draft joins the model before its snapshot arena (whose slots then keep the draft's window) and before any forward (the taps)
     if let Some(d) = draft {
         model.enable_dflash(d.draft, d.weight_bytes, d.sub_head_bytes)?;

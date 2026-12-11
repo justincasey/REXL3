@@ -439,6 +439,19 @@ pub struct FlashNextModel {
     /// Per-row and per-sequence index arrays of the batch being run.
     ids: DevBuf,
     positions: DevBuf,
+    /// The batch's rope position triples (interleaved M-RoPE), three i32 a row: the batch's own image triples when it carries them, else
+    /// the cache index plus the row's slot delta on all three streams. A pack without a tower ropes at `positions` itself (one position
+    /// a row is what its kernel takes), so these exist but are not read.
+    rope3: DevBuf,
+    /// The rope triple of the block each row completes (the indexer pools four rows and ropes the block at its first token): the triple
+    /// of three rows back in the same sequence, or, for the rows a chunk starts in, the uniform text offset's.
+    blk3: DevBuf,
+    /// Per slot: rope position minus cache index of the rows after a completed prompt with images (0 for a text-only sequence). A decode
+    /// window ropes at `position + rope_delta` on all three streams.
+    rope_delta: Vec<i32>,
+    /// The block triples of the next batch, when its caller knows them better than [`FlashNextModel::rope_plan`] does: the MTP head's rows
+    /// start one position into a chunk, so their blocks can start before the batch. Consumed by the next `prepare_batch`.
+    blk3_lead: Option<Vec<i32>>,
     seq_start: DevBuf,
     seq_slot: DevBuf,
     keep: DevBuf,
@@ -939,6 +952,16 @@ fn g_attn_prep(
     Ok(())
 }
 
+/// A run of a chunk's rows that hold the tower's features instead of token embeddings: rows `src_row..src_row + n` of the image's
+/// encoder output (a [`super::vision::FlashNextFeatures`] behind the span) replace chunk rows `dst_row..dst_row + n` of the embedded
+/// chunk, before the hyper-connection expand.
+pub struct ChunkSplice<'a> {
+    pub features: &'a (dyn std::any::Any + Send + Sync),
+    pub dst_row: usize,
+    pub src_row: usize,
+    pub n: usize,
+}
+
 impl FlashNextModel {
     /// Load the pack in `dir` (weights through `WeightMap`, the n-gram table, its warm read) and allocate every buffer.
     pub fn load(dir: &Path, opts: ModelOptions) -> Result<Self, ModelError> {
@@ -1129,6 +1152,10 @@ impl FlashNextModel {
             rowidx: RowIndex { slot: DevBuf::zeroed_view(rows * 4)?, pos: DevBuf::zeroed_view(rows * 4)?, rows },
             ids: DevBuf::zeroed(rows * 4)?,
             positions: DevBuf::zeroed(rows * 4)?,
+            rope3: DevBuf::zeroed(rows * 12)?,
+            blk3: DevBuf::zeroed(rows * 12)?,
+            rope_delta: vec![0; slots],
+            blk3_lead: None,
             seq_start: DevBuf::zeroed((slots + 1) * 4)?,
             seq_slot: DevBuf::zeroed(slots * 4)?,
             keep: DevBuf::zeroed((slots + 1) * 4)?,
@@ -1268,6 +1295,7 @@ impl FlashNextModel {
         self.flush()?;
         self.mtp_done.remove(&slot);
         self.pending.remove(&slot);
+        self.rope_delta[slot] = 0;
         self.dflash_begin(slot);
         self.stack.clear();
         self.mixed_rows = 0;
@@ -1293,7 +1321,20 @@ impl FlashNextModel {
         self.mtp_done.remove(&slot);
         if slot < self.opts.slots {
             self.kv_tab.release(slot);
+            self.rope_delta[slot] = 0;
             self.table_dirty = true;
+        }
+    }
+
+    /// Set the slot's rope delta (rope position minus cache index of its later rows): the offset interleaved M-RoPE leaves after a
+    /// prompt with images (`mrope::positions`' `next - n`), set when that prompt completes and 0 for a text-only sequence.
+    pub fn set_rope_delta(&mut self, slot: usize, delta: i32) -> Result<(), ModelError> {
+        match self.rope_delta.get_mut(slot) {
+            Some(d) => {
+                *d = delta;
+                Ok(())
+            }
+            None => Err(ModelError::Request(format!("slot {slot} of {}", self.opts.slots))),
         }
     }
 
@@ -1322,10 +1363,28 @@ impl FlashNextModel {
                 b.rows
             )));
         }
-        if b.parents.is_some() || b.rope3.is_some() {
+        self.prefill_chunk_mm(b, path, want, &[])
+    }
+
+    /// [`FlashNextModel::prefill_chunk`] for a chunk that carries images: `b.rope3` holds the interleaved M-RoPE triples of its rows when
+    /// the chunk touches an image (`mrope::positions` over the whole prompt), and `splice` replaces the image tokens' embedding rows with
+    /// the tower's features before the first layer.
+    pub fn prefill_chunk_mm(
+        &mut self,
+        b: &RowBatch,
+        path: PrefillPath,
+        want: Option<usize>,
+        splice: &[ChunkSplice<'_>],
+    ) -> Result<Option<Candidates>, ModelError> {
+        if b.parents.is_some() {
             return Err(ModelError::Request("a Flash-Next prefill chunk is a plain text chain".into()));
         }
-        self.forward(b, Mode::Prefill(path))?;
+        for op in splice {
+            if op.dst_row + op.n > b.rows {
+                return Err(ModelError::Request("a feature splice outside the chunk".into()));
+            }
+        }
+        self.forward(b, Mode::Prefill(path), splice)?;
         self.note_stack(b);
         self.mixed_rows = b.rows;
         self.dflash_prefill_chunk(b.seq_slot[0] as usize, b.positions[0] as usize, b.rows)?;
@@ -1685,7 +1744,19 @@ impl FlashNextModel {
         if let Some(t) = next {
             ids.push(t);
         }
-        let rows = ids.len();
+        let b = RowBatch::from_requests(&[RowRequest { slot, first_position: (first + 1) as u64, tokens: ids }]);
+        self.mtp_after_prefill_batch(slot, first, b, path)
+    }
+
+    /// The MTP head over the rows of `b` (positions `first + 1 ..`), which must still be the trunk's last chunk in `slot`.
+    fn mtp_after_prefill_batch(
+        &mut self,
+        slot: usize,
+        first: usize,
+        b: RowBatch,
+        path: PrefillPath,
+    ) -> Result<(), ModelError> {
+        let rows = b.rows;
         // the head reads the trunk's stack, which must still hold exactly this chunk
         let Some(seg) = self.stack.iter().find(|s| s.slot == slot && s.pos0 == first && s.rows >= rows).copied().filter(|_| rows > 0)
         else {
@@ -1694,7 +1765,6 @@ impl FlashNextModel {
         if !self.mtp_done.contains_key(&slot) {
             self.zero_mtp_row0(slot)?;
         }
-        let b = RowBatch::from_requests(&[RowRequest { slot, first_position: (first + 1) as u64, tokens: ids }]);
         self.prepare_batch(&b)?;
         let mode = Mode::Prefill(path);
         // The stateless prefill body is the only path for supported prefill calls: it writes the persistent MTP KV
@@ -1704,6 +1774,33 @@ impl FlashNextModel {
         self.sync()?;
         self.mtp_done.insert(slot, first + rows);
         Ok(())
+    }
+
+    /// [`FlashNextModel::mtp_after_prefill`] for a chunk with images: `rope` is the (rope triples, block triples) of the head's rows, whose
+    /// blocks can start before them (the head runs one position into the chunk).
+    pub fn mtp_after_prefill_mm(
+        &mut self,
+        slot: usize,
+        first: usize,
+        chunk: &[u32],
+        next: Option<u32>,
+        path: PrefillPath,
+        rope: (&[i32], &[i32]),
+    ) -> Result<(), ModelError> {
+        if !self.has_mtp() || chunk.is_empty() {
+            return Ok(());
+        }
+        let rows = chunk.len() - 1 + next.is_some() as usize;
+        if rows == 0 {
+            return Ok(());
+        }
+        self.blk3_lead = Some(rope.1.to_vec());
+        let mut ids: Vec<u32> = chunk[1..].to_vec();
+        if let Some(t) = next {
+            ids.push(t);
+        }
+        let b = RowBatch { rope3: Some(rope.0.to_vec()), ..RowBatch::from_requests(&[RowRequest { slot, first_position: (first + 1) as u64, tokens: ids }]) };
+        self.mtp_after_prefill_batch(slot, first, b, path)
     }
 
     /// Up to `k` MTP drafts for `slot`, whose history is `tokens` (the last one not yet run through the trunk): the one-sequence
@@ -2010,14 +2107,176 @@ impl FlashNextModel {
         Ok(())
     }
 
+    /// The full-attention prep of the rows in `qkv`/`fk`: the query/key RMS norms and the rope, then the gate split. A pack with a tower
+    /// ropes through the interleaved M-RoPE kernel at the batch's triples (which are the identity on a one-position row, so a text chunk
+    /// keeps the plain path's bits); a text-only pack keeps the single-position kernel.
+    fn full_attn_prep(&self, m: &super::device::FullAttnWeights, rows: usize) -> Result<(), ModelError> {
+        let pcfg = AttnPrepCfg {
+            heads: self.cfg.heads,
+            kv_heads: self.cfg.kv_heads,
+            head_dim: self.cfg.head_dim,
+            rotary_dim: self.cfg.rotary_dim,
+            has_gate: true,
+            eps: EPS,
+            theta: self.cfg.rope_theta as f32,
+        };
+        if self.cfg.vision.is_some() {
+            // SAFETY: the shapes `AttnPrepCfg` documents; `rope3` holds three i32 a row, checked when the batch was prepared.
+            unsafe {
+                glue::attn_prep_mrope(
+                    &pcfg,
+                    self.qkv.ptr().cast_const(),
+                    self.fk.ptr().cast_const(),
+                    self.rope3.ptr().cast_const(),
+                    m.q_norm.ptr().cast_const(),
+                    m.k_norm.ptr().cast_const(),
+                    self.fq.ptr(),
+                    self.fgate.ptr(),
+                    self.fk2.ptr(),
+                    rows,
+                    &self.stream,
+                )
+            }?;
+        } else {
+            g_attn_prep(&pcfg, &self.qkv, &self.fk, &self.positions, &m.q_norm, &m.k_norm, &self.fq, &self.fgate, &self.fk2, rows, &self.stream)?;
+        }
+        Ok(())
+    }
+
+    /// The indexer's stage and pooled keys of the rows now in `qsa_qk`, on `plane`. A pack with a tower ropes both through the
+    /// interleaved M-RoPE kernels at the batch's triples (bit-identical to the single-position ones where the three streams agree).
+    fn qsa_stage_pool(
+        &mut self,
+        ix: &super::device::IndexerWeights,
+        b: &RowBatch,
+        plane: usize,
+        pages: usize,
+        rows: usize,
+        mode: Mode,
+    ) -> Result<(), ModelError> {
+        let st = &self.stream;
+        lin(&ix.qk_proj, &self.x_mixed, &mut self.qsa_qk, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
+        let theta = self.cfg.rope_theta as f32;
+        if self.cfg.vision.is_some() {
+            qsa::stage_mrope(&self.qsa_qk, &ix.q_norm, &self.rope3, &mut self.qsa_q, &mut self.qsa_kraw, rows, EPS, theta, st)?;
+        } else {
+            qsa::stage(&self.qsa_qk, &ix.q_norm, &self.positions, &mut self.qsa_q, &mut self.qsa_kraw, rows, EPS, theta, st)?;
+        }
+        let seqs = qsa::Seqs {
+            positions: &self.positions,
+            seq_start: &self.seq_start,
+            seq_slot: &self.seq_slot,
+            n_seq: b.n_seq(),
+            rows,
+        };
+        let slots = self.pools.slots;
+        if self.cfg.vision.is_some() {
+            qsa::pool_mrope(
+                &self.qsa_kraw,
+                &self.qsa_ring[plane],
+                &ix.k_norm,
+                &seqs,
+                &self.blk3,
+                &self.table,
+                &mut self.qsa_pool[plane],
+                pages,
+                slots,
+                QSA_RING,
+                EPS,
+                theta,
+                st,
+            )?;
+        } else {
+            qsa::pool(
+                &self.qsa_kraw,
+                &self.qsa_ring[plane],
+                &ix.k_norm,
+                &seqs,
+                &self.table,
+                &mut self.qsa_pool[plane],
+                pages,
+                slots,
+                QSA_RING,
+                EPS,
+                theta,
+                st,
+            )?;
+        }
+        qsa::ring_store(&self.qsa_kraw, &mut self.qsa_ring[plane], &seqs, slots, QSA_RING, st)?;
+        Ok(())
+    }
+
+    /// The batch's rope triples and its block triples ([`FlashNextModel::rope3`], [`FlashNextModel::blk3`]). The batch's own triples are
+    /// an image chunk's explicit ones (`RowBatch::rope3`); otherwise every row ropes at its cache index plus its slot's delta, which is
+    /// the same bits a 1-D rotation of that position gives.
+    fn prepare_rope(&mut self, b: &RowBatch) -> Result<(Vec<i32>, Vec<i32>), ModelError> {
+        match self.blk3_lead.take() {
+            Some(blk3) => {
+                let rope3 = b.rope3.clone().ok_or_else(|| {
+                    ModelError::Request("an explicit block plan needs the batch's own rope triples".into())
+                })?;
+                if rope3.len() != 3 * b.rows || blk3.len() != 3 * b.rows {
+                    return Err(ModelError::Request(format!(
+                        "an explicit rope plan holds {}/{} triples for {} rows",
+                        rope3.len() / 3,
+                        blk3.len() / 3,
+                        b.rows
+                    )));
+                }
+                Ok((rope3, blk3))
+            }
+            None => self.rope_plan(b),
+        }
+    }
+
+    fn rope_plan(&self, b: &RowBatch) -> Result<(Vec<i32>, Vec<i32>), ModelError> {
+        let n = b.rows;
+        let explicit = match &b.rope3 {
+            Some(r3) if r3.len() != 3 * n => {
+                return Err(ModelError::Request(format!("rope3 holds {} positions for {} rows (three a row)", r3.len(), n)))
+            }
+            Some(r3) => Some(r3.as_slice()),
+            None => None,
+        };
+        let mut triples = Vec::with_capacity(3 * n);
+        match explicit {
+            Some(r3) => triples.extend(r3.iter().copied()),
+            None => {
+                for (&p, &sl) in b.positions.iter().zip(&b.row_slot) {
+                    let rp = p + self.rope_delta[sl as usize];
+                    triples.extend([rp, rp, rp]);
+                }
+            }
+        }
+        let mut blocks = Vec::with_capacity(3 * n);
+        for i in 0..b.n_seq() {
+            let r = b.seq_rows(i);
+            for at in r.clone() {
+                if at >= r.start + 3 {
+                    let o = (at - 3) * 3;
+                    blocks.extend(triples[o..o + 3].iter().copied());
+                } else {
+                    // the block starts before this sequence's first row (a chunk after a restored prefix, or a window): its rows are text
+                    // and rope at the uniform offset, which moves one per row
+                    let o = at * 3;
+                    blocks.extend([triples[o] - 3, triples[o + 1] - 3, triples[o + 2] - 3]);
+                }
+            }
+        }
+        Ok((triples, blocks))
+    }
+
     fn prepare_batch(&mut self, b: &RowBatch) -> Result<(), ModelError> {
         if b.rows == 0 || b.rows > self.rows {
             return Err(ModelError::Request(format!("a step takes 1..={} rows, got {}", self.rows, b.rows)));
         }
         // in the stream's order (`put`): the first kernel that reads an array sees this step's bytes
+        let (rope3, blk3) = self.prepare_rope(b)?;
         let (stage, st) = (&mut self.stage, &self.stream);
         put(stage, &mut self.ids, &b.ids, st)?;
         put(stage, &mut self.positions, &b.positions, st)?;
+        put(stage, &mut self.rope3, &rope3, st)?;
+        put(stage, &mut self.blk3, &blk3, st)?;
         put(stage, &mut self.seq_start, &b.seq_start, st)?;
         put(stage, &mut self.seq_slot, &b.seq_slot, st)?;
         put(stage, &mut self.rowidx.slot, &b.row_slot, st)?;
@@ -2119,7 +2378,7 @@ impl FlashNextModel {
         Ok(())
     }
 
-    fn forward(&mut self, b: &RowBatch, mode: Mode) -> Result<(), ModelError> {
+    fn forward(&mut self, b: &RowBatch, mode: Mode, splice: &[ChunkSplice<'_>]) -> Result<(), ModelError> {
         self.flush()?;
         if mode == Mode::Window {
             self.last_window = Some(b.clone());
@@ -2127,7 +2386,7 @@ impl FlashNextModel {
         }
         self.prepare_batch(b)?;
         self.prepare_ple(b)?;
-        self.compute_layers(b, mode, false)?;
+        self.compute_layers(b, mode, false, splice)?;
         self.sync()?;
         Ok(())
     }
@@ -2257,84 +2516,31 @@ impl FlashNextModel {
                 lin(&m.out_proj, &self.mixer_out, &mut self.block_out, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
             }
             MixerWeights::Full(m) => {
-                let st = &self.stream;
-                lin(&m.q_proj, &self.x_mixed, &mut self.qkv, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-                lin(&m.k_proj, &self.x_mixed, &mut self.fk, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-                lin(&m.v_proj, &self.x_mixed, &mut self.fv, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-                let pcfg = AttnPrepCfg {
-                    heads: self.cfg.heads,
-                    kv_heads: self.cfg.kv_heads,
-                    head_dim: self.cfg.head_dim,
-                    rotary_dim: self.cfg.rotary_dim,
-                    has_gate: true,
-                    eps: EPS,
-                    theta: self.cfg.rope_theta as f32,
-                };
-                g_attn_prep(
-                    &pcfg,
-                    &self.qkv,
-                    &self.fk,
-                    &self.positions,
-                    &m.q_norm,
-                    &m.k_norm,
-                    &self.fq,
-                    &self.fgate,
-                    &self.fk2,
-                    rows,
-                    st,
-                )?;
+                lin(&m.q_proj, &self.x_mixed, &mut self.qkv, rows, mode, &mut self.ws, &mut self.prefill_ws, &self.stream)?;
+                lin(&m.k_proj, &self.x_mixed, &mut self.fk, rows, mode, &mut self.ws, &mut self.prefill_ws, &self.stream)?;
+                lin(&m.v_proj, &self.x_mixed, &mut self.fv, rows, mode, &mut self.ws, &mut self.prefill_ws, &self.stream)?;
+                self.full_attn_prep(m, rows)?;
 
                 let n_planes = if self.qsa { self.qsa_pool.len() } else { 0 };
-                let slots = self.pools.slots;
-                let kv = match fi {
-                    Some(i) => &mut self.kv[i],
-                    None => self.mtp_kv.as_mut().ok_or_else(|| ModelError::Request("this pack has no MTP head".into()))?,
+                let pages = match fi {
+                    Some(i) => self.kv[i].n_blocks,
+                    None => self.mtp_kv.as_ref().ok_or_else(|| ModelError::Request("this pack has no MTP head".into()))?.n_blocks,
                 };
-                let pages = kv.n_blocks;
-                attention::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
-                let live = self.attn_ctx.unwrap_or_else(|| Self::live_of(b));
-
                 // QSA: the indexer planes are kept current on every forward, and selection takes over for a row once
                 // its own position is past the dense range (below it every block would be selected, so it is the same
                 // function). The threshold is the ROW's position, never the batch's size or last position, so no chunk
                 // grid and no window shape can move a row's arithmetic.
                 let plane = m.indexer.as_ref().filter(|_| n_planes > 0).map(|_| fi.unwrap_or(n_planes - 1));
                 if let (Some(ix), Some(plane)) = (m.indexer.as_ref(), plane) {
-                    lin(&ix.qk_proj, &self.x_mixed, &mut self.qsa_qk, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-                    qsa::stage(
-                        &self.qsa_qk,
-                        &ix.q_norm,
-                        &self.positions,
-                        &mut self.qsa_q,
-                        &mut self.qsa_kraw,
-                        rows,
-                        EPS,
-                        self.cfg.rope_theta as f32,
-                        st,
-                    )?;
-                    let seqs = qsa::Seqs {
-                        positions: &self.positions,
-                        seq_start: &self.seq_start,
-                        seq_slot: &self.seq_slot,
-                        n_seq: b.n_seq(),
-                        rows,
-                    };
-                    qsa::pool(
-                        &self.qsa_kraw,
-                        &self.qsa_ring[plane],
-                        &ix.k_norm,
-                        &seqs,
-                        &self.table,
-                        &mut self.qsa_pool[plane],
-                        pages,
-                        slots,
-                        QSA_RING,
-                        EPS,
-                        self.cfg.rope_theta as f32,
-                        st,
-                    )?;
-                    qsa::ring_store(&self.qsa_kraw, &mut self.qsa_ring[plane], &seqs, slots, QSA_RING, st)?;
+                    self.qsa_stage_pool(ix, b, plane, pages, rows, mode)?;
                 }
+                let st = &self.stream;
+                let kv = match fi {
+                    Some(i) => &mut self.kv[i],
+                    None => self.mtp_kv.as_mut().ok_or_else(|| ModelError::Request("this pack has no MTP head".into()))?,
+                };
+                attention::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
+                let live = self.attn_ctx.unwrap_or_else(|| Self::live_of(b));
                 let qrow = self.attn_shape.q_row_elems() * 2;
                 let qd = qsa::N_HEADS * qsa::DK * 2;
                 let nb_cap = live.div_ceil(qsa::CR);
@@ -2519,12 +2725,32 @@ impl FlashNextModel {
         Ok(())
     }
 
-    fn compute_layers(&mut self, b: &RowBatch, mode: Mode, owed: bool) -> Result<(), ModelError> {
+    fn compute_layers(&mut self, b: &RowBatch, mode: Mode, owed: bool, splice: &[ChunkSplice<'_>]) -> Result<(), ModelError> {
         let rows = b.rows;
         let (h, hc) = (self.cfg.hidden, self.cfg.hc_streams);
         let w = Arc::clone(&self.w);
 
         g_embed(&w.embed, &self.ids, &self.block_out, rows, h, self.cfg.vocab, &self.stream)?;
+        // an image's tokens hold the tower's rows, not their placeholder embedding: over the embedded chunk, before the streams expand
+        for op in splice {
+            let f = crate::serve::feature_ref::<super::vision::FlashNextFeatures>(op.features)
+                .ok_or_else(|| ModelError::Request("image features were not produced by this pack's tower".into()))?;
+            if op.src_row + op.n > f.tokens || f.buf.bytes() < (op.src_row + op.n) * h * 2 {
+                return Err(ModelError::Request("a feature splice outside the encoder's output".into()));
+            }
+            // SAFETY: bf16 rows of `h` elements; both ranges were checked against their buffers.
+            unsafe {
+                glue::copy_rows(
+                    f.buf.ptr_at(op.src_row * h * 2).cast_const(),
+                    h,
+                    self.block_out.ptr_at(op.dst_row * h * 2),
+                    h,
+                    op.n,
+                    h,
+                    &self.stream,
+                )?
+            };
+        }
         fn_mhc::hc_expand(&self.block_out, &mut self.x_streams, h, hc, rows, &self.stream)?;
 
         let (mut li, mut fi) = (0usize, 0usize);
@@ -2554,7 +2780,7 @@ impl FlashNextModel {
     /// separate eager commit pass.
     fn window_body(&mut self, b: &RowBatch, count: usize, owed: bool) -> Result<(), ModelError> {
         let rows = b.rows;
-        self.compute_layers(b, Mode::Window, owed)?;
+        self.compute_layers(b, Mode::Window, owed, &[])?;
         self.w.lm_head.forward(&self.x_mixed, &mut self.logits, rows, Dtype::BF16, Dtype::BF16, &mut self.ws, &self.stream)?;
         g_topk(&self.logits, rows, self.cfg.vocab, count, &self.topk_ids, &self.topk_vals, &self.topk_ws, &self.stream)
     }
@@ -2733,73 +2959,18 @@ impl FlashNextModel {
         let r = (|| -> Result<(), ModelError> {
             self.pre_mix(&mtp.layer.attn_hc.mixer(), true, mode, rows)?;
             let MixerWeights::Full(m) = &mtp.layer.mixer else { unreachable!() };
-            let st = &self.stream;
-            lin(&m.k_proj, &self.x_mixed, &mut self.fk, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-            lin(&m.v_proj, &self.x_mixed, &mut self.fv, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-            let pcfg = AttnPrepCfg {
-                heads: self.cfg.heads,
-                kv_heads: self.cfg.kv_heads,
-                head_dim: self.cfg.head_dim,
-                rotary_dim: self.cfg.rotary_dim,
-                has_gate: true,
-                eps: EPS,
-                theta: self.cfg.rope_theta as f32,
-            };
-            g_attn_prep(
-                &pcfg,
-                &self.qkv,
-                &self.fk,
-                &self.positions,
-                &m.q_norm,
-                &m.k_norm,
-                &self.fq,
-                &self.fgate,
-                &self.fk2,
-                rows,
-                st,
-            )?;
-            let kv = self.mtp_kv.as_mut().ok_or_else(|| ModelError::Request("this pack has no MTP head".into()))?;
-            let pages = kv.n_blocks;
-            attention::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
+            lin(&m.k_proj, &self.x_mixed, &mut self.fk, rows, mode, &mut self.ws, &mut self.prefill_ws, &self.stream)?;
+            lin(&m.v_proj, &self.x_mixed, &mut self.fv, rows, mode, &mut self.ws, &mut self.prefill_ws, &self.stream)?;
+            self.full_attn_prep(m, rows)?;
+            let pages = self.mtp_kv.as_ref().ok_or_else(|| ModelError::Request("this pack has no MTP head".into()))?.n_blocks;
             let n_planes = if self.qsa { self.qsa_pool.len() } else { 0 };
-            let slots = self.pools.slots;
             let plane = m.indexer.as_ref().filter(|_| n_planes > 0).map(|_| n_planes - 1);
             if let (Some(ix), Some(plane)) = (m.indexer.as_ref(), plane) {
-                lin(&ix.qk_proj, &self.x_mixed, &mut self.qsa_qk, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-                qsa::stage(
-                    &self.qsa_qk,
-                    &ix.q_norm,
-                    &self.positions,
-                    &mut self.qsa_q,
-                    &mut self.qsa_kraw,
-                    rows,
-                    EPS,
-                    self.cfg.rope_theta as f32,
-                    st,
-                )?;
-                let seqs = qsa::Seqs {
-                    positions: &self.positions,
-                    seq_start: &self.seq_start,
-                    seq_slot: &self.seq_slot,
-                    n_seq: b.n_seq(),
-                    rows,
-                };
-                qsa::pool(
-                    &self.qsa_kraw,
-                    &self.qsa_ring[plane],
-                    &ix.k_norm,
-                    &seqs,
-                    &self.table,
-                    &mut self.qsa_pool[plane],
-                    pages,
-                    slots,
-                    QSA_RING,
-                    EPS,
-                    self.cfg.rope_theta as f32,
-                    st,
-                )?;
-                qsa::ring_store(&self.qsa_kraw, &mut self.qsa_ring[plane], &seqs, slots, QSA_RING, st)?;
+                self.qsa_stage_pool(ix, b, plane, pages, rows, mode)?;
             }
+            let st = &self.stream;
+            let kv = self.mtp_kv.as_mut().ok_or_else(|| ModelError::Request("this pack has no MTP head".into()))?;
+            attention::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
             Ok(())
         })();
         std::mem::swap(&mut self.x_streams, &mut self.mtp_streams);

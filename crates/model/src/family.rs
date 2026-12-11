@@ -101,6 +101,8 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "plain_residual",
     "mrope",
     "vision_qwen3",
+    // Flash-Next's tower over the packs' dense bf16 storage (`families::qwen_flash_next::vision`)
+    "vision_flash_next",
     "dflash2",
     "copy_drafter",
     // GLM-5.3-Flash: the serial forward, the NextN drafter (docs/GLM53.md) and the vision tower (`families::glm::vision`) all run

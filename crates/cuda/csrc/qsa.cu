@@ -128,8 +128,9 @@ constexpr int ROWS_PER_CTA = 8;
 // grid ceil(rows / ROWS_PER_CTA), block 160: warps 0..3 the query heads, warp 4 the raw key. All rows in a CTA share
 // the 32 inverse frequencies, avoiding a slow FP64 polynomial for every query head on Ada.
 __global__ void __launch_bounds__(160) stage_k(const uint16_t* __restrict__ qk, const float* __restrict__ qw,
-                                               const int* __restrict__ positions, __half* __restrict__ q,
-                                               __half* __restrict__ kraw, int rows, float eps, float theta) {
+                                               const int* __restrict__ positions, const int* __restrict__ pos3,
+                                               __half* __restrict__ q, __half* __restrict__ kraw, int rows, float eps,
+                                               float theta) {
     __shared__ float s_inv[RD / 2];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (threadIdx.x < RD / 2) s_inv[lane] = inv_freq(theta, lane);
@@ -153,8 +154,11 @@ __global__ void __launch_bounds__(160) stage_k(const uint16_t* __restrict__ qk, 
         const float inv = 1.0f / sqrtf(ss / (float)DK + eps);
 #pragma unroll
         for (int j = 0; j < 4; ++j) x[j] = rh((x[j] * inv) * qw[lane + 32 * j]);
-        // rope pair (lane, lane + 32) sits in this lane as x[0], x[1]
-        const float ang = (float)positions[r] * s_inv[lane];
+        // rope pair (lane, lane + 32) sits in this lane as x[0], x[1]; with pos3 the pair takes its stream's axis (interleaved M-RoPE:
+        // frequency pair i uses stream i % 3, H below 33 and W below 30 of the 32 pairs)
+        const int axis = (lane % 3 == 1 && lane < 33) ? 1 : ((lane % 3 == 2 && lane < 30) ? 2 : 0);
+        const int pi = pos3 ? pos3[r * 3 + axis] : positions[r];
+        const float ang = (float)pi * s_inv[lane];
         const float c = cosf(ang), s = sinf(ang);
         const float a = x[0], b = x[1];
         x[0] = rh(a * c - b * s);
@@ -168,9 +172,10 @@ __global__ void __launch_bounds__(160) stage_k(const uint16_t* __restrict__ qk, 
 // grid ceil(rows / ROWS_PER_CTA), block 128 (one thread per dim). Inverse frequencies are shared by all pooled rows.
 __global__ void __launch_bounds__(DK) pool_k(const __half* __restrict__ kraw, const __half* __restrict__ ring,
                                              const float* __restrict__ kw, const int* __restrict__ positions,
-                                             const int* __restrict__ seq_start, const int* __restrict__ seq_slot,
-                                             int n_seq, const int* __restrict__ table, int max_blocks,
-                                             __half* __restrict__ pool, int rows, int ring_len, float eps, float theta) {
+                                             const int* __restrict__ blk3, const int* __restrict__ seq_start,
+                                             const int* __restrict__ seq_slot, int n_seq, const int* __restrict__ table,
+                                             int max_blocks, __half* __restrict__ pool, int rows, int ring_len, float eps,
+                                             float theta) {
     __shared__ float red[4], sh[DK], s_inv[RD / 2];
     const int d = threadIdx.x;
     if (d < RD / 2) s_inv[d] = inv_freq(theta, d);
@@ -194,7 +199,10 @@ __global__ void __launch_bounds__(DK) pool_k(const __half* __restrict__ kraw, co
         const float inv = 1.0f / sqrtf(ss / (float)DK + eps);
         const float y = rh((m * inv) * kw[d]);
         const int j = p / CR;
-        const float o = rope_elem(y, d, j * CR, s_inv, sh);
+        // the block is roped at its start's position: the cache index (a text block) or the triple `blk3` carries for that row
+        const int axis = (d % 3 == 1 && d < 33) ? 1 : ((d % 3 == 2 && d < 30) ? 2 : 0);
+        const int rp = blk3 ? blk3[r * 3 + axis] : j * CR;
+        const float o = rope_elem(y, d, rp, s_inv, sh);
         const int page = table[(size_t)slot * max_blocks + j / PB];
         pool[((size_t)page * PB + j % PB) * DK + d] = __float2half_rn(o);
     }
@@ -603,8 +611,19 @@ GB_EXPORT int gb_qsa_stage(const void* qk, const void* qw, const int* positions,
     if (rows < 0) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     const int blocks = (rows + GB_QSA_NS::ROWS_PER_CTA - 1) / GB_QSA_NS::ROWS_PER_CTA;
-    GB_QSA_NS::stage_k<<<blocks, 160, 0, gb_stream(stream)>>>((const uint16_t*)qk, (const float*)qw, positions, (__half*)q,
-                                                        (__half*)kraw, rows, eps, theta);
+    GB_QSA_NS::stage_k<<<blocks, 160, 0, gb_stream(stream)>>>((const uint16_t*)qk, (const float*)qw, positions, nullptr,
+                                                        (__half*)q, (__half*)kraw, rows, eps, theta);
+    return GB_CHECK_LAUNCH();
+}
+
+// As gb_qsa_stage with interleaved M-RoPE: pos3 int32[rows][3] replaces the row position.
+GB_EXPORT int gb_qsa_stage_mrope(const void* qk, const void* qw, const int* pos3, void* q, void* kraw, int rows, float eps,
+                                 float theta, void* stream) {
+    if (rows < 0 || !pos3) return (int)cudaErrorInvalidValue;
+    if (rows == 0) return 0;
+    const int blocks = (rows + GB_QSA_NS::ROWS_PER_CTA - 1) / GB_QSA_NS::ROWS_PER_CTA;
+    GB_QSA_NS::stage_k<<<blocks, 160, 0, gb_stream(stream)>>>((const uint16_t*)qk, (const float*)qw, nullptr, pos3,
+                                                        (__half*)q, (__half*)kraw, rows, eps, theta);
     return GB_CHECK_LAUNCH();
 }
 
@@ -615,7 +634,20 @@ GB_EXPORT int gb_qsa_pool(const void* kraw, const void* ring, const void* kw, co
     if (rows == 0) return 0;
     const int blocks = (rows + GB_QSA_NS::ROWS_PER_CTA - 1) / GB_QSA_NS::ROWS_PER_CTA;
     GB_QSA_NS::pool_k<<<blocks, GB_QSA_NS::DK, 0, gb_stream(stream)>>>((const __half*)kraw, (const __half*)ring, (const float*)kw,
-                                                           positions, seq_start, seq_slot, n_seq, table, max_blocks,
+                                                           positions, nullptr, seq_start, seq_slot, n_seq, table, max_blocks,
+                                                           (__half*)pool, rows, ring_len, eps, theta);
+    return GB_CHECK_LAUNCH();
+}
+
+// As gb_qsa_pool with interleaved M-RoPE: blk3 int32[rows][3] is the row's pooled block's (T, H, W) rope position.
+GB_EXPORT int gb_qsa_pool_mrope(const void* kraw, const void* ring, const void* kw, const int* positions, const int* blk3,
+                                const int* seq_start, const int* seq_slot, int n_seq, const int* table, int max_blocks,
+                                void* pool, int rows, int ring_len, float eps, float theta, void* stream) {
+    if (rows < 0 || n_seq <= 0 || ring_len < GB_QSA_NS::CR || !blk3) return (int)cudaErrorInvalidValue;
+    if (rows == 0) return 0;
+    const int blocks = (rows + GB_QSA_NS::ROWS_PER_CTA - 1) / GB_QSA_NS::ROWS_PER_CTA;
+    GB_QSA_NS::pool_k<<<blocks, GB_QSA_NS::DK, 0, gb_stream(stream)>>>((const __half*)kraw, (const __half*)ring, (const float*)kw,
+                                                           positions, blk3, seq_start, seq_slot, n_seq, table, max_blocks,
                                                            (__half*)pool, rows, ring_len, eps, theta);
     return GB_CHECK_LAUNCH();
 }

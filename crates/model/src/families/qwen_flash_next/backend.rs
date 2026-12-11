@@ -2,11 +2,14 @@
 //! chooses prompt-wide arithmetic, slices on an absolute grid and translates errors.
 use super::dflash::ctx_from;
 use super::graph_cache::GraphStats;
-use super::model::{DflashAsk, FlashNextModel, MtpAsk};
+use super::model::{ChunkSplice, DflashAsk, FlashNextModel, MtpAsk};
+use super::vision::FlashNextFeatures;
+use crate::mrope;
 use super::prefix::{self, SliceRequest, SliceResult, SnapshotArena};
 use super::spec::{DraftSpec, Pick};
 use crate::error::ModelError;
 use crate::forward::{Candidates, PrefillPath};
+use crate::serve::feature_ref;
 use crate::rows::RowBatch;
 use gb_engine::prefix::{PrefixCaps, PrefixHandle};
 use gb_engine::score::RowRecords;
@@ -28,6 +31,49 @@ pub trait FlashNextRuntime {
         next: Option<u32>,
         path: PrefillPath,
     ) -> Result<(), ModelError>;
+    /// [`FlashNextRuntime::prefill_chunk`] for a chunk that carries images: `b.rope3` holds its rows' interleaved M-RoPE triples and
+    /// `splice` replaces the image tokens' embedding rows with the tower's features. The default refuses by naming the tower.
+    fn prefill_chunk_mm(
+        &mut self,
+        b: &RowBatch,
+        path: PrefillPath,
+        want: Option<usize>,
+        splice: &[ChunkSplice<'_>],
+    ) -> Result<Option<Candidates>, ModelError> {
+        if !splice.is_empty() || b.rope3.is_some() {
+            return Err(ModelError::NotBuilt("this Flash-Next runtime has no vision_flash_next splice".into()));
+        }
+        self.prefill_chunk(b, path, want)
+    }
+    /// The rope offset of every later text row of `slot` (rope position minus cache index, all three streams).
+    fn set_rope_delta(&mut self, _slot: usize, delta: i32) -> Result<(), ModelError> {
+        if delta == 0 {
+            Ok(())
+        } else {
+            Err(ModelError::NotBuilt("this Flash-Next runtime has no rope delta".into()))
+        }
+    }
+    /// The most rows one prefill chunk may take.
+    fn prefill_rows(&self) -> usize {
+        usize::MAX
+    }
+    /// The pack's image and video pad ids, when it carries a vision tower (every token of a span must be one of them).
+    fn vision_pad_ids(&self) -> Option<[u32; 2]> {
+        None
+    }
+    /// [`FlashNextRuntime::mtp_after_prefill`] for a chunk with images: `rope` is the (rope triples, block triples) of the head's rows,
+    /// three i32 a row (the rows are one position ahead of the chunk's). The default drops the triples: a runtime without vision.
+    fn mtp_after_prefill_mm(
+        &mut self,
+        slot: usize,
+        first: usize,
+        chunk: &[u32],
+        next: Option<u32>,
+        path: PrefillPath,
+        _rope: (&[i32], &[i32]),
+    ) -> Result<(), ModelError> {
+        self.mtp_after_prefill(slot, first, chunk, next, path)
+    }
     fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError>;
     /// Like [`FlashNextRuntime::window_candidates`], but with the device-side greedy gather: the same
     /// graph runs, and the returned candidates (when `Some`) carry one candidate per row — the greedy
@@ -123,6 +169,35 @@ impl FlashNextRuntime for FlashNextModel {
     ) -> Result<(), ModelError> {
         self.mtp_after_prefill(slot, first, chunk, next, path)
     }
+    fn prefill_chunk_mm(
+        &mut self,
+        b: &RowBatch,
+        path: PrefillPath,
+        want: Option<usize>,
+        splice: &[ChunkSplice<'_>],
+    ) -> Result<Option<Candidates>, ModelError> {
+        self.prefill_chunk_mm(b, path, want, splice)
+    }
+    fn set_rope_delta(&mut self, slot: usize, delta: i32) -> Result<(), ModelError> {
+        self.set_rope_delta(slot, delta)
+    }
+    fn prefill_rows(&self) -> usize {
+        self.opts.prefill_rows
+    }
+    fn vision_pad_ids(&self) -> Option<[u32; 2]> {
+        self.cfg.vision.as_ref().map(|v| [v.image_token_id, v.video_token_id])
+    }
+    fn mtp_after_prefill_mm(
+        &mut self,
+        slot: usize,
+        first: usize,
+        chunk: &[u32],
+        next: Option<u32>,
+        path: PrefillPath,
+        rope: (&[i32], &[i32]),
+    ) -> Result<(), ModelError> {
+        self.mtp_after_prefill_mm(slot, first, chunk, next, path, rope)
+    }
     fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
         self.window_candidates(b, count)
     }
@@ -176,6 +251,146 @@ impl FlashNextRuntime for FlashNextModel {
     }
     fn graph_stats(&self) -> Option<GraphStats> {
         Some(self.graph_stats())
+    }
+}
+
+/// One run of a chunk's rows that hold a span's feature rows instead of their token embeddings.
+struct RowSplice {
+    /// Index into the request's spans.
+    span: usize,
+    dst_row: usize,
+    src_row: usize,
+    n: usize,
+}
+
+/// One image (or video frame) of a prompt: its placeholder run and the features that fill it.
+struct Span<'a> {
+    start: usize,
+    end: usize,
+    im: &'a ImageSpan,
+    feats: &'a FlashNextFeatures,
+}
+
+/// A prompt with spans, laid out: the interleaved M-RoPE triples of every token (`mrope::positions` over the whole prompt, so a chunk's
+/// triples do not depend on where the chunks are cut) and where each span's placeholder rows are.
+struct Geometry<'a> {
+    pos3: Vec<[i32; 3]>,
+    /// The rope position of the first generated token.
+    next: i32,
+    spans: Vec<Span<'a>>,
+}
+
+impl<'a> Geometry<'a> {
+    /// The geometry of `prompt` with `images`: every span inside the prompt and ascending, its placeholders all the pack's image or
+    /// video pad id, its features this pack's tower rows of the promised count, and the merged grid the count came from.
+    fn new(prompt: &[u32], images: &'a [ImageSpan], pad: [u32; 2]) -> Result<Self, ModelError> {
+        let mut spans = Vec::with_capacity(images.len());
+        let mut at = 0usize;
+        for (i, im) in images.iter().enumerate() {
+            let end = im.start.checked_add(im.tokens).filter(|&e| im.tokens > 0 && e <= prompt.len()).ok_or_else(|| {
+                ModelError::Request(format!("image {i}: span {} + {} leaves the prompt of {}", im.start, im.tokens, prompt.len()))
+            })?;
+            if im.start < at {
+                return Err(ModelError::Request(format!("image {i}: span at {} overlaps the one before it (ends at {at})", im.start)));
+            }
+            at = end;
+            if im.merged.0 * im.merged.1 != im.tokens {
+                return Err(ModelError::Request(format!(
+                    "image {i}: {} tokens on a {}x{} merged grid",
+                    im.tokens, im.merged.0, im.merged.1
+                )));
+            }
+            if let Some((k, &t)) = prompt[im.start..end].iter().enumerate().find(|(_, &t)| !pad.contains(&t)) {
+                return Err(ModelError::Request(format!(
+                    "image {i}: token {} of the span is {t}, not an image pad ({}/{})",
+                    im.start + k,
+                    pad[0],
+                    pad[1]
+                )));
+            }
+            let f = feature_ref::<FlashNextFeatures>(&*im.features).ok_or_else(|| {
+                ModelError::Request(format!("image {i}: the span's features are not vision_flash_next rows"))
+            })?;
+            if f.tokens != im.tokens || f.merged != im.merged {
+                return Err(ModelError::Request(format!(
+                    "image {i}: the tower encoded {} rows on a {}x{} grid, the span holds {} on {}x{}",
+                    f.tokens, f.merged.0, f.merged.1, im.tokens, im.merged.0, im.merged.1
+                )));
+            }
+            spans.push(Span { start: im.start, end, im, feats: f });
+        }
+        let runs: Vec<mrope::Run> =
+            spans.iter().map(|s| mrope::Run { start: s.start, tokens: s.im.tokens, rows: s.im.merged.0, cols: s.im.merged.1 }).collect();
+        let (pos3, next) = mrope::positions(prompt.len(), &runs);
+        Ok(Self { pos3, next, spans })
+    }
+
+    /// Whether the chunk `[a, b)` holds any span's rows (then its rope triples are the prompt's, not a text offset).
+    fn is_explicit(&self, a: usize, b: usize) -> bool {
+        self.spans.iter().any(|s| s.start < b && s.end > a)
+    }
+
+    /// The chunk's triples, three i32 a row.
+    fn rope3(&self, a: usize, b: usize) -> Vec<i32> {
+        self.pos3[a..b].iter().flatten().copied().collect()
+    }
+
+    /// The block triples of the rows at positions `a..b`: the triple of the row three back, which is the first token of the block each row
+    /// completes (the indexer's pool ropes a block at its start). Rows at positions 0..3 rope from position 0.
+    fn blk3(&self, a: usize, b: usize) -> Vec<i32> {
+        let n = self.pos3.len();
+        let mut v = Vec::with_capacity((b - a) * 3);
+        for p in a..b.min(n) {
+            v.extend(self.pos3[p.saturating_sub(3)]);
+        }
+        v
+    }
+
+    /// The splice runs of the chunk `[a, b)`: the spans' placeholder rows inside it, as (span, dst row, src row, n).
+    fn splice(&self, a: usize, b: usize) -> Vec<RowSplice> {
+        let mut v = Vec::new();
+        for (i, s) in self.spans.iter().enumerate() {
+            let (lo, hi) = (s.start.max(a), s.end.min(b));
+            if lo < hi {
+                v.push(RowSplice { span: i, dst_row: lo - a, src_row: lo - s.start, n: hi - lo });
+            }
+        }
+        v
+    }
+
+    /// The rope delta of the rows after the prompt (`next - total`), for the slot when the prompt completes.
+    fn rope_delta(&self, total: usize) -> i32 {
+        self.next - total as i32
+    }
+
+    /// The uniform text offset of the rows from `at` on (their rope position minus their cache index).
+    fn text_offset(&self, at: usize) -> i32 {
+        self.pos3[at][0] - at as i32
+    }
+
+    /// The end of the prefill chunk that starts at `done`: whole spans while they fit one chunk, and every non-final end on a multiple of
+    /// 4, because the indexer pools four rows and ropes the block at its first token, which must then be inside the chunk that completes it.
+    fn chunk_end(&self, done: usize, total: usize, chunk: usize, rows_cap: usize) -> usize {
+        let cap = rows_cap.max(4);
+        let mut end = (done + chunk.max(1)).min(total).min(done + cap);
+        if let Some(s) = self.spans.iter().find(|s| s.start < end && s.end > end) {
+            if s.end - done <= cap {
+                end = s.end;
+            } else {
+                end = s.start.max(done + 1);
+            }
+        }
+        if end >= total {
+            return total;
+        }
+        let mut aligned = end.div_ceil(4) * 4;
+        if aligned - done > cap {
+            aligned = done + (cap / 4) * 4;
+        }
+        if aligned <= done {
+            aligned = (done + 4).min(total);
+        }
+        aligned.min(total)
     }
 }
 
@@ -280,6 +495,53 @@ impl<M: FlashNextRuntime> FlashNextBackend<M> {
         Ok(c)
     }
 
+    /// [`FlashNextBackend::run_chunk`] for a chunk with images: the head runs one position ahead, on the prompt's own triples.
+    #[allow(clippy::too_many_arguments)]
+    fn run_chunk_mm(
+        &mut self,
+        slot: usize,
+        first: usize,
+        tokens: &[u32],
+        next: Option<u32>,
+        total: usize,
+        want: Option<usize>,
+        geo: &Geometry<'_>,
+    ) -> Result<Option<Candidates>, ModelError> {
+        let mut b = RowBatch::from_requests(&[RowRequest { slot, first_position: first as u64, tokens: tokens.to_vec() }]);
+        let end = first + tokens.len();
+        if geo.is_explicit(first, end) {
+            b.rope3 = Some(geo.rope3(first, end));
+        } else {
+            self.m.set_rope_delta(slot, geo.text_offset(first))?;
+        }
+        let ops = geo.splice(first, end);
+        let splice: Vec<ChunkSplice<'_>> = ops
+            .iter()
+            .map(|o| ChunkSplice {
+                features: geo.spans[o.span].feats as &(dyn std::any::Any + Send + Sync),
+                dst_row: o.dst_row,
+                src_row: o.src_row,
+                n: o.n,
+            })
+            .collect();
+        let path = PrefillPath::for_prompt(total);
+        let c = self.m.prefill_chunk_mm(&b, path, want, &splice)?;
+        if self.mtp_k > 0 {
+            // the head's rows: the chunk's tokens from the second on, then the chunk's own `next`
+            let rows = tokens.len() - 1 + next.is_some() as usize;
+            if rows > 0 {
+                let (a, e) = (first + 1, first + 1 + rows);
+                let rope3 = geo.rope3(a, e);
+                let blk3 = geo.blk3(a, e);
+                self.m.mtp_after_prefill_mm(slot, first, tokens, next, path, (&rope3, &blk3))?;
+            }
+        }
+        if end == total {
+            self.m.set_rope_delta(slot, geo.rope_delta(total))?;
+        }
+        Ok(c)
+    }
+
     fn cached_slice_inner(
         &mut self,
         slot: usize,
@@ -290,7 +552,9 @@ impl<M: FlashNextRuntime> FlashNextBackend<M> {
         cuts: &[usize],
     ) -> Result<CutStep, ModelError> {
         if !images.is_empty() {
-            return Err(ModelError::Request("Flash-Next vision is not built".into()));
+            // a prompt with images is prefilled uncached (`Backend::prefix_caches_images` false): nothing to look up, nothing to cut
+            let step = self.prefill_slice_mm(slot, prompt, images, done, candidates)?;
+            return Ok(CutStep { step, captured: Vec::new() });
         }
         let chunk = self.effective_chunk();
         if done == 0 {
@@ -313,7 +577,7 @@ impl<M: FlashNextRuntime> FlashNextBackend<M> {
         candidates: usize,
     ) -> Result<PrefillStep, ModelError> {
         if !images.is_empty() {
-            return Err(ModelError::Request("Flash-Next vision is not built".into()));
+            return self.prefill_slice_mm(slot, prompt, images, done, candidates);
         }
         if done >= prompt.len() {
             return Err(ModelError::Request("empty or completed prefill slice".into()));
@@ -342,6 +606,34 @@ impl<M: FlashNextRuntime> FlashNextBackend<M> {
 }
 
 impl<M: FlashNextRuntime> FlashNextBackend<M> {
+    /// One slice of a prompt with image spans: the chunk ends where [`Geometry::chunk_end`] says, its rows carry the prompt's own triples
+    /// when it touches an image (a text offset otherwise), the spans' feature rows replace the placeholders, and the slot's rope delta is
+    /// set when the prompt completes. Everything that can be refused is refused before the first launch of the slice.
+    fn prefill_slice_mm(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        images: &[ImageSpan],
+        done: usize,
+        candidates: usize,
+    ) -> Result<PrefillStep, ModelError> {
+        let total = prompt.len();
+        if done >= total {
+            return Err(ModelError::Request("empty or completed prefill slice".into()));
+        }
+        let pad = self.m.vision_pad_ids().ok_or_else(|| ModelError::Request("this pack has no vision tower".into()))?;
+        let geo = Geometry::new(prompt, images, pad)?;
+        let end = geo.chunk_end(done, total, self.effective_chunk(), self.m.prefill_rows());
+        if done == 0 {
+            self.m.begin_slot(slot)?;
+            self.spec_begin(slot);
+        }
+        self.m.flush()?;
+        self.m.set_dflash_from(slot, ctx_from(total, &[], done));
+        let c = self.run_chunk_mm(slot, done, &prompt[done..end], prompt.get(end).copied(), total, (end == total).then_some(candidates), &geo)?;
+        Ok(PrefillStep { done: end, row: c.map(|c| row_of(&c, 0, candidates)) })
+    }
+
     /// One slice of a `prompt_logprobs` readout: the chunk a plain prefill would run next (the same absolute grid, the same
     /// forward), then the records of its rows, read out while the collapsed trunk rows are still on the device. No snapshot
     /// is taken or restored (the readout is submitted without the prefix cache) and the MTP head does not run: nothing is
@@ -499,6 +791,20 @@ impl<M: FlashNextRuntime> Backend for FlashNextBackend<M> {
             .as_ref()
             .map(|(arena, fingerprint)| prefix::caps(arena, fingerprint, &gb_cuda::exl3_linear::prefill_pin_name()))
     }
+    /// A prompt with images prefills uncached: its rows are roped from the whole prompt's canvas (M-RoPE), and this family's snapshot does
+    /// not carry the canvas offsets a restore would need. Text-only prompts keep the cache.
+    fn prefix_caches_images(&self) -> bool {
+        self.m.vision_pad_ids().is_none()
+    }
+    /// The indexer pools four rows and ropes a block at its first token: a cut on a multiple of 4 keeps that token in the chunk that
+    /// completes its block. Only a pack with a tower needs the rule (a text-only pack ropes at one position).
+    fn prefix_cut_align(&self) -> usize {
+        if self.m.vision_pad_ids().is_some() {
+            4
+        } else {
+            0
+        }
+    }
     fn prefix_path(&self, total: usize) -> Option<u32> {
         self.prefix.as_ref().and_then(|_| prefix::path(total))
     }
@@ -633,12 +939,30 @@ impl<M: FlashNextRuntime> Backend for FlashNextBackend<M> {
         }
     }
 
-    fn prefill_mm(&mut self, slot: usize, _: u64, _: &[u32], _: &[ImageSpan], candidates: usize) -> RowOutput {
-        self.record("multimodal prefill", &ModelError::Request("Flash-Next vision is not built".into()));
-        if !self.dead() {
-            self.m.end_slot(slot);
+    fn prefill_mm(&mut self, slot: usize, _: u64, prompt: &[u32], images: &[ImageSpan], candidates: usize) -> RowOutput {
+        if self.dead() {
+            return nan_row(candidates);
         }
-        nan_row(candidates)
+        let mut done = 0usize;
+        let mut row = None;
+        let result = (|| -> Result<(), ModelError> {
+            while done < prompt.len() {
+                let step = self.prefill_slice_mm(slot, prompt, images, done, candidates)?;
+                done = step.done;
+                row = step.row;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => row.unwrap_or_else(|| nan_row(candidates)),
+            Err(e) => {
+                self.record(&format!("multimodal prefill of slot {slot}"), &e);
+                if !self.dead() {
+                    self.m.end_slot(slot);
+                }
+                nan_row(candidates)
+            }
+        }
     }
 
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
