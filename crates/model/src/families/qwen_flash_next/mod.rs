@@ -215,8 +215,10 @@ mod tests {
             .chain(&plan.mtp_layers)
             .all(|l| l.ffn == Ffn::Moe && l.residual == Residual::Mhc { streams: 4 }));
         assert_eq!((plan.chat_format, plan.drafters.clone()), ("qwen", vec!["mtp", "copy"]));
-        assert!(plan.missing_components().is_empty(), "text components are built");
-        assert_eq!(plan.unbuilt_vision(), Some("vision_flash_next"));
+        assert!(plan.missing_components().is_empty(), "text and vision components are built");
+        assert_eq!(plan.unbuilt_vision(), None);
+        let v = plan.vision.as_ref().expect("the committed config has a tower");
+        assert_eq!((v.tower, v.out_hidden, v.image_token_id, v.max_image_tokens), ("vision_flash_next", 2560, 248_056, MAX_IMAGE_TOKENS));
         assert!(fam.prefix_cache());
         // the plan's memory model evaluates at serving settings
         let p = plan.memory_profile(&MemoryOptions { mtp: true, vision: None, ..MemoryOptions::serving_defaults() }).unwrap();
